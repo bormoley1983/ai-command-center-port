@@ -8,16 +8,16 @@ This is a proposed sequence. W identifiers refer to the comparison. A, S and R i
 
 ## Delivery sequence
 
-| Order | Package and dependencies                                                                      | User-visible exit                                                                                                                                                                                      |
-| ----- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1     | **D1 First usable task** / W01, W06, W17, W18, W22 / V2-V6, A1, A2, S1-S2                     | A new user gets from registration to a reviewed result. Exercise plan and decision screens with writes visibly unavailable until the backend is proven. Production acceptance requires ADR 0014 proof. |
-| 2     | **D2 Board and attention** / W05, W07, W16, W21 / A3, S5, UI1                                 | Find a waiting task or unread result across projects, act and return to the same working set. Start with read-only counts against D1 state while apply proof proceeds.                                 |
-| 3     | **D3 Conversation and evidence** / W10-12 / V5, R2, D1                                        | Keep working on one task through questions, follow-ups, attachments, disconnect and restart. Deliver text and history before attachments.                                                              |
-| 4     | **D4 Agents and handoff** / W02-04, W14-15 / D2, D3, S1-S2                                    | Create an agent, inspect inherited settings, transfer work and preserve both histories. Portable profiles follow after review of import policy.                                                        |
-| 5     | **D5 Team controls** / W19-20 / A4-A5, D1, D2, D4, S4-S5                                      | Configure an approved team, see who is waiting, recover a limited provider and review the combined result.                                                                                             |
-| 6     | **D6 History and host operations** / W08, W24, W26 / R2-R4, D3                                | Find older work, restore it, attribute usage, understand active work during shutdown and recover safely. Start recovery tests during D1.                                                               |
-| 7     | **D7 Personal productivity** / W13, W25 / D3 and UI1                                          | Text shortcuts, profile and accessible preferences first. Voice, personalization and additional languages can be scheduled independently.                                                              |
-| 8     | **D8 LAN and optional compatibility** / W09, W23, W27-29 / R1-R4 and explicit scope decisions | Plan R1 LAN separately from device pairing. Keep offline verification under R3. Each optional integration gets its own decision, disabled state and test suite.                                        |
+| Order | Package and dependencies | User-visible exit |
+| --- | --- | --- |
+| 1 | **D1 First usable task** / W01, W06, W17, W18, W22 / V2-V6, A1, A2, S1-S2 | A new user gets from registration to a reviewed result. Exercise plan and decision screens with writes visibly unavailable until the backend is proven. Production acceptance requires ADR 0014 proof. |
+| 2 | **D2 Board and attention** / W05, W07, W16, W21 / A3, S5, UI1 | Find a waiting task or unread result across projects, act and return to the same working set. Start with read-only counts against D1 state while apply proof proceeds. |
+| 3 | **D3 Conversation and evidence** / W10-12 / V5, R2, D1 | Keep working on one task through questions, follow-ups, attachments, disconnect and restart. Deliver text and history before attachments. |
+| 4 | **D4 Agents and handoff** / W02-04, W14-15 / D2, D3, S1-S2 | Create an agent, inspect inherited settings, transfer work and preserve both histories. Portable profiles follow after review of import policy. |
+| 5 | **D5 Team controls** / W19-20 / A4-A5, D1, D2, D4, S4-S5 | Configure an approved team, see who is waiting, recover a limited provider and review the combined result. |
+| 6 | **D6 History and host operations** / W08, W24, W26 / R2-R4, D3 | Find older work, restore it, attribute usage, understand active work during shutdown and recover safely. Start recovery tests during D1. |
+| 7 | **D7 Personal productivity** / W13, W25 / D3 and UI1 | Text shortcuts, profile and accessible preferences first. Voice, personalization and additional languages can be scheduled independently. |
+| 8 | **D8 LAN and optional compatibility** / W09, W23, W27-29 / R1-R4 and explicit scope decisions | Plan R1 LAN separately from device pairing. Keep offline verification under R3. Each optional integration gets its own decision, disabled state and test suite. |
 
 **Suggested first three PRs.** Start with D1a setup, D1b task launch and D1c review in that order. Track D1d separately for production acceptance. Integrate the outstanding A1-A3 changes in coordination with [#33](https://github.com/bormoley1983/ai-command-center-port/pull/33). Verify one migration list, project authorization, API compatibility and browser behavior on a single candidate. Assign the production write proof to F6/S2 in a separate platform change. Run the read-only workflow while that work proceeds. Follow the [M1 handoff](../second-deliverable-pack/tasks/m1-6-release-evidence.md) for independent release decisions.
 
@@ -29,14 +29,14 @@ These proposed destinations describe what a user should reach. Keep Board and Me
 
 **Phone example.** On a 390 px screen select Waiting, open the question and submit once. If the connection drops, show delivery status before retrying. Back returns to the filtered list with its next item focused. Inspect the result and use a separate decision screen to prevent accidental confirmation while scrolling. These layout checks can run on loopback before LAN is enabled.
 
-| Entry           | Main actions                                                                                             | Return and interruption                                                                                                |
-| --------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Signed-in shell | Board, Attention, Coordinator, Archive, Metrics, Settings. Show the selected project and pending count.  | Preserve selection while authenticated. After session expiry require sign-in again and refresh all decisions.          |
-| Project         | Register a folder or clone, choose an agent, view project settings and open a lane.                      | If no agents exist, offer a safe starter role. Explain unsupported actions beside the control.                         |
-| Board           | Filter results, open a card or create one, then save or start planning.                                  | Preserve the return destination. If another session archives the card, offer archive access when authorized.           |
-| Task            | Conversation, Brief, Result, History. Keep engine, scope, activity and the next required action visible. | Keep the composer and unsent draft scoped to the card. Show queued messages separately from approvals.                 |
-| Decision        | Open the exact request or revision, inspect, act once and see the new state.                             | On stale data show what changed. Refresh before allowing another decision. Return to the next waiting card on request. |
-| Outcome         | Inspect verification and affected files, request changes, reject, accept, or open recovery.              | Restore the board context and announce what actually happened. Make follow-up, archive and delete separate actions.    |
+| Entry | Main actions | Return and interruption |
+| --- | --- | --- |
+| Signed-in shell | Board, Attention, Coordinator, Archive, Metrics, Settings. Show the selected project and pending count. | Preserve selection while authenticated. After session expiry require sign-in again and refresh all decisions. |
+| Project | Register a folder or clone, choose an agent, view project settings and open a lane. | If no agents exist, offer a safe starter role. Explain unsupported actions beside the control. |
+| Board | Filter results, open a card or create one, then save or start planning. | Preserve the return destination. If another session archives the card, offer archive access when authorized. |
+| Task | Conversation, Brief, Result, History. Keep engine, scope, activity and the next required action visible. | Keep the composer and unsent draft scoped to the card. Show queued messages separately from approvals. |
+| Decision | Open the exact request or revision, inspect, act once and see the new state. | On stale data show what changed. Refresh before allowing another decision. Return to the next waiting card on request. |
+| Outcome | Inspect verification and affected files, request changes, reject, accept, or open recovery. | Restore the board context and announce what actually happened. Make follow-up, archive and delete separate actions. |
 
 ## Acceptance journeys
 
@@ -59,15 +59,15 @@ Use the IDs as test case names. Each numbered item below is independently verifi
 
 The [original stage model](https://github.com/bormoley1983/ai-command-center/blob/378fd7dad4a053d84dc1ab444d39d24011a690a6/Sources/Workspace.swift#L9-L24) has five main columns and a separate waiting-for-answer condition. The [port stores open, in_progress and done](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/board/cards.ts#L34-L44) on the card, with separate run, review and recovery records. Proposed presentation for A3 uses these records and retains their distinction. Agree any changed stored transitions or migration separately before coding.
 
-| Original state or signal                    | Port presentation and action                                                                                    | Guard                                                                                                                    |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Inbox (inbox)                               | Open card with no active run. Edit the brief, assign and start planning.                                        | Draft creation launches nothing.                                                                                         |
-| Queued (queued)                             | Show a scheduled claim or dependency wait with the blocker and cancel action.                                   | Never imply an agent is executing before launch evidence.                                                                |
-| Active (active)                             | Show planning, worker, checks or review activity, timing and stop control.                                      | Changing a lane cannot claim a worker, grant access or clear a hold.                                                     |
-| Waiting for answer (awaitingAnswer)         | Show a global priority item and a card badge for an open question. Distinguish plan, command and final consent. | Bind response to project, card, run and current decision. Expired decisions refresh.                                     |
-| In review (review)                          | Open the latest result, diff and findings. Track unread separately from user acceptance.                        | A newer result invalidates old decisions. Opening a result never authorizes writing.                                     |
-| Done (done)                                 | Show the actual outcome, including analysis-only completion, rejected work or verified application.             | Guard active work. Keep terminal history immutable. Propose a linked follow-up for reopening while the card is terminal. |
-| Interrupted, failed, cancelled or ambiguous | Surface an explicit reason and jump to recovery or a fresh run as appropriate.                                  | A visual move cannot clear uncertainty or retry a side effect.                                                           |
+| Original state or signal | Port presentation and action | Guard |
+| --- | --- | --- |
+| Inbox (inbox) | Open card with no active run. Edit the brief, assign and start planning. | Draft creation launches nothing. |
+| Queued (queued) | Show a scheduled claim or dependency wait with the blocker and cancel action. | Never imply an agent is executing before launch evidence. |
+| Active (active) | Show planning, worker, checks or review activity, timing and stop control. | Changing a lane cannot claim a worker, grant access or clear a hold. |
+| Waiting for answer (awaitingAnswer) | Show a global priority item and a card badge for an open question. Distinguish plan, command and final consent. | Bind response to project, card, run and current decision. Expired decisions refresh. |
+| In review (review) | Open the latest result, diff and findings. Track unread separately from user acceptance. | A newer result invalidates old decisions. Opening a result never authorizes writing. |
+| Done (done) | Show the actual outcome, including analysis-only completion, rejected work or verified application. | Guard active work. Keep terminal history immutable. Propose a linked follow-up for reopening while the card is terminal. |
+| Interrupted, failed, cancelled or ambiguous | Surface an explicit reason and jump to recovery or a fresh run as appropriate. | A visual move cannot clear uncertainty or retry a side effect. |
 
 On desktop keep the selected task and board context available together, with a keyboard-accessible size control if split. On narrow screens show one primary view at a time with Back to results, preserved draft, filters and focus. Provide menu and keyboard equivalents for moving cards and agents. Keep creation, archive and destructive retention controls visually distinct. Extend [S02-S06](../ui-design/screens.md) using the existing [system](../ui-design/system.md).
 
@@ -105,13 +105,13 @@ On desktop keep the selected task and board context available together, with a k
 
 R1 remains planned. Record each other choice as approved, deferred or replaced, with an owner and a date. Wi-Fi use in the original and authenticated LAN in the port can meet the same user need with different pairing flows.
 
-| Decision    | Entry requirement                                                                              | Minimum evidence if selected                                                                                                                                                                                  |
-| ----------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| W09 Support | Confirm a real operator source and required read/write scope first.                            | Import a synthetic thread twice, preserve order and private-note visibility, filter by reply status and distinguish internal notes from customer messages. Keep sending disabled until separately authorized. |
-| W23 Tools   | After S1/S2 and R2 decide browser, SSH and file transfer separately.                           | Show the configured target and effective permission, test unavailable credentials, reject out-of-scope operations, require separate consent for changes, audit and revoke. Use local test doubles.            |
-| W27 Phone   | R1 HTTPS LAN, authentication, device trust and session expiry.                                 | Pair, switch projects, open a task, post once after reconnect, answer, deny or approve a current request, stop a specific run, mark one result viewed and revoke. Verify desktop convergence.                 |
-| W28 Relay   | Separate decision on Android, relay operation, interoperability, privacy and device lifecycle. | Verify pairing and identity confirmation, disconnect, stale approvals, revoked devices and peer version mismatch using supported libraries and fixtures. Record which original clients were tested.           |
-| W29 Import  | Decide supported database versions and whether one-time import is needed.                      | Dry run against a copied fixture, report unsupported records and missing files, cancel and resume safely, verify counts, history and isolation. Never launch imported jobs or activate old credentials.       |
+| Decision | Entry requirement | Minimum evidence if selected |
+| --- | --- | --- |
+| W09 Support | Confirm a real operator source and required read/write scope first. | Import a synthetic thread twice, preserve order and private-note visibility, filter by reply status and distinguish internal notes from customer messages. Keep sending disabled until separately authorized. |
+| W23 Tools | After S1/S2 and R2 decide browser, SSH and file transfer separately. | Show the configured target and effective permission, test unavailable credentials, reject out-of-scope operations, require separate consent for changes, audit and revoke. Use local test doubles. |
+| W27 Phone | R1 HTTPS LAN, authentication, device trust and session expiry. | Pair, switch projects, open a task, post once after reconnect, answer, deny or approve a current request, stop a specific run, mark one result viewed and revoke. Verify desktop convergence. |
+| W28 Relay | Separate decision on Android, relay operation, interoperability, privacy and device lifecycle. | Verify pairing and identity confirmation, disconnect, stale approvals, revoked devices and peer version mismatch using supported libraries and fixtures. Record which original clients were tested. |
+| W29 Import | Decide supported database versions and whether one-time import is needed. | Dry run against a copied fixture, report unsupported records and missing files, cancel and resume safely, verify counts, history and isolation. Never launch imported jobs or activate old credentials. |
 
 ## Evidence required to close a row
 

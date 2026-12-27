@@ -33,9 +33,9 @@ Expose queued, running, awaiting approval, conflict, cancelled and reconciled st
 
 ## Proposed decisions to validate
 
-| Decision                                          | Evidence required                                                                                                                                         |
-| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Codex and Claude transport and supported versions | Fixtures from supported versions, installed-auth smoke tests, approval and cancellation behavior, capability matrix per OS                                |
-| Git transport and auth boundary                   | HTTPS and SSH clone cases, redaction, noninteractive failure, destination races, config/helper restrictions, interrupted publish recovery                 |
-| Reservation and integration policy                | Tests for path aliases, dependency cycles, duplicate scheduling, shared resources, deterministic ordering, cancelled children and restart mid-integration |
-| Board migration and compatibility                 | M0 dataset migration, restart, retention and regression E2E through existing local-only workflow                                                          |
+| Decision | Evidence required |
+| --- | --- |
+| Codex and Claude transport and supported versions | Fixtures from supported versions, installed-auth smoke tests, approval and cancellation behavior, capability matrix per OS |
+| Git transport and auth boundary | HTTPS and SSH clone cases, redaction, noninteractive failure, destination races, config/helper restrictions, interrupted publish recovery |
+| Reservation and integration policy | Tests for path aliases, dependency cycles, duplicate scheduling, shared resources, deterministic ordering, cancelled children and restart mid-integration |
+| Board migration and compatibility | M0 dataset migration, restart, retention and regression E2E through existing local-only workflow |

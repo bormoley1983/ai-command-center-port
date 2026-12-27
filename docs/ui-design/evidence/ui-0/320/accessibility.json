@@ -13,7 +13,11 @@
       {
         "id": "color-contrast",
         "impact": "serious",
-        "targets": [[".polling-status"]]
+        "targets": [
+          [
+            ".polling-status"
+          ]
+        ]
       }
     ]
   },
@@ -23,7 +27,11 @@
       {
         "id": "color-contrast",
         "impact": "serious",
-        "targets": [[".polling-status"]]
+        "targets": [
+          [
+            ".polling-status"
+          ]
+        ]
       }
     ]
   },
@@ -33,7 +41,11 @@
       {
         "id": "color-contrast",
         "impact": "serious",
-        "targets": [[".polling-status"]]
+        "targets": [
+          [
+            ".polling-status"
+          ]
+        ]
       }
     ]
   },
@@ -43,7 +55,11 @@
       {
         "id": "color-contrast",
         "impact": "serious",
-        "targets": [[".polling-status"]]
+        "targets": [
+          [
+            ".polling-status"
+          ]
+        ]
       }
     ]
   },

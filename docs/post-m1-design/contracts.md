@@ -6,15 +6,15 @@
 
 Use the existing authenticated Fastify application, TypeScript domain services, SQLite connection and React shell. Extend services behind existing routes before adding endpoints. The reference tree is [the M1-6 candidate](https://github.com/bormoley1983/ai-command-center-port/tree/841f01ae7def0731f6a6ce1a466f231a513e250f). Everything explicitly described as proposed below is a design target. Confirm actual payload schemas and register ownership against the merged revision.
 
-| Existing interface under /api/v1                                                      | Consumer and invariant                                                                                                                                                                                                                                                                                                                                                           |
-| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| provider/settings GET and PUT, provider/availability GET, provider/probe POST         | P01 consumes existing model settings, revision guard, authentication presence and capability data. Probe is stateless with CSRF and follows its existing special key rule.                                                                                                                                                                                                       |
-| projects, cards, attempts, events                                                     | P02 and P07 use [board service](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/routes/board.ts) IDs, revisions, attempt history and cursor. Manual entries retain their own identity.                                                                                                                           |
-| runs, runs/:id, runs/:id/events, runs/:id/proposals and proposal detail               | P03 and P04 use immutable revisions and persisted state. The run ID and card ID occupy different namespaces.                                                                                                                                                                                                                                                                     |
+| Existing interface under /api/v1 | Consumer and invariant |
+| --- | --- |
+| provider/settings GET and PUT, provider/availability GET, provider/probe POST | P01 consumes existing model settings, revision guard, authentication presence and capability data. Probe is stateless with CSRF and follows its existing special key rule. |
+| projects, cards, attempts, events | P02 and P07 use [board service](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/routes/board.ts) IDs, revisions, attempt history and cursor. Manual entries retain their own identity. |
+| runs, runs/:id, runs/:id/events, runs/:id/proposals and proposal detail | P03 and P04 use immutable revisions and persisted state. The run ID and card ID occupy different namespaces. |
 | runs/:id/plan, decisions, questions and their answers, commands and command execution | Bind existing approval forms to current service evidence. Keep existing request fields and status semantics per [route](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/routes/runs.ts). Plan decisions use the run version and target plan revision. Answer and planning routes use the expected state version. |
-| Worker proposal, correction, review dispatch, cycle decisions and cancellation        | Invoke the supported service action. Keep reviewer evidence bound to the actual invocation. Pause when a role is unavailable.                                                                                                                                                                                                                                                    |
-| runs/:id/acceptance, runs/:id/apply-intent and candidate integration routes           | Analysis uses a proposal digest. Patch intent also requires the expected run version. Combined approval and application use their own aggregate record. Require the production guard before durable intent for a disabled mode.                                                                                                                                                  |
-| Recovery, metrics, retention preview and deletion                                     | Keep the service as authority for project boundaries, usage deduplication, protected rows, content claims and cleanup.                                                                                                                                                                                                                                                           |
+| Worker proposal, correction, review dispatch, cycle decisions and cancellation | Invoke the supported service action. Keep reviewer evidence bound to the actual invocation. Pause when a role is unavailable. |
+| runs/:id/acceptance, runs/:id/apply-intent and candidate integration routes | Analysis uses a proposal digest. Patch intent also requires the expected run version. Combined approval and application use their own aggregate record. Require the production guard before durable intent for a disabled mode. |
+| Recovery, metrics, retention preview and deletion | Keep the service as authority for project boundaries, usage deduplication, protected rows, content claims and cleanup. |
 
 ### Example launch and decision
 
@@ -69,17 +69,17 @@ The [team integration handler](https://github.com/bormoley1983/ai-command-center
 
 Use the existing /api/v1 prefix. Reuse any equivalent registered route found during H0. The list describes the required interactions. The server computes the available action set, checks it again at mutation and dispatch and explains any refusal.
 
-| Operation                                                                     | Request and receipt                                                                                                                                                                       | Red test                                                                           |
-| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| GET runs/:id/work and runs/:id/outcome                                        | Read the active phase, waiting action, revision, checks, reviewer evidence, proposal refs, platform capability and permitted decisions. Bind paged differences to the immutable proposal. | Revision changes between pages. Disallow a decision against mixed bytes.           |
-| POST runs/:id/steps only for missing actions                                  | Named supported next step, current version, plan reference and request key. Return service-owned invocation ID.                                                                           | Reject browser-supplied provider verdicts, grants or arbitrary worker output.      |
-| POST runs/:id/resolutions where needed                                        | Conflict identity, revision, proposal identity and requested resolution brief. Return linked resolution or replanning request.                                                            | Revalidate a changed baseline and require approval for broader scope.              |
-| PUT cards/:id/presentation and POST results/:id/view                          | Card revision and preferences or result identity and revision. Return current scope.                                                                                                      | An old read cannot clear a newer result.                                           |
-| GET coordinator and POST queue/:id/cancel                                     | Scoped work list. A stop command includes claim generation and current resource version.                                                                                                  | Old owner's cancel cannot stop a replacement.                                      |
-| PUT cards/:id/drafts/:purpose and POST cards/:id/messages                     | Draft revision, selected object IDs and target action. Return draft revision or turn receipt.                                                                                             | Two sessions editing a draft keep both versions available for conflict resolution. |
-| POST projects/:id/agents, PUT assignments/:id and POST assignments/:id/retire | Immutable role version, ordered project assignment and explicit destination on retirement.                                                                                                | One busy task blocks a transfer of all affected tasks.                             |
-| PUT projects/:id/policy and POST runs/:id/policy-preview                      | Expected policy revision, proposed overrides and roles. Return committed version or a non-authorizing comparison.                                                                         | Revocation between preview and dispatch prevents the old action.                   |
-| POST cards/:id/archive and cards/:id/restore plus archive search              | Current card and archive versions, active destination and cursor.                                                                                                                         | Race restore against a deletion preview and invalidate the stale scope.            |
+| Operation | Request and receipt | Red test |
+| --- | --- | --- |
+| GET runs/:id/work and runs/:id/outcome | Read the active phase, waiting action, revision, checks, reviewer evidence, proposal refs, platform capability and permitted decisions. Bind paged differences to the immutable proposal. | Revision changes between pages. Disallow a decision against mixed bytes. |
+| POST runs/:id/steps only for missing actions | Named supported next step, current version, plan reference and request key. Return service-owned invocation ID. | Reject browser-supplied provider verdicts, grants or arbitrary worker output. |
+| POST runs/:id/resolutions where needed | Conflict identity, revision, proposal identity and requested resolution brief. Return linked resolution or replanning request. | Revalidate a changed baseline and require approval for broader scope. |
+| PUT cards/:id/presentation and POST results/:id/view | Card revision and preferences or result identity and revision. Return current scope. | An old read cannot clear a newer result. |
+| GET coordinator and POST queue/:id/cancel | Scoped work list. A stop command includes claim generation and current resource version. | Old owner's cancel cannot stop a replacement. |
+| PUT cards/:id/drafts/:purpose and POST cards/:id/messages | Draft revision, selected object IDs and target action. Return draft revision or turn receipt. | Two sessions editing a draft keep both versions available for conflict resolution. |
+| POST projects/:id/agents, PUT assignments/:id and POST assignments/:id/retire | Immutable role version, ordered project assignment and explicit destination on retirement. | One busy task blocks a transfer of all affected tasks. |
+| PUT projects/:id/policy and POST runs/:id/policy-preview | Expected policy revision, proposed overrides and roles. Return committed version or a non-authorizing comparison. | Revocation between preview and dispatch prevents the old action. |
+| POST cards/:id/archive and cards/:id/restore plus archive search | Current card and archive versions, active destination and cursor. | Race restore against a deletion preview and invalidate the stale scope. |
 
 ### Dispatch and errors
 
@@ -106,20 +106,12 @@ Propose an authenticated GET `/api/v1/desk` scoped by project, optional area, as
   "asOfSeq": 481,
   "projectId": 7,
   "counts": { "cards": 12, "pending": 3, "unread": 2 },
-  "items": [
-    {
-      "cardId": 42,
-      "revision": 8,
-      "lane": "active",
-      "runId": 11,
-      "stateVersion": 9,
-      "reason": "answer",
-      "actionRef": "question-17",
-      "resultRef": null,
-      "allowedActions": ["open", "answer"],
-      "blockedReason": null
-    }
-  ],
+  "items": [{
+    "cardId": 42, "revision": 8, "lane": "active",
+    "runId": 11, "stateVersion": 9, "reason": "answer",
+    "actionRef": "question-17", "resultRef": null,
+    "allowedActions": ["open", "answer"], "blockedReason": null
+  }],
   "next": null
 }
 ```
@@ -134,29 +126,29 @@ Use the existing event cursor for board invalidation and the scoped run cursor f
 
 Conceptual record names below are proposals. Reuse an equivalent durable record where present. Choose actual migration versions only after H0. Use immutable checksummed changes in the existing [migration system](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/db/migrations.ts).
 
-| Proposed records                    | Keys and constraints                                                                                                                                                                    | Change event and retention                                                                                                       |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Launch request and context snapshot | Project, card, run, assignment version, policy revision, role routes, disclosure manifest, source artifact references and parent run. Unique frozen context per launch.                 | Launch recorded, policy superseded. Link context to run history and its hold set.                                                |
-| Card presentation and viewed result | User plus card for favorite, last selection and display preferences. Unique user, card and result revision for viewed receipt.                                                          | Result viewed. Rebuild counts. Removing a history revision removes its view reference.                                           |
-| Agent version and membership        | Stable agent ID, immutable version, scoped membership, ordering and retirement revision. Existing areas survive until explicitly mapped.                                                | Assignment or guidance change. Historical references resolve a sanitized display snapshot.                                       |
-| Message and draft                   | Unique card plus server sequence and unique sender intent. Parent turn, target question or next-run boundary. Draft unique by user, card and composer purpose with optimistic revision. | Draft saved, queued, consumed, delivered or withdrawn. Full text follows R2 controls. Store only references in the activity log. |
-| Attachment and link                 | Project, object ID, validated size/type, content identity, state and explicit references to draft, message or result.                                                                   | Imported, linked, removed, cleanup pending. Cleanup rechecks every live reference.                                               |
-| Handoff                             | Source task, destination, request ID and explicit selected material. Unique scoped request. Foreign keys or validated references protect both tasks.                                    | Both task histories get the same transfer identity. Redact or tombstone a removed peer without resurrecting deleted content.     |
-| Project controls and runtime claims | Versioned policy, effective grant snapshot, active child, reservation, work deadline, bounded retries and external-effect receipt.                                                      | Authorization and launch decisions carry reason, actor and evidence. Unknown effects remain protected.                           |
-| Archive metadata and usage views    | Archive timestamp, prior assignment and status. Search rows scoped to project and object. Usage keyed to invocation and reporting source.                                               | Archive, restore and index invalidation. Metrics use authoritative events and optional usage facts.                              |
+| Proposed records | Keys and constraints | Change event and retention |
+| --- | --- | --- |
+| Launch request and context snapshot | Project, card, run, assignment version, policy revision, role routes, disclosure manifest, source artifact references and parent run. Unique frozen context per launch. | Launch recorded, policy superseded. Link context to run history and its hold set. |
+| Card presentation and viewed result | User plus card for favorite, last selection and display preferences. Unique user, card and result revision for viewed receipt. | Result viewed. Rebuild counts. Removing a history revision removes its view reference. |
+| Agent version and membership | Stable agent ID, immutable version, scoped membership, ordering and retirement revision. Existing areas survive until explicitly mapped. | Assignment or guidance change. Historical references resolve a sanitized display snapshot. |
+| Message and draft | Unique card plus server sequence and unique sender intent. Parent turn, target question or next-run boundary. Draft unique by user, card and composer purpose with optimistic revision. | Draft saved, queued, consumed, delivered or withdrawn. Full text follows R2 controls. Store only references in the activity log. |
+| Attachment and link | Project, object ID, validated size/type, content identity, state and explicit references to draft, message or result. | Imported, linked, removed, cleanup pending. Cleanup rechecks every live reference. |
+| Handoff | Source task, destination, request ID and explicit selected material. Unique scoped request. Foreign keys or validated references protect both tasks. | Both task histories get the same transfer identity. Redact or tombstone a removed peer without resurrecting deleted content. |
+| Project controls and runtime claims | Versioned policy, effective grant snapshot, active child, reservation, work deadline, bounded retries and external-effect receipt. | Authorization and launch decisions carry reason, actor and evidence. Unknown effects remain protected. |
+| Archive metadata and usage views | Archive timestamp, prior assignment and status. Search rows scoped to project and object. Usage keyed to invocation and reporting source. | Archive, restore and index invalidation. Metrics use authoritative events and optional usage facts. |
 
 ### Mutation and failure contract
 
 Retain same-origin authentication, allowlisted host, session expiry and CSRF rules. Every new durable command accepts a caller-owned idempotency key and relevant expected revision. Validate all resource relationships from the store, including assignments, run, project, turn, grant and file object. A new service decision verifies current policy in the same transaction as intent. Never hold a SQLite transaction while reading a provider, acquiring external processes or waiting on the network.
 
-| Result                                        | UI response and retry rule                                                                                                |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Validation or unsupported operation           | Explain the field or capability. Preserve entered values. A corrected action has a new key.                               |
-| Session expired, request denied or scope lost | Drop privileged responses and cached previews. Reauthenticate if needed. No automatic execution after login.              |
-| Revision, digest or ownership conflict        | Refresh canonical detail, show what changed and ask again. Document which action won. Never replay a stale authorization. |
-| Lost reply after commit                       | Retrieve the existing receipt by the same intent. Resume observation.                                                     |
-| Indeterminate side effect                     | Persist the hold and show evidence needed for reconciliation. Do not start another effect on timeout.                     |
-| Service restart or restored snapshot          | Reset session-sensitive views, re-evaluate capability and evidence, reopen owned work safely and reconcile before acting. |
+| Result | UI response and retry rule |
+| --- | --- |
+| Validation or unsupported operation | Explain the field or capability. Preserve entered values. A corrected action has a new key. |
+| Session expired, request denied or scope lost | Drop privileged responses and cached previews. Reauthenticate if needed. No automatic execution after login. |
+| Revision, digest or ownership conflict | Refresh canonical detail, show what changed and ask again. Document which action won. Never replay a stale authorization. |
+| Lost reply after commit | Retrieve the existing receipt by the same intent. Resume observation. |
+| Indeterminate side effect | Persist the hold and show evidence needed for reconciliation. Do not start another effect on timeout. |
+| Service restart or restored snapshot | Reset session-sensitive views, re-evaluate capability and evidence, reopen owned work safely and reconcile before acting. |
 
 Preserve [ADR 0019](../decisions/0019-f6-4-approval-expiry-scope.md) revocation and supersession semantics. Expiry of a browser session does not silently invent a durable command timeout. Reject altered target, input, access, route, approval or revision at execution. Treat missing version proof as unavailable. Add any material new expiry rule through an explicit decision first.
 
