@@ -15,6 +15,7 @@ export interface DeskItem {
   resultRef: string | null;
   allowedActions: string[];
   blockedReason: string | null;
+  cycleCap?: boolean;
   queueOrder: number | null;
   updatedAt: string;
   pendingCount?: number;
@@ -44,6 +45,7 @@ export interface AttentionItem {
   summary: string;
   allowedActions: string[];
   blockedReason: string | null;
+  cycleCap?: boolean;
   lane: string;
 }
 export interface AttentionResult {

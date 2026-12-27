@@ -26,7 +26,7 @@ export function AttentionPanel({
   const [lastChecked, setLastChecked] = useState<string | null>(null);
   const genRef = useRef(0);
   const forceRef = useRef(false);
-  const seqRef = useRef<number | null>(null);
+  const seqRef = useRef(-1);
   const viewedRevRef = useRef<number | null>(null);
   const originRef = useRef<AttentionOrigin>({
     projectId: null,
@@ -38,7 +38,7 @@ export function AttentionPanel({
 
   useEffect(() => {
     const gen = ++genRef.current;
-    seqRef.current = null;
+    seqRef.current = -1;
     setItems([]);
     setNext(null);
     setError(null);
@@ -51,7 +51,6 @@ export function AttentionPanel({
         }
         if (
           forceRef.current ||
-          seqRef.current === null ||
           result.asOfSeq > seqRef.current ||
           (result.viewedRev ?? null) !== viewedRevRef.current
         ) {
@@ -85,7 +84,7 @@ export function AttentionPanel({
     }
     try {
       const result = await fetchAttention({ pageToken: next });
-      if (result.asOfSeq < (seqRef.current ?? -1)) {
+      if (result.asOfSeq < seqRef.current) {
         return; // a newer snapshot replaced the list; this page belongs to the old one
       }
       if (
@@ -145,7 +144,7 @@ export function AttentionPanel({
                 }}
               >
                 {item.reason}: {item.summary} (card {item.cardId}, run {item.runId},{' '}
-                {item.actionRef})
+                {item.actionRef}){item.cycleCap ? ' [cycle cap]' : ''}
               </button>
               {item.resultRef && (
                 <button

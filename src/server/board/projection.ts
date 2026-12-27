@@ -43,6 +43,7 @@ export interface DeskItem {
   updatedAt: string;
   pendingCount: number;
   badges: Badge[];
+  cycleCap?: boolean;
 }
 export interface DeskResult {
   asOfSeq: number;
@@ -52,6 +53,22 @@ export interface DeskResult {
   counts: { cards: number; pending: number; unread: number };
   items: DeskItem[];
   next: string | null;
+}
+function isCycleCapPause(app: AppDatabase, runId: number, stateVersion: number): boolean {
+  const row = app
+    .statement<{ payload: string }>(
+      "SELECT payload FROM events WHERE run_id = ? AND type = 'review.cycle.cap_reached' ORDER BY seq DESC LIMIT 1",
+    )
+    .get(runId);
+  if (!row) {
+    return false;
+  }
+  try {
+    const marker = JSON.parse(row.payload) as { pausedAtVersion?: number };
+    return marker.pausedAtVersion === stateVersion;
+  } catch {
+    return false;
+  }
 }
 export interface AttentionItem {
   requestId: string;
@@ -69,6 +86,7 @@ export interface AttentionItem {
   allowedActions: string[];
   blockedReason: string | null;
   lane: DeskLane;
+  cycleCap?: boolean;
 }
 export interface AttentionResult {
   asOfSeq: number;
@@ -385,6 +403,7 @@ function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
         enqueuedAt: ev?.occurred_at ?? run.updated_at,
         enqueueSeq: ev?.seq ?? 0,
         summary: `${reason} pending for run ${run.id} (${run.state}${run.resume_reason ? ` — ${run.resume_reason}` : ''})`,
+        cycleCap: run.state === 'paused' && isCycleCapPause(app, run.id, run.state_version),
         allowedActions: ['open'],
       });
     }
@@ -480,6 +499,7 @@ function getDeskImpl(
       queueOrder: c.queue_order,
       updatedAt: c.updated_at,
       pendingCount: outstanding.length,
+      cycleCap: outstanding.some((o) => o.cycleCap === true),
       badges: outstanding.map((o) => ({ reason: o.reason, actionRef: o.actionRef })),
       ...(unread ? { _unread: true } : {}),
     } as DeskItem);

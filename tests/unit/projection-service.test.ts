@@ -306,3 +306,99 @@ describe('viewedRevision fallback', () => {
     app.close();
   });
 });
+
+describe('cycle-cap pause surfacing', () => {
+  it('flags cycleCap only when the cap marker binds to the current pause version', async () => {
+    const { getAttention, getDesk } = await import('../../src/server/board/projection.js');
+    const { appendEvent } = await import('../../src/server/board/events.js');
+    const { app, projectId } = setup();
+    const { card, run } = runTo(app, projectId, 'Cap card', 'awaiting_plan_approval');
+    let r = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion, reason: 'x' },
+      { actor: 'o' },
+    );
+    r = transitionRun(
+      app,
+      run.id,
+      {
+        to: 'paused',
+        expectedStateVersion: r.stateVersion,
+        reason: 'cap',
+        resumeReason: 'review.cycle.cap_reached',
+        resumeState: 'awaiting_plan_approval',
+      },
+      { actor: 'o' },
+    );
+    expect(
+      getAttention(app, { actor: 'o' }).items.find((i) => i.cardId === card.id)?.cycleCap,
+    ).toBe(false);
+    appendEvent(app, {
+      type: 'review.cycle.cap_reached',
+      actor: 'o',
+      runId: run.id,
+      payload: { pausedAtVersion: r.stateVersion },
+    });
+    expect(
+      getAttention(app, { actor: 'o' }).items.find((i) => i.cardId === card.id)?.cycleCap,
+    ).toBe(true);
+    expect(
+      getDesk(app, { actor: 'o', projectId }).items.find((i) => i.cardId === card.id)?.cycleCap,
+    ).toBe(true);
+    app.close();
+  });
+});
+
+describe('enqueueForQuestion earliest match', () => {
+  it('orders two open questions by their own asked events', async () => {
+    const { getAttention } = await import('../../src/server/board/projection.js');
+    const { app, projectId } = setup();
+    const { card, run } = runTo(app, projectId, 'Two Qs', 'awaiting_plan_approval');
+    let r = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion, reason: 'x' },
+      { actor: 'o' },
+    );
+    const rev = (
+      app
+        .statement<{ id: number }>(
+          'SELECT id FROM plan_revisions WHERE run_id = ? ORDER BY id DESC LIMIT 1',
+        )
+        .get(run.id) as { id: number }
+    ).id;
+    r = askRunQuestion(
+      app,
+      {
+        runId: run.id,
+        planRevisionId: rev,
+        question: 'First?',
+        expectedStateVersion: r.stateVersion,
+      },
+      { actor: 'o' },
+    ).run;
+    r = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: r.stateVersion, reason: 'x' },
+      { actor: 'o' },
+    );
+    r = askRunQuestion(
+      app,
+      {
+        runId: run.id,
+        planRevisionId: rev,
+        question: 'Second?',
+        expectedStateVersion: r.stateVersion,
+      },
+      { actor: 'o' },
+    ).run;
+    void r;
+    const items = getAttention(app, { actor: 'o' }).items.filter((i) => i.cardId === card.id);
+    expect(items).toHaveLength(2);
+    expect(items[0]!.summary).toBe('First?');
+    expect(items[0]!.enqueueSeq).toBeLessThan(items[1]!.enqueueSeq);
+    app.close();
+  });
+});

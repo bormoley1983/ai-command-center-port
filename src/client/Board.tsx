@@ -141,7 +141,7 @@ export function Board(): JSX.Element {
   // never initialize an unrelated card's selection.
   const [focusedRun, setFocusedRun] = useState<{ runId: number; cardId: number } | null>(null);
   const openRunSeqRef = useRef(0);
-  const draftsRef = useRef(new Map<number, { newGoal: string; answerText: string }>());
+  const draftsRef = useRef(new Map<number, { newGoal: string; answers: Record<string, string> }>());
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
@@ -619,6 +619,7 @@ export function Board(): JSX.Element {
                 <button type="button" onClick={() => setView({ name: 'card', cardId: i.cardId })}>
                   {i.title} — {i.lane}
                   {i.reason ? ` (${i.reason})` : ''}
+                  {i.cycleCap ? ' [cycle cap]' : ''}
                   {(i.pendingCount ?? 0) > 1 ? ` — ${i.pendingCount} pending` : ''}
                 </button>
               </li>

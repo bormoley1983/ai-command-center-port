@@ -104,9 +104,9 @@ export interface RunsPanelProps {
   /** Run to open on arrival (recovery deep-link). */
   focusedRunId?: number | null;
   /** Draft text restored when returning to this card (P07). */
-  initialDraft?: { newGoal: string; answerText: string };
+  initialDraft?: { newGoal: string; answers: Record<string, string> };
   /** Reports draft edits so the board can preserve them across navigation. */
-  onDraftChange?: (draft: { newGoal: string; answerText: string }) => void;
+  onDraftChange?: (draft: { newGoal: string; answers: Record<string, string> }) => void;
 }
 
 export function RunsPanel(props: RunsPanelProps): JSX.Element {
@@ -126,7 +126,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [newGoal, setNewGoal] = useState(initialDraft?.newGoal ?? '');
   const [localOnly, setLocalOnly] = useState(false);
-  const [answerText, setAnswerText] = useState(initialDraft?.answerText ?? '');
+  const [answerText, setAnswerText] = useState('');
   // F5-2: the cycle-cap confirmation content (loaded while the selected
   // run is paused) + the explicit consent for the accept-unresolved
   // option (the confirmation shows the findings / failed + skipped
@@ -136,10 +136,16 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // refreshed confirmation for a different pause invalidates an older
   // consent, so a stale checkmark can never authorize a new revision.
   const reportDraft = useCallback(
-    (goal: string, answer: string): void => {
-      onDraftChange?.({ newGoal: goal, answerText: answer });
+    (goal: string, answerKey: string | null, answer: string): void => {
+      onDraftChange?.({
+        newGoal: goal,
+        answers: {
+          ...(initialDraft?.answers ?? {}),
+          ...(answerKey ? { [answerKey]: answer } : {}),
+        },
+      });
     },
-    [onDraftChange],
+    [initialDraft, onDraftChange],
   );
   const [cycleCap, setCycleCap] = useState<CycleCapOptions | null>(null);
   const [cycleConsentKey, setCycleConsentKey] = useState<string | null>(null);
@@ -460,6 +466,17 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     detailMatches && detail !== null
       ? (detail.questions.find((question) => question.state === 'open') ?? null)
       : null;
+  const activeAnswerKey = openQuestion !== null ? `${run!.id}:${openQuestion.id}` : null;
+  useEffect(() => {
+    if (activeAnswerKey === null) {
+      return;
+    }
+    const saved = initialDraft?.answers?.[activeAnswerKey];
+    setAnswerText(saved ?? '');
+    // Restore once per detail/question load; typing reports through reportDraft.
+    // initialDraft is intentionally read at load time (the parent draft map
+    // is the source of truth and is updated on every keystroke).
+  }, [activeAnswerKey]);
   // F3 review P3 (gap 12): the failed-run reason comes from the SERVER
   // detail (persisted on the failed-transition event), not component
   // state — so reopening a failed run recovers the actionable reason.
@@ -523,7 +540,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
           value={newGoal}
           onChange={(event) => {
             setNewGoal(event.target.value);
-            reportDraft(event.target.value, answerText);
+            reportDraft(event.target.value, null, '');
           }}
           data-testid="new-run-goal"
           placeholder="What should this run achieve?"
@@ -828,7 +845,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                   value={answerText}
                   onChange={(event) => {
                     setAnswerText(event.target.value);
-                    reportDraft(newGoal, event.target.value);
+                    reportDraft(newGoal, `${run.id}:${openQuestion.id}`, event.target.value);
                   }}
                   data-testid="run-answer"
                 />

@@ -35,3 +35,11 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
 - Enqueue identity matches the actual `stateVersion` of the transition into the current state, so a second command approval enqueues at its own transition; recovery summaries include the resume reason.
 - Navigation captures the live focused element, selected run, and per-card RunsPanel drafts (goal/answer text), and return restores project, view, focused run, draft, and focus.
 - Browser journeys (tests/e2e/board-projection.spec.ts, chromium/firefox/webkit) cover desk project scoping, identical titles, keyboard navigation, and draft preservation; the awaiting_answer journey remains integration-level because E2E does not wire the planner provider.
+
+## Attempt-5 remediation of review 23f2801f-4250-4209-92a7-39834cf21eeb (REVIEW_FAILED on 0436e59)
+
+- Answer drafts are keyed per open question (`runId:questionId`) and restored when the detail/question arrives; goal edits preserve answer drafts, create/answer success clears the parent draft, and the card-switch clear no longer discards restored answers.
+- Paused runs surface a `cycleCap` flag when the latest `review.cycle.cap_reached` marker's `pausedAtVersion` binds to the run's current state version; attention and desk show `[cycle cap]`.
+- Second-tab marking viewed refreshes via `viewedRev` at an unchanged event watermark (unit-asserted), and a stale desktop session can no longer drop a newer result when navigating back.
+- `enqueueForQuestion` returns the earliest `question.asked` event matching the question id; two open questions order by their own asked events (unit-asserted).
+- Desktop desk rows are cleared on selection change and stale-generation/other-project responses are ignored; runs-panel answer-draft restoration is jsdom-asserted.

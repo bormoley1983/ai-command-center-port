@@ -532,3 +532,62 @@ describe('attention loadMore dedupe', () => {
     container.remove();
   });
 });
+
+describe('attention poll accepts receipt-only changes', () => {
+  it('refreshes unread counts when only viewedRev changes at the same watermark', async () => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 5,
+          viewedRev: 0,
+          counts: { pending: 1, unread: 1, cards: 1 },
+          next: null,
+          items: [
+            {
+              requestId: 'review-1-2',
+              reason: 'review',
+              summary: 'review pending',
+              cardId: 1,
+              runId: 1,
+              revision: 2,
+              resultRef: 'run-1-2',
+            },
+          ],
+        }),
+      )
+      .mockResolvedValue(
+        ok({
+          asOfSeq: 5,
+          viewedRev: 1,
+          counts: { pending: 1, unread: 0, cards: 1 },
+          next: null,
+          items: [
+            {
+              requestId: 'review-1-2',
+              reason: 'review',
+              summary: 'review pending',
+              cardId: 1,
+              runId: 1,
+              revision: 2,
+              resultRef: 'run-1-2',
+            },
+          ],
+        }),
+      );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(container.textContent).toContain('unread 0');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});

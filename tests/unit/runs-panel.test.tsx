@@ -1355,6 +1355,30 @@ describe('runs panel — questions, cancel, resume', () => {
     expect(byTestId('question-controls')).toBeNull();
   });
 
+  it('restores the answer draft for the open question after leaving and returning', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_answer', stateVersion: 5 }), {
+      questions: [
+        {
+          id: 200,
+          runId: 50,
+          planRevisionId: 100,
+          question: 'Which database should I use?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: null,
+          answer: null,
+          state: 'open',
+        },
+      ],
+    });
+    await openCard(10);
+    setInput('run-answer', 'Partial answer');
+    click('back-to-board');
+    await settle();
+    click('card-10');
+    await settle();
+    expect((byTestId('run-answer') as HTMLInputElement).value).toBe('Partial answer');
+  });
+
   it('renders no question controls when awaiting_answer has no open question', async () => {
     seedRun(10, run({ id: 50, state: 'awaiting_answer', stateVersion: 5 }));
     await openCard(10);
