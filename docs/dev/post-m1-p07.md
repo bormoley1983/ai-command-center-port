@@ -207,3 +207,25 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
 - Full suite 3950 passed / 36 skipped; coverage all 217 modules
   > = 90%; Playwright board journeys 9 passed across Chromium,
   > Firefox and WebKit.
+
+## Remediation: review c2a8d636 (attempt 14)
+
+- Finding 1 (High): on rebuild exhaustion (retry bound reached with a cursor
+  still outstanding), the success block previously overwrote the requested
+  depth with the partial `fetched` count and cleared stale, so an equal
+  refresh had no depth gap to resume. The rebuild now retains the previous
+  requested range (`deskLoadedPagesRef` untouched) and marks the desk stale,
+  so an equal refresh resumes the tail. Regression test: three-page desk,
+  three successive mismatches, then a stable equal refresh recovers all
+  three pages with exact IDs and no manual paging.
+- Finding 2 (Medium): the viewedRev-only restart test previously served
+  revision 1 on both the confirmed first page and its continuation. It now
+  confirms revision 1 with the continuation deferred, releases the
+  continuation at revision 2, and verifies a fresh revision-2 first page
+  with a distinct card and cursor is installed and Load more works on the
+  remaining cursor.
+- Evidence: `npx vitest run tests/unit/board.test.tsx` 71 passed;
+  `npm run test:coverage` 3952 passed / 36 skipped, all 217 modules >= 90%;
+  lint, `npx tsc --noEmit`, prettier, `npm run build`, `npm run smoke:dist`
+  PASS; Playwright `tests/e2e/board-projection.spec.ts --workers=1` 9 passed
+  (Chromium, Firefox, WebKit).

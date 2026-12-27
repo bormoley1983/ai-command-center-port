@@ -120,6 +120,8 @@ const deskDeferred: Array<{
 }> = [];
 const deskFailKeys = new Set<string>();
 const deskDeferOnce = new Map<string, number>(); // key -> fetches to skip before deferring once
+// FIFO of responses per planKey, checked before deskPlan.
+let deskPlanQueue = new Map<string, unknown[]>();
 let deskViewedRevOverride: number | null = null;
 let calls: Array<{ url: string; init: RequestInit | undefined }>;
 let pendingCardResolvers: Array<(cards: CardWithLatest[]) => void> = [];
@@ -232,6 +234,13 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       const pid = new URLSearchParams(url.split('?')[1] ?? '').get('projectId') ?? '1';
       const tok = new URLSearchParams(url.split('?')[1] ?? '').get('pageToken') ?? '';
       const planKey = `${pid}|${tok}`;
+      const queued = deskPlanQueue.get(planKey);
+      if (queued !== undefined && queued.length > 0) {
+        const next = queued.shift();
+        if (next !== undefined) {
+          return ok(next);
+        }
+      }
       if (deskPlan !== null && planKey in deskPlan) {
         if (deskFailKeys.has(planKey)) {
           return Promise.reject(new Error('desk fetch failed'));
@@ -388,6 +397,7 @@ function resetState(): void {
   deskDeferred.length = 0;
   deskFailKeys.clear();
   deskDeferOnce.clear();
+  deskPlanQueue = new Map();
   deferDeskPage2 = false;
   pendingDeskResolvers.length = 0;
   runDetailFixture = null;
@@ -1999,6 +2009,126 @@ describe('P07 desk projection', () => {
     expect(container.textContent).toContain('First desk card');
     expect(container.textContent).toContain('Second desk card');
     expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('retains the requested range on restart exhaustion and recovers on an equal refresh', async () => {
+    resetState();
+    const mk = (seq: number): Record<string, unknown> => ({
+      '1|': deskPageOf(1, seq, 't2', [deskItemOf(1, 11, `Seq${seq} first desk card`)]),
+      '1|t2': deskPageOf(1, seq, 't3', [deskItemOf(1, 12, `Seq${seq} second desk card`)]),
+      '1|t3': deskPageOf(1, seq, null, [deskItemOf(1, 13, `Seq${seq} third desk card`)]),
+    });
+    deskPlan = mk(3);
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    clickDeskMore();
+    await settle();
+    expect(container.textContent).toContain('Seq3 third desk card');
+    // Three successive mismatches: confirm seq 4, then continuations
+    // report 5, 6 and 7, each followed by a fresh first page at the
+    // newer tuple. The retry bound exhausts with a cursor remaining.
+    deskPlanQueue.set('1|', [
+      deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'Seq4 first desk card')]),
+      deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'Seq4 first desk card')]),
+      deskPageOf(1, 5, 't2', [deskItemOf(1, 11, 'Seq5 first desk card')]),
+      deskPageOf(1, 6, 't2', [deskItemOf(1, 11, 'Seq6 first desk card')]),
+      deskPageOf(1, 7, 't2', [deskItemOf(1, 11, 'Seq7 first desk card')]),
+    ]);
+    deskPlanQueue.set('1|t2', [
+      deskPageOf(1, 5, 't3', [deskItemOf(1, 12, 'Seq5 second desk card')]),
+      deskPageOf(1, 6, 't3', [deskItemOf(1, 12, 'Seq6 second desk card')]),
+      deskPageOf(1, 7, 't3', [deskItemOf(1, 12, 'Seq7 second desk card')]),
+    ]);
+    deskPlan = {
+      '1|': deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'Seq4 first desk card')]),
+      '1|t3': deskPageOf(1, 7, null, [deskItemOf(1, 13, 'Seq7 third desk card')]),
+    };
+    refreshDesk();
+    await settle(); // pending hold at seq 4
+    refreshDesk();
+    await settle(10); // confirm seq 4; rebuild exhausts after three restarts
+    expect(container.textContent).toContain('(stale)');
+    expect(container.textContent).toContain('Seq7 first desk card');
+    // Stable equal refresh at seq 7: resume the retained three-page range.
+    deskPlan = mk(7);
+    refreshDesk();
+    await settle();
+    expect(container.textContent).toContain('Seq7 first desk card');
+    expect(container.textContent).toContain('Seq7 second desk card');
+    expect(container.textContent).toContain('Seq7 third desk card');
+    expect(container.textContent).not.toContain('(stale)');
+    expect(
+      [...container.querySelectorAll('button')].some((b) =>
+        b.textContent?.includes('Load more desk'),
+      ),
+    ).toBe(false);
+  });
+
+  it('restarts on a viewedRev-only continuation mismatch', async () => {
+    resetState();
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')], 0),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')], 0),
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    // Confirm viewedRev 1 with the rebuild continuation deferred.
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')], 1),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')], 1),
+    };
+    deskDeferred.push({
+      key: '1|t2',
+      resolve: () => undefined,
+      reject: () => undefined,
+      live: false,
+    });
+    refreshDesk();
+    await settle(); // pending hold at viewedRev 1
+    refreshDesk();
+    await settle(); // confirm, rebuild continuation deferred
+    const pending = deskDeferred.filter((d) => d.key === '1|t2' && d.live);
+    expect(pending.length).toBe(1);
+    const firstPageCallsBefore = calls.filter((c) => c.url === '/api/v1/desk?projectId=1').length;
+    // The continuation now reports viewedRev 2, so the rebuild must
+    // restart from a fresh first page at viewedRev 2.
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'Rev2 first desk card')], 2),
+      '1|t2': deskPageOf(1, 3, 't3', [deskItemOf(1, 12, 'Rev2 second desk card')], 2),
+      '1|t3': deskPageOf(1, 3, null, [deskItemOf(1, 13, 'Rev2 third desk card')], 2),
+    };
+    for (const d of pending) {
+      d.resolve(deskPageOf(1, 3, 't3', [deskItemOf(1, 12, 'Rev2 second desk card')], 2));
+    }
+    await settle(10);
+    expect(calls.filter((c) => c.url === '/api/v1/desk?projectId=1').length).toBeGreaterThan(
+      firstPageCallsBefore,
+    );
+    expect(container.textContent).toContain('Rev2 first desk card');
+    expect(container.textContent).toContain('Rev2 second desk card');
+    expect(container.textContent).not.toContain('First desk card');
+    expect(container.textContent).not.toContain('(stale)');
+    clickDeskMore();
+    await settle();
+    expect(container.textContent).toContain('Rev2 third desk card');
   });
 
   it('renders desk lane, reason and pending count for the selected project', async () => {

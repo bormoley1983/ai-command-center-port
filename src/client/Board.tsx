@@ -337,6 +337,15 @@ export function Board(): JSX.Element {
         currentToken = cont.next;
       }
       if (deskRebuildIdRef.current === rebuildId) {
+        if (currentToken !== null && fetched < target) {
+          // Retry bound exhausted with a cursor still outstanding:
+          // retain the previous requested range (deskLoadedPagesRef
+          // still holds the target) and mark stale so an equal refresh
+          // can resume the tail instead of treating this as complete.
+          deskRebuildActiveRef.current = false;
+          setDeskStale(true);
+          return;
+        }
         deskLoadedPagesRef.current = fetched;
         deskDisplayedPagesRef.current = fetched;
         deskRebuildActiveRef.current = false;
