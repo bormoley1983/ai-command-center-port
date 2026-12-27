@@ -115,7 +115,17 @@ export function recordApprovedRelease(
   ) {
     return true; // duplicate approval path: release already recorded
   }
-  const mode = intent.mode === 'yolo' ? 'yolo' : 'manual';
+  // Decide from the project's CURRENT mode/revision, not the intent's
+  // snapshot: a YOLO->Manual switch (or re-enable) before approval must
+  // not resurrect automatic authority from a stale intent. Only a
+  // still-current YOLO authority yields a pending (claimable) release;
+  // anything else records an explicit Manual hold bound to the
+  // current revision, so Proceed stays available and claims refuse.
+  const run = getRun(app, runId);
+  const current = run !== undefined ? getLaunchMode(app, run.projectId) : undefined;
+  const automatic = current?.mode === 'yolo' && current.revision === intent.mode_revision;
+  const mode: 'manual' | 'yolo' = automatic ? 'yolo' : 'manual';
+  const modeRevision = current?.revision ?? intent.mode_revision;
   const now = (deps.now?.() ?? new Date()).toISOString();
   const res = app
     .statement(
@@ -127,7 +137,7 @@ export function recordApprovedRelease(
       planRevision,
       decisionId,
       mode,
-      intent.mode_revision,
+      modeRevision,
       mode === 'yolo' ? 'pending' : 'held',
       now,
     );
@@ -142,7 +152,7 @@ export function recordApprovedRelease(
         runId,
         planRevision,
         mode,
-        modeRevision: intent.mode_revision,
+        modeRevision,
       },
     },
     { now: deps.now },
@@ -237,6 +247,7 @@ export type NextAction =
   | { kind: 'inspect-resume'; state: string }
   | { kind: 'inspect-result'; state: string }
   | { kind: 'inspect-activity'; state: string }
+  | { kind: 'resume-worker-step'; releaseId: number; state: string }
   | { kind: 'none'; state: string };
 
 export function getNextAction(app: AppDatabase, runId: number): NextAction {
@@ -266,6 +277,17 @@ export function getNextAction(app: AppDatabase, runId: number): NextAction {
     return { kind: 'inspect-result', state: run.state };
   }
   if (run.state === 'executing') {
+    // Recoverable worker work: a released run with no proposal yet may
+    // have lost the browser's post-Proceed worker request (tab closed,
+    // response lost). Offer the durable, release-bound resume step so
+    // reload/restart recovers it instead of stranding the run.
+    const release = getLatestRelease(app, runId);
+    const hasProposal =
+      app.statement('SELECT 1 AS one FROM proposals WHERE run_id = ? LIMIT 1').get(runId) !==
+      undefined;
+    if (release !== null && release.state === 'released' && !hasProposal) {
+      return { kind: 'resume-worker-step', releaseId: release.id, state: run.state };
+    }
     return { kind: 'inspect-activity', state: run.state };
   }
   return { kind: 'none', state: run.state };
@@ -379,15 +401,17 @@ export function claimRelease(
     }
     const current = getLaunchMode(app, run.projectId);
     if (current.mode !== 'yolo' || current.revision !== release.modeRevision) {
+      // Stale automatic authority must not strand the work: demote to a
+      // Manual hold (same id) so explicit Proceed remains available.
       app
         .statement(
-          "UPDATE execution_releases SET state = 'superseded' WHERE id = ? AND state = 'pending'",
+          "UPDATE execution_releases SET state = 'held', mode = 'manual', mode_revision = ? WHERE id = ? AND state = 'pending'",
         )
-        .run(release.id);
+        .run(current.revision, release.id);
       appendEvent(
         app,
         {
-          type: 'execution.release-superseded',
+          type: 'execution.release-held',
           actor: deps.actor,
           runId: run.id,
           payload: { releaseId: release.id, runId: run.id, reason: 'mode-revision-mismatch' },

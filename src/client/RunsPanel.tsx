@@ -351,7 +351,26 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
       proceedRun(run.id, releaseId, expectedRunVersion).then(async () => {
         // Proceed authorized execution: drive exactly one first worker
         // step (idempotent per release). No worker call before this.
-        await requestWorkerStep(run.id, releaseId).catch(() => undefined);
+        // Failures surface via onSubmit (not swallowed): the run stays
+        // executing and a reload offers the durable resume step.
+        await requestWorkerStep(run.id, releaseId);
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  const handleResumeWorkerStep = async (): Promise<void> => {
+    if (
+      detail === null ||
+      detail.nextAction?.kind !== 'resume-worker-step' ||
+      detail.nextAction.releaseId === undefined
+    ) {
+      return;
+    }
+    const run = detail.run;
+    const releaseId = detail.nextAction.releaseId;
+    await onSubmit('resume-worker-step', () =>
+      requestWorkerStep(run.id, releaseId).then(async () => {
         await loadDetail(run.id);
       }),
     );
@@ -946,6 +965,19 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                   data-testid="proceed-approved-plan"
                 >
                   Proceed — run approved plan
+                </button>
+              </div>
+            )}
+
+            {detail?.nextAction?.kind === 'resume-worker-step' && (
+              <div className="decision-controls">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleResumeWorkerStep()}
+                  data-testid="resume-worker-step"
+                >
+                  Resume worker step
                 </button>
               </div>
             )}

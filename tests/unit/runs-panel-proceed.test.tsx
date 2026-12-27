@@ -18,7 +18,7 @@ const proceedRunMock = hoisted.proceedRunMock;
 const workerStepMock = hoisted.workerStepMock;
 vi.mock('../../src/client/runs-api.js', () => ({
   listRuns: vi.fn(async () => ({ runs: [runFixture] })),
-  getRun: vi.fn(async () => detailFixture),
+  getRun: vi.fn(async () => currentDetail),
   proceedRun: hoisted.proceedRunMock,
   requestWorkerStep: hoisted.workerStepMock,
   getCycleCap: vi.fn(async () => ({ available: false })),
@@ -41,7 +41,7 @@ const runFixture: RunRecord = {
   updatedAt: '2026-06-01T12:00:00.000Z',
   cycleExtension: 0,
 };
-const detailFixture: RunDetail = {
+let currentDetail: RunDetail = {
   run: runFixture,
   planRevisions: [],
   questions: [],
@@ -50,6 +50,7 @@ const detailFixture: RunDetail = {
   cycleCapPause: false,
   nextAction: { kind: 'release-approved-step', releaseId: 7, expectedRunVersion: 3 },
 };
+const defaultDetail = currentDetail;
 
 let root: Root | undefined;
 let container: HTMLDivElement;
@@ -65,6 +66,7 @@ afterEach(async () => {
   container.remove();
   proceedRunMock.mockClear();
   workerStepMock.mockClear();
+  currentDetail = defaultDetail;
 });
 
 describe('RunsPanel Proceed', () => {
@@ -92,6 +94,41 @@ describe('RunsPanel Proceed', () => {
     });
     expect(onSubmit).toHaveBeenCalledWith('proceed', expect.any(Function));
     expect(proceedRunMock).toHaveBeenCalledWith(1, 7, 3);
+    expect(workerStepMock).toHaveBeenCalledTimes(1);
+    expect(workerStepMock).toHaveBeenCalledWith(1, 7);
+  });
+});
+
+describe('RunsPanel resume worker step', () => {
+  it('renders resume control for released runs with no proposal and drives one worker step', async () => {
+    currentDetail = {
+      ...defaultDetail,
+      run: { ...defaultDetail.run, state: 'executing' },
+      nextAction: { kind: 'resume-worker-step', releaseId: 7 },
+    };
+    const onSubmit = vi.fn(async (_label: string, run: (key: string) => Promise<void>) => {
+      await run('k1');
+    });
+    await act(async () => {
+      root!.render(
+        createElement(RunsPanel, {
+          cardId: 11,
+          projectId: 1,
+          busy: false,
+          onSubmit,
+          refreshTick: 0,
+        }),
+      );
+    });
+    const button = container.querySelector(
+      '[data-testid="resume-worker-step"]',
+    ) as HTMLButtonElement | null;
+    expect(button).not.toBeNull();
+    expect(container.querySelector('[data-testid="proceed-approved-plan"]')).toBeNull();
+    await act(async () => {
+      button!.click();
+    });
+    expect(onSubmit).toHaveBeenCalledWith('resume-worker-step', expect.any(Function));
     expect(workerStepMock).toHaveBeenCalledTimes(1);
     expect(workerStepMock).toHaveBeenCalledWith(1, 7);
   });

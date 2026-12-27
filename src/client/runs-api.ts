@@ -364,15 +364,29 @@ export function proceedRun(
  * replay the same ledger entry instead of invoking the worker twice.
  * Never called before Proceed — no worker progress before release.
  */
-export function requestWorkerStep(
+export async function requestWorkerStep(
   runId: number,
   releaseId: number,
 ): Promise<{ ok: boolean; duplicate: boolean }> {
-  return mutate(
+  const approval = await mutate<{ ok: boolean; duplicate: boolean; requested?: boolean }>(
     `/api/v1/runs/${String(runId)}/worker/commands/approval`,
     `worker-step-${String(runId)}-${String(releaseId)}`,
     {},
   );
+  // Command-free path: when no command approval is pending, the
+  // eligible service-owned step is assembling the proposal from the
+  // frozen approved plan (executing -> reviewing). Deterministic
+  // release-bound key makes duplicate retries replay, not re-invoke.
+  if (approval.requested === false) {
+    // An empty patch requires an analysis result; supplying one is
+    // harmless for file-operation plans (stored alongside the patch).
+    return mutate(
+      `/api/v1/runs/${String(runId)}/worker/proposal`,
+      `worker-proposal-${String(runId)}-${String(releaseId)}`,
+      { analysisResult: { summary: 'Worker step after release: no commands in approved plan' } },
+    );
+  }
+  return approval;
 }
 
 export function getRun(runId: number): Promise<RunDetail> {

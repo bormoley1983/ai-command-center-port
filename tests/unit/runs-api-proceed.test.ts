@@ -15,7 +15,10 @@ describe('runs-api proceed / worker step', () => {
       'fetch',
       vi.fn(async (url: string, init: RequestInit) => {
         calls.push({ url, init });
-        return new Response(JSON.stringify({ ok: true, duplicate: false }), { status: 200 });
+        const body = url.endsWith('/worker/commands/approval')
+          ? { ok: true, duplicate: false, requested: false }
+          : { ok: true, duplicate: false };
+        return new Response(JSON.stringify(body), { status: 200 });
       }),
     );
     await proceedRun(1, 7, 3);
@@ -32,5 +35,25 @@ describe('runs-api proceed / worker step', () => {
     expect((calls[1]?.init.headers as Record<string, string>)['idempotency-key']).toBe(
       'worker-step-1-7',
     );
+    // Command-free path: no approval requested -> assemble proposal.
+    expect(calls[2]?.url).toBe('/api/v1/runs/1/worker/proposal');
+    expect((calls[2]?.init.headers as Record<string, string>)['idempotency-key']).toBe(
+      'worker-proposal-1-7',
+    );
+  });
+
+  it('stops at command approval when one is requested (consent preserved)', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(url);
+        return new Response(JSON.stringify({ ok: true, duplicate: false, requested: true }), {
+          status: 200,
+        });
+      }),
+    );
+    await requestWorkerStep(2, 9);
+    expect(calls).toEqual(['/api/v1/runs/2/worker/commands/approval']);
   });
 });

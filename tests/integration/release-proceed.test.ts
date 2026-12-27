@@ -134,6 +134,24 @@ describe('P03 release claim and next-action variants', () => {
     app.close();
   });
 
+  it('released run with no proposal offers recoverable resume-worker-step', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const release = getLatestRelease(app, runId)!;
+    proceedRelease(app, runId, release.id, 3, { actor: 'owner' });
+    const action = getNextAction(app, runId);
+    expect(action).toEqual({
+      kind: 'resume-worker-step',
+      releaseId: release.id,
+      state: 'executing',
+    });
+    app.close();
+  });
+
   it('next-action maps blocker and result states', () => {
     const { app, runId } = seed('manual');
     app.statement("UPDATE runs SET state='awaiting_answer' WHERE id=1").run();
@@ -298,6 +316,62 @@ describe('P03 findings regressions (attempt-2)', () => {
     app.statement("UPDATE execution_releases SET state='released' WHERE id=?").run(releaseId);
     expect(() => proceedRelease(app, runId, releaseId, 3, { actor: 'owner' })).toThrow(
       /already claimed/,
+    );
+    app.close();
+  });
+
+  it('YOLO->Manual switch before approval records a Manual hold, not stale YOLO authority', () => {
+    const { app, runId } = seed('yolo');
+    setLaunchMode(app, 1, { mode: 'manual', expectedRevision: 1 }, { actor: 'owner' });
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const release = getLatestRelease(app, runId);
+    expect(release?.state).toBe('held');
+    expect(release?.mode).toBe('manual');
+    expect(release?.modeRevision).toBe(2);
+    expect(claimRelease(app, runId, release!.id, { actor: 'scheduler' })).toBeNull();
+    expect(proceedRelease(app, runId, release!.id, 3, { actor: 'owner' }).run.state).toBe(
+      'executing',
+    );
+    app.close();
+  });
+
+  it('YOLO re-enabled before approval still holds: revision moved, stale authority refused', () => {
+    const { app, runId } = seed('yolo');
+    setLaunchMode(app, 1, { mode: 'manual', expectedRevision: 1 }, { actor: 'owner' });
+    setLaunchMode(app, 1, { mode: 'yolo', expectedRevision: 2 }, { actor: 'owner' });
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const release = getLatestRelease(app, runId);
+    expect(release?.state).toBe('held');
+    expect(claimRelease(app, runId, release!.id, { actor: 'scheduler' })).toBeNull();
+    expect(proceedRelease(app, runId, release!.id, 3, { actor: 'owner' }).run.state).toBe(
+      'executing',
+    );
+    app.close();
+  });
+
+  it('claim on mode-revision mismatch demotes pending release to held instead of superseding it', () => {
+    const { app, runId } = seed('yolo');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const releaseId = getLatestRelease(app, runId)!.id;
+    // Bypass supersedePendingReleases (direct revision bump) so the
+    // release stays pending while authority has moved on.
+    app.statement('UPDATE projects SET launch_mode_revision = 2 WHERE id = 1').run();
+    expect(claimRelease(app, runId, releaseId, { actor: 'scheduler' })).toBeNull();
+    expect(getLatestRelease(app, runId)?.state).toBe('held');
+    expect(proceedRelease(app, runId, releaseId, 3, { actor: 'owner' }).run.state).toBe(
+      'executing',
     );
     app.close();
   });

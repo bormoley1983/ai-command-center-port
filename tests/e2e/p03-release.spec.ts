@@ -79,6 +79,7 @@ test.afterEach(async () => {
 });
 
 test('Manual approval holds until Proceed, which releases exactly once', async ({ page }) => {
+  test.setTimeout(90_000);
   await signIn(page);
   const alias = await ensureProjectWithPrefix(
     page,
@@ -135,7 +136,25 @@ test('Manual approval holds until Proceed, which releases exactly once', async (
   );
   expect(plannerCallsBeforeApprove).toBeGreaterThan(0);
 
-  // Proceed through the UI; the run leaves awaiting_plan_approval.
+  // Proceed through the UI: releases the run and drives exactly one
+  // worker step. This fixture has no commands, so the step assembles
+  // the proposal from the frozen plan (executing -> reviewing) with
+  // no additional provider calls.
   await page.getByTestId('proceed-approved-plan').click();
-  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, { timeout: 15_000 });
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+    timeout: 15_000,
+  });
+  expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(
+    plannerCallsBeforeApprove,
+  );
+  // Reload: no stranded Proceed/resume control once the proposal exists.
+  await page.reload();
+  const cardAfterReload = page.getByRole('button', { name: /P03 browser run/ }).first();
+  await expect(cardAfterReload).toBeVisible({ timeout: 15_000 });
+  await cardAfterReload.click();
+  await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+    timeout: 15_000,
+  });
+  await expect(page.getByTestId('resume-worker-step')).toHaveCount(0);
 });
