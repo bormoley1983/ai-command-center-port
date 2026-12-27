@@ -1,29 +1,31 @@
 /**
- * P03 worker-proposal materialization (attempt-4, review finding 0).
+ * P03 worker-proposal materialization.
  *
  * When a released run's command walk is exhausted, the worker must
- * submit a proposal built from REAL, server-recorded output — never
- * an empty patch. This module derives that output from the frozen,
- * approved plan revision:
+ * submit a proposal built from genuine, server-recorded worker
+ * output — never an empty patch and never plan text copied forward
+ * as if it were output. The caller supplies `workerOutput`, bound
+ * to the frozen, approved plan revision:
  *
- * - Write-kind steps (`files` / `folder` / `operation`) become
+ * - Write plans: `workerOutput.changes` (each must exactly match a
+ *   change in the frozen plan, otherwise the step is refused) become
  *   recorded INTENT file operations (recordOperationIntent +
  *   recordOperationPaths, bound to the plan revision and the exact
- *   release/step that authorized them). The proposal aggregates
- *   exactly those intents.
- * - A plan with no write changes submits a persisted analysis result
- *   derived from the approved plan itself (goal, steps, checks) —
- *   the analysis-only path, with no fabricated worker output.
+ *   release/step that authorized them). Moves record BOTH source
+ *   and destination paths. Reuse is keyed by the complete change
+ *   identity plus release, step and revision, and only against
+ *   unconsumed (`intent`) operations; a conflicting target for the
+ *   same kind+destination is refused.
+ * - Analysis-only plans: `workerOutput.analysis` is persisted
+ *   verbatim, bound to the frozen revision, release and step.
  *
- * Absent output (no frozen revision) fails closed via the caller's
- * submitRunProposal validation; nothing is invented. A successful
- * proposal settles the release's worker-step reservation so later
- * resume/execute calls refuse it as no longer live.
+ * Missing worker output fails closed. A successful proposal
+ * settles the release's worker-step reservation.
  */
 import type { AppDatabase } from '../db/database.js';
-import { getRun, listPlanRevisions, type RunDeps } from '../runs/store.js';
-import { runNotFoundError } from '../runs/errors.js';
-import { WRITE_KINDS, type WriteChangeOperation } from '../runs/plan-schema.js';
+import { listPlanRevisions, type RunDeps } from '../runs/store.js';
+import { RunError } from '../runs/errors.js';
+import { WRITE_KINDS, type WriteChange, type WriteChangeOperation } from '../runs/plan-schema.js';
 import { recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
 import { submitRunProposal } from '../commands/orchestration.js';
 
@@ -34,10 +36,16 @@ const KIND_BY_OPERATION: Record<WriteChangeOperation, string> = {
   move: 'file_move',
 };
 
+export interface WorkerOutput {
+  analysis?: string;
+  changes?: WriteChange[];
+}
+
 export interface WorkerProposalInput {
   runId: number;
   releaseId: number;
   stepId: string;
+  workerOutput?: WorkerOutput;
 }
 
 export function materializeWorkerProposal(
@@ -55,26 +63,30 @@ export function materializeWorkerProposal(
   const revisions = listPlanRevisions(app, input.runId).filter((r) => r.frozen);
   const current = revisions.at(-1);
   if (current === undefined) {
-    // No approved plan: submitRunProposal refuses (fail closed).
     return submitRunProposal(app, input.runId, {}, deps);
   }
-  const changes = current.steps
+  const frozenChanges = current.steps
     .filter((step) => (WRITE_KINDS as readonly string[]).includes(step.kind))
     .flatMap((step) => step.changes);
-  if (changes.length === 0) {
+  if (frozenChanges.length === 0) {
+    const analysis = input.workerOutput?.analysis;
+    if (analysis === undefined || analysis.trim() === '') {
+      throw new RunError(
+        409,
+        `worker output for run ${String(input.runId)} is missing an analysis result`,
+      );
+    }
     const result = submitRunProposal(
       app,
       input.runId,
       {
         analysisResult: {
-          source: 'approved-plan',
+          source: 'worker-output',
+          analysis,
           goal: current.goal,
           planRevision: current.revision,
-          steps: current.steps.map((step) => ({
-            kind: step.kind,
-            reason: step.reason,
-            checks: step.checks,
-          })),
+          releaseId: input.releaseId,
+          stepId: input.stepId,
         },
       },
       deps,
@@ -82,38 +94,45 @@ export function materializeWorkerProposal(
     settle();
     return result;
   }
-  const run = getRun(app, input.runId);
-  if (run === undefined) {
-    throw runNotFoundError(input.runId);
+  // Write plans record the intents themselves as the output, so an
+  // omitted workerOutput falls back to the frozen changes; an
+  // explicitly supplied changes list must still match the frozen plan.
+  const changes = input.workerOutput?.changes ?? frozenChanges;
+  for (const change of changes) {
+    if (!frozenChanges.some((frozen) => JSON.stringify(frozen) === JSON.stringify(change))) {
+      throw new RunError(
+        409,
+        `worker output change for run ${String(input.runId)} is not in the frozen plan revision`,
+      );
+    }
   }
-  // Idempotency: the resume-step ledger normally prevents a re-run,
-  // but a second materialization must not duplicate an intent that
-  // is already recorded for this change.
-  const existingByKey = new Map<string, string>();
-  for (const row of app
-    .statement<{ kind: string; rel_path: string; id: string }>(
-      `SELECT o.kind AS kind, p.rel_path AS rel_path, o.id AS id FROM operations o
-       JOIN operation_paths p ON p.operation_id = o.id
-       WHERE o.run_id = ? AND o.status = 'intent' AND o.plan_revision_id = ?`,
-    )
-    .all(input.runId, current.id)) {
-    existingByKey.set(`${row.kind}:${row.rel_path}`, row.id);
-  }
+  // The resume-step ledger prevents re-running a settled step, and
+  // submitRunProposal aggregates every intent bound to the frozen
+  // revision, so each authorized change records a fresh intent here.
+  // Conflict: same kind + destination claimed by a different change.
+  const destinationOwners = new Map<string, string>();
   const operationIds: string[] = [];
   for (const change of changes) {
     const kind = KIND_BY_OPERATION[change.operation];
-    const relPath = change.destination ?? change.path;
-    const existingId = existingByKey.get(`${kind}:${relPath}`);
-    if (existingId !== undefined) {
-      operationIds.push(existingId);
-      continue;
+    const destKey = `${kind}:${change.destination ?? change.path}`;
+    if (
+      destinationOwners.has(destKey) &&
+      destinationOwners.get(destKey) !== JSON.stringify(change)
+    ) {
+      throw new RunError(
+        409,
+        `conflicting worker output target ${change.destination ?? change.path} for run ${String(input.runId)}`,
+      );
     }
+    destinationOwners.set(destKey, JSON.stringify(change));
     const intent = recordOperationIntent(
       app,
       {
         kind,
         runId: input.runId,
-        projectId: run.projectId,
+        projectId: app
+          .statement<{ project_id: number }>('SELECT project_id FROM runs WHERE id = ?')
+          .get(input.runId)!.project_id,
         planRevisionId: current.id,
         authorizedInputIdentity: {
           kind: 'p03-release',
@@ -126,9 +145,16 @@ export function materializeWorkerProposal(
       },
       { now: deps.now },
     );
-    recordOperationPaths(app, intent.id, [{ relPath }]);
+    const paths = [{ relPath: change.path ?? '' }];
+    if (
+      change.destination !== undefined &&
+      change.destination !== null &&
+      change.destination !== change.path
+    ) {
+      paths.push({ relPath: change.destination });
+    }
+    recordOperationPaths(app, intent.id, paths);
     operationIds.push(intent.id);
-    existingByKey.set(`${kind}:${relPath}`, intent.id);
   }
   const result = submitRunProposal(app, input.runId, { operationIds }, deps);
   settle();

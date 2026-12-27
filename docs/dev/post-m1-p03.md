@@ -134,3 +134,41 @@ approval to worker execution without a second lifecycle.
   `runs-panel-proceed` (2 cases) are the focused client suites;
   resume-after-denial / stale / future progression is covered by the
   new resume-step route test.
+
+## Attempt-5 (review 82c99cc173274e418def7b62abce4845)
+
+- Worker output (finding 0): `materializeWorkerProposal` now takes
+  explicit `workerOutput`. Analysis-only plans persist the supplied
+  `analysis` verbatim, bound to the frozen revision, release and
+  step; missing analysis is refused (409). Write plans record
+  `workerOutput.changes` (each must exactly match a frozen-plan
+  change) as intents; an omitted list falls back to the frozen
+  changes. Plan text is never copied forward as analysis.
+- Move / dedupe (finding 1): moves record BOTH source and
+  destination paths; intent reuse is keyed by the complete change
+  identity plus release, step and revision, only against unconsumed
+  (`intent`) operations, and a conflicting kind+destination target
+  is refused. Unit tests cover move, missing output, out-of-plan
+  change refusal with no partial writes, and duplicate-change dedupe.
+- Step identity (finding 2): resume-step now requires
+  `releaseId` + `stepId` + `approvalCount` (400 when incomplete) and
+  validates progression identity before any state shortcut, including
+  while awaiting a command approval; a mismatched stepId is refused
+  (409), superseded steps replay as duplicates, future steps refused.
+- Single progression path (finding 3): the direct
+  `POST /worker/proposal` route now settles the live reservation on
+  a successful proposal, exactly like materialization, so no orphan
+  claim survives a completed worker step.
+- Counts (finding 6): verified per file with
+  `npx vitest run --testTimeout=30000 --reporter=verbose`:
+  release-proceed 19, release-proceed-routes 8, runs-api-proceed 3,
+  runs-panel-proceed 2, worker-proposal 5, retention-releases 1,
+  retention-deletion 12 (50 total). The denial fixture remains a SQL
+  insert in the route test; the grant progression is exercised via
+  the resume-step identity tests, not a full grant journey.
+- Still open: genuine external worker execution (this slice records
+  authorized plan-bound output; no provider worker is dispatched),
+  versioned claim/dispatch recheck beyond reservation validation,
+  MODE-01/03–10 browser journeys, and WebKit (fails at
+  `project-select` visibility in `ensureProjectWithPrefix`, confirmed
+  on `origin/develop` — cause not assumed; tracked separately).

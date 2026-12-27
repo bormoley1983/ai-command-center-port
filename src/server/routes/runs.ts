@@ -1234,13 +1234,26 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           key,
           resourceType: 'run.worker.proposal',
           intent: { runId, analysisResult: body.analysisResult ?? null },
-          apply: () =>
-            submitRunProposal(
+          apply: () => {
+            const proposal = submitRunProposal(
               db,
               runId,
               body.analysisResult === undefined ? {} : { analysisResult: body.analysisResult },
               { actor, now: opts.now },
-            ),
+            );
+            // Single progression path: a successful direct proposal
+            // settles the live reservation exactly like materialization,
+            // so no orphan claim survives a completed worker step.
+            if (isWorkerStepBound(db, runId)) {
+              const live = validateWorkerStepReservation(db, runId);
+              if (live !== null) {
+                db.statement(
+                  "UPDATE worker_step_reservations SET state = 'settled' WHERE run_id = ? AND release_id = ? AND state = 'reserved'",
+                ).run(runId, live.releaseId);
+              }
+            }
+            return proposal;
+          },
         },
         { now: opts.now },
       );
@@ -1256,7 +1269,12 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   // assembles the proposal with NO fabricated analysisResult — an
   // analysis-only run surfaces the server's empty-patch error honestly.
   server.post<{
-    Body: { releaseId?: number; stepId?: string; approvalCount?: number };
+    Body: {
+      releaseId?: number;
+      stepId?: string;
+      approvalCount?: number;
+      workerOutput?: { analysis?: string; changes?: unknown[] };
+    };
     Params: { id: string };
   }>(
     '/api/v1/runs/:id/worker/resume-step',
@@ -1270,6 +1288,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             releaseId: { type: 'integer' },
             stepId: { type: 'string' },
             approvalCount: { type: 'integer' },
+            workerOutput: { type: 'object' as const, additionalProperties: true },
           },
         },
       },
@@ -1282,20 +1301,19 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       if (existing === undefined) {
         throw runNotFoundError(runId);
       }
-      // A run already awaiting a command approval needs no live step:
-      // resume is a no-op replay (its reservation may have settled).
-      if (existing.state === 'awaiting_command_approval') {
-        return reply.code(200).send({
-          requested: true,
-          duplicate: true,
-          stepId: request.body.stepId ?? 'awaiting-command-approval',
-        });
-      }
-      const reservation = validateWorkerStepReservation(db, runId);
-      if (reservation === null || request.body.releaseId !== reservation.releaseId) {
+      // Identity first, before any state shortcut: the issued
+      // stepId + approvalCount + releaseId must be present and match
+      // the live reservation and current progression. Incomplete or
+      // wrong identities are refused even while awaiting approval.
+      const bodyApprovalCount = request.body.approvalCount;
+      if (
+        request.body.releaseId === undefined ||
+        request.body.stepId === undefined ||
+        bodyApprovalCount === undefined
+      ) {
         throw new RunError(
-          409,
-          `worker resume for run ${String(runId)} has no matching released reservation`,
+          400,
+          `worker resume for run ${String(runId)} requires releaseId, stepId and approvalCount`,
         );
       }
       const approvalCount = Number(
@@ -1303,28 +1321,46 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ?')
           .get(runId)?.n ?? 0,
       );
-      // Step identity: a retry carrying a superseded step (older
-      // approval count) replays as a duplicate no-op; a future step
-      // is refused.
-      const bodyApprovalCount = request.body.approvalCount;
-      if (bodyApprovalCount !== undefined && bodyApprovalCount < approvalCount) {
+      // Progression identity first (no live reservation needed): a
+      // superseded step replays as a duplicate; a future step or a
+      // mismatched stepId for the carried count is refused.
+      if (bodyApprovalCount < approvalCount) {
         return reply.code(200).send({
           requested: true,
           duplicate: true,
-          stepId: workerResumeStepId(runId, reservation.releaseId, bodyApprovalCount),
+          stepId: workerResumeStepId(runId, request.body.releaseId, bodyApprovalCount),
         });
       }
-      if (bodyApprovalCount !== undefined && bodyApprovalCount > approvalCount) {
+      if (bodyApprovalCount > approvalCount) {
         throw new RunError(
           409,
           `resume step for run ${String(runId)} is ahead of current progression`,
         );
       }
       if (
-        request.body.stepId !== undefined &&
-        request.body.stepId !== workerResumeStepId(runId, reservation.releaseId, approvalCount)
+        request.body.stepId !== workerResumeStepId(runId, request.body.releaseId, approvalCount)
       ) {
-        return reply.code(200).send({ requested: true, duplicate: true });
+        throw new RunError(
+          409,
+          `resume step for run ${String(runId)} does not match the issued step identity`,
+        );
+      }
+      // Correctly issued identity while awaiting a command approval:
+      // the pending approval is the live step, so replay as a no-op
+      // even if the reservation has settled.
+      if (existing.state === 'awaiting_command_approval') {
+        return reply.code(200).send({
+          requested: true,
+          duplicate: true,
+          stepId: request.body.stepId,
+        });
+      }
+      const reservation = validateWorkerStepReservation(db, runId);
+      if (reservation?.releaseId !== request.body.releaseId) {
+        throw new RunError(
+          409,
+          `worker resume for run ${String(runId)} has no matching released reservation`,
+        );
       }
       if (existing.state !== 'executing') {
         throw new RunError(
@@ -1360,6 +1396,12 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                       runId,
                       releaseId: reservation.releaseId,
                       stepId: workerResumeStepId(runId, reservation.releaseId, approvalCount),
+                      workerOutput: request.body.workerOutput as
+                        | {
+                            analysis?: string;
+                            changes?: import('../runs/plan-schema.js').WriteChange[];
+                          }
+                        | undefined,
                     },
                     { actor, now: opts.now },
                   ),

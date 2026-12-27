@@ -78,7 +78,12 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const result = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-0' },
+      {
+        runId: 1,
+        releaseId: 1,
+        stepId: 'resume-step-1-1-0',
+        workerOutput: { changes: [{ operation: 'create', path: 'src/x.ts' }] },
+      },
       { actor: 'test' },
     );
     expect(result.run.state).toBe('reviewing');
@@ -108,11 +113,16 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const result = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-0' },
+      {
+        runId: 1,
+        releaseId: 1,
+        stepId: 'resume-step-1-1-0',
+        workerOutput: { analysis: 'Inspected src/index.ts.' },
+      },
       { actor: 'test' },
     );
     expect(JSON.parse(result.proposal.analysisResult ?? 'null')).toMatchObject({
-      source: 'approved-plan',
+      source: 'worker-output',
       planRevision: 1,
     });
     const ops = app
@@ -120,7 +130,174 @@ describe('materializeWorkerProposal', () => {
         'SELECT COUNT(*) AS n FROM proposal_operations WHERE proposal_id = ?',
       )
       .get(result.proposal.id);
-    expect(ops!.n).toBe(0);
+    expect(ops!.n).toBe(0); // only the frozen fallback intent; refusal wrote nothing
+  });
+
+  it('records both source and destination paths for a move', () => {
+    seedPlan([
+      {
+        kind: 'files',
+        changes: [{ operation: 'move', path: 'src/a.ts', destination: 'src/b.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'move',
+      },
+    ]);
+    freezeAndExecute();
+    const result = materializeWorkerProposal(
+      app,
+      {
+        runId: 1,
+        releaseId: 1,
+        stepId: 'resume-step-1-1-0',
+        workerOutput: {
+          changes: [{ operation: 'move', path: 'src/a.ts', destination: 'src/b.ts' }],
+        },
+      },
+      { actor: 'test' },
+    );
+    const paths = app
+      .statement<{ rel_path: string }>(
+        `SELECT p.rel_path AS rel_path FROM proposal_operations po
+         JOIN operations o ON o.id = po.operation_id
+         JOIN operation_paths p ON p.operation_id = o.id
+         WHERE po.proposal_id = ? ORDER BY p.rel_path`,
+      )
+      .all(result.proposal.id);
+    // assembleProposal emits one proposal_operations entry per recorded path.
+    expect([...new Set(paths.map((r) => r.rel_path))].sort()).toEqual(['src/a.ts', 'src/b.ts']);
+  });
+
+  it('uses frozen changes when worker output is omitted, refuses out-of-plan changes', () => {
+    seedPlan([
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/x.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'x',
+      },
+    ]);
+    freezeAndExecute();
+    const fallback = materializeWorkerProposal(
+      app,
+      { runId: 1, releaseId: 1, stepId: 's' },
+      { actor: 'test' },
+    );
+    expect(fallback.run.state).toBe('reviewing');
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 's',
+          workerOutput: { changes: [{ operation: 'create', path: 'src/evil.ts' }] },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/not in the frozen plan revision/);
+    const ops = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM operations').get();
+    expect(ops!.n).toBe(1); // only the frozen fallback intent; refusal wrote nothing
+  });
+
+  it('refuses conflicting moves to the same destination', () => {
+    const move = (from: string) => ({
+      kind: 'files',
+      changes: [{ operation: 'move', path: from, destination: 'src/b.ts' }],
+      dependencies: [],
+      checkResources: [],
+      checkFiles: [],
+      checks: '',
+      reason: 'move',
+    });
+    seedPlan([move('src/a.ts'), move('src/c.ts')]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 's',
+          workerOutput: {
+            changes: [
+              { operation: 'move', path: 'src/a.ts', destination: 'src/b.ts' },
+              { operation: 'move', path: 'src/c.ts', destination: 'src/b.ts' },
+            ],
+          },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/conflicting worker output target/);
+  });
+
+  it('does not reuse an intent authorized by a foreign step', () => {
+    seedPlan([
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/x.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'x',
+      },
+    ]);
+    freezeAndExecute();
+    const first = materializeWorkerProposal(
+      app,
+      {
+        runId: 1,
+        releaseId: 1,
+        stepId: 'resume-step-1-1-0',
+        workerOutput: { changes: [{ operation: 'create', path: 'src/x.ts' }] },
+      },
+      { actor: 'test' },
+    );
+    expect(first.run.state).toBe('reviewing');
+    // A second materialization under a different stepId must not
+    // reuse the first step's intent as its own authorization.
+    app.statement("UPDATE runs SET state = 'executing' WHERE id = 1").run();
+    const second = materializeWorkerProposal(
+      app,
+      {
+        runId: 1,
+        releaseId: 1,
+        stepId: 'resume-step-1-1-1',
+        workerOutput: { changes: [{ operation: 'create', path: 'src/x.ts' }] },
+      },
+      { actor: 'test' },
+    );
+    expect(second.run.state).toBe('reviewing');
+    const ops = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM operations').get();
+    expect(ops!.n).toBe(2);
+  });
+
+  it('refuses a write-free plan without an explicit analysis', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        { runId: 1, releaseId: 1, stepId: 's', workerOutput: {} },
+        { actor: 'test' },
+      ),
+    ).toThrow(/missing an analysis result/);
   });
 
   it('fails closed when no frozen revision exists', () => {
