@@ -27,10 +27,11 @@ export function rootIdentity(rootPath: string | null | undefined): string | null
   }
 }
 
-/** A stored identity of null (pre-76 rows) never invalidates; a
- *  stored identity must match the current root exactly. */
+/** Fail closed: a stored identity of null (failed acquisition)
+ *  matches nothing — filesystem-dependent work requires a valid
+ *  acquired identity that still matches the current root. */
 export function rootIdentityMatches(rootPath: string, stored: string | null): boolean {
-  return stored === null || rootIdentity(rootPath) === stored;
+  return stored !== null && rootIdentity(rootPath) === stored;
 }
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
@@ -198,6 +199,24 @@ export function validateWorkerStepReservation(
   ) {
     return null;
   }
+  // Root identity is part of the shared authority check for every
+  // direct worker action: a non-empty root acquired without a
+  // valid identity, or whose directory was replaced since
+  // acquisition, holds the claim.
+  const needsFs =
+    (Array.isArray(latest?.readScope) && latest.readScope.length > 0) ||
+    (Array.isArray(latest?.steps) &&
+      latest.steps.some(
+        (s) => Array.isArray(s.checkFiles) && (s.checkFiles as unknown[]).length > 0,
+      ));
+  if (
+    needsFs &&
+    reservation.workspaceRoot !== null &&
+    reservation.workspaceRoot !== '' &&
+    !rootIdentityMatches(reservation.workspaceRoot, reservation.workspaceRootIdentity)
+  ) {
+    return null;
+  }
   return reservation;
 }
 
@@ -226,10 +245,17 @@ export function settleStaleReservation(
        FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?`,
     )
     .get(runId);
+  const latestSettle = listPlanRevisions(app, runId).at(-1);
+  const settleNeedsFs =
+    (Array.isArray(latestSettle?.readScope) && latestSettle.readScope.length > 0) ||
+    (Array.isArray(latestSettle?.steps) &&
+      latestSettle.steps.some(
+        (s) => Array.isArray(s.checkFiles) && (s.checkFiles as unknown[]).length > 0,
+      ));
   if (
     project?.launch_mode_revision === reservation.modeRevision &&
     project?.root_path === reservation.workspaceRoot &&
-    rootIdentityMatches(project.root_path, reservation.workspaceRootIdentity)
+    (!settleNeedsFs || rootIdentityMatches(project.root_path, reservation.workspaceRootIdentity))
   ) {
     return false;
   }
@@ -604,6 +630,31 @@ function doRelease(
       `release ${release.id} targets stale plan revision ${release.planRevision} (latest is ${String(latest?.revision ?? 'none')})`,
     );
   }
+  // Acquire the root identity BEFORE claiming: a filesystem-
+  // dependent release on an absent/unreadable root holds (the
+  // release stays held/pending) instead of reserving NULL, which
+  // would match any future directory at the same pathname.
+  const workspaceRootForClaim =
+    app
+      .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
+      .get(run.projectId)?.root_path ?? null;
+  const acquiredIdentity = rootIdentity(workspaceRootForClaim);
+  const needsFs =
+    (Array.isArray(plan?.readScope) && plan.readScope.length > 0) ||
+    (Array.isArray(plan?.steps) &&
+      plan.steps.some(
+        (s) => Array.isArray(s.checkFiles) && (s.checkFiles as unknown[]).length > 0,
+      ));
+  if (
+    needsFs &&
+    workspaceRootForClaim !== null &&
+    workspaceRootForClaim !== '' &&
+    acquiredIdentity === null
+  ) {
+    throw new Error(
+      `workspace root ${workspaceRootForClaim} is unavailable; release held until the root exists`,
+    );
+  }
   const claimed = app
     .statement(
       "UPDATE execution_releases SET state = 'released', released_at = ?, generation = generation + 1 WHERE id = ? AND state IN ('held','pending')",
@@ -626,10 +677,7 @@ function doRelease(
   // Reserve the version-bound worker step atomically with the
   // release, BEFORE entering executing: worker endpoints validate
   // against this server-side reservation, never client keys alone.
-  const workspaceRoot =
-    app
-      .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
-      .get(run.projectId)?.root_path ?? null;
+  const workspaceRoot = workspaceRootForClaim;
   app
     .statement(
       `INSERT INTO worker_step_reservations
@@ -644,7 +692,7 @@ function doRelease(
       (deps.now?.() ?? new Date()).toISOString(),
       effectiveModeRevision,
       workspaceRoot,
-      rootIdentity(workspaceRoot),
+      acquiredIdentity,
     );
   appendEvent(
     app,

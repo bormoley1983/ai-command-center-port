@@ -417,3 +417,22 @@ resume_step_key` is written atomically with the prompt;
   ≥90% (runs.ts branches 90.38%). Browser: Chromium and Firefox
   P03 specs pass; WebKit combined-run UI timing failure
   persists (pre-existing).
+
+## Attempt-17 remediation (review da3497c9)
+
+- Resume lookups on generation-bound keys now require complete
+  provenance: a receipt without a persisted `claimBinding` (or its
+  own intent hash) fails closed instead of falling back to the
+  persisted claim rows alone. The `worker-resume-` idempotency-key
+  namespace is reserved — direct proposal writers using it get 409.
+- Root identity is fail-closed for filesystem-dependent plans
+  (non-empty read scope / checkFiles): Proceed holds on an absent
+  or unreadable root instead of reserving NULL, and
+  `validateWorkerStepReservation` / `settleStaleReservation` reject
+  a missing or replaced root identity. `serviceEvidenceFor`
+  re-verifies the root before every file's parent walk, so a root
+  swapped between two files is refused before opening the second.
+- Route tests cover direct-first planted receipts, absent-then-
+  created roots, and historical retries against absent / settled /
+  superseded reservations with a counting inspectFs spy asserting
+  zero opens and reads.

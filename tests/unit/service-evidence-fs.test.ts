@@ -33,7 +33,7 @@ function seed(): AppDatabase {
     .run(now, now);
   app
     .statement(
-      "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, frozen, created_at) VALUES (1,1,1,'g','[]','{}','[\"sub/data.txt\"]','[]',1,?)",
+      "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, frozen, created_at) VALUES (1,1,1,'g','[]','{}','[\"sub/data.txt\",\"top.txt\"]','[]',1,?)",
     )
     .run(now);
   return app;
@@ -62,11 +62,14 @@ function fakeFs(state: {
   subIno: number;
   fileIno: number;
   postOpen?: { rootIno?: number; subIno?: number; fileIno?: number };
+  swapAfterOpens?: number;
+  swapOnClose?: boolean;
   eof?: boolean;
 }): InspectFs {
-  let opened = false;
+  let opens = 0;
+  let closes = 0;
   const current = (): { rootIno: number; subIno: number; fileIno: number } =>
-    opened && state.postOpen
+    (state.swapOnClose ? closes >= 1 : opens >= (state.swapAfterOpens ?? 1)) && state.postOpen
       ? { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno, ...state.postOpen }
       : { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno };
   const lstatSync = ((raw: string): FakeStat => {
@@ -78,7 +81,7 @@ function fakeFs(state: {
     if (p === '/root/sub') {
       return stat(c.subIno, 0, false);
     }
-    if (p === '/root/sub/data.txt') {
+    if (p === '/root/sub/data.txt' || p === '/root/top.txt') {
       return stat(c.fileIno, 5);
     }
     throw new Error(`ENOENT ${p}`);
@@ -87,7 +90,7 @@ function fakeFs(state: {
     lstatSync,
     realpathSync: ((p: string) => p) as unknown as InspectFs['realpathSync'],
     openSync: (() => {
-      opened = true;
+      opens += 1;
       return 42;
     }) as unknown as InspectFs['openSync'],
     fstatSync: (() => stat(current().fileIno, 5)) as unknown as InspectFs['fstatSync'],
@@ -98,7 +101,9 @@ function fakeFs(state: {
       Buffer.from('hello').copy(buffer, offset);
       return Math.min(length, 5);
     }) as unknown as InspectFs['readSync'],
-    closeSync: (() => undefined) as unknown as InspectFs['closeSync'],
+    closeSync: (() => {
+      closes += 1;
+    }) as unknown as InspectFs['closeSync'],
   };
 }
 
@@ -166,6 +171,20 @@ describe('serviceEvidenceFor fs injection', () => {
     const ev = serviceEvidenceFor(seed(), 1, fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 }), '1:1');
     expect(ev?.contentOk).toBe(true);
     expect(ev?.stepDigests).toContain(createHash('sha256').update('hello').digest('hex'));
+  });
+
+  it('refuses a root swapped between two files before opening the second', () => {
+    const fsx = fakeFs({
+      rootIno: 1,
+      subIno: 2,
+      fileIno: 3,
+      postOpen: { rootIno: 99 },
+      swapOnClose: true,
+    });
+    const ev = serviceEvidenceFor(seed(), 1, fsx, '1:1');
+    expect(ev?.stepDigests).toContain(createHash('sha256').update('hello').digest('hex'));
+    expect(ev?.stepDigests).toContain('root-unstable:top.txt');
+    expect(ev?.contentOk).toBe(false);
   });
 
   it('fails closed on premature EOF', () => {

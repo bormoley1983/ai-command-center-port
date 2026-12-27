@@ -143,6 +143,8 @@ export interface RunRoutesOptions {
   now?: () => Date;
   /** Injectable provider-call deps (tests: fetchImpl/timeoutMs/apiKey). */
   providerDeps?: RoleCallDeps;
+  /** Injectable workspace-inspection fs (tests: spy on file access). */
+  inspectFs?: InspectFs;
   /** Injectable capability-probe deps (F5-1 tests: fetchImpl/timeoutMs). */
   probeDeps?: ProbeDeps;
   /**
@@ -215,6 +217,17 @@ function bindsToClaim(
 ): boolean {
   if (binding === undefined) {
     return true;
+  }
+  // Resume lookups (generation-bound keys) require COMPLETE
+  // provenance: a receipt without a persisted claimBinding, or
+  // one without its own intent hash, is not independently
+  // provable and must fail closed — a direct proposal receipt
+  // planted under a worker key shares resource type and shape.
+  if (binding.generation !== undefined) {
+    const cb = value.claimBinding as { intentHash?: unknown } | undefined;
+    if (cb === undefined || typeof cb.intentHash !== 'string') {
+      return false;
+    }
   }
   // A persisted claimBinding (written with the receipt) must match
   // the key-derived identity exactly; a receipt without one falls
@@ -448,6 +461,23 @@ export function serviceEvidenceFor(
       }
       return out;
     };
+    // Per-traversal root re-check: a root swapped between the
+    // initial check and this file (or between two files) must
+    // stop here, before any parent walk or open for this path.
+    if (expectedRootIdentity !== undefined) {
+      try {
+        const rootNow = fs.lstatSync(rootPath);
+        if (
+          rootNow.isSymbolicLink() ||
+          !rootNow.isDirectory() ||
+          `${String(rootNow.dev)}:${String(rootNow.ino)}` !== expectedRootIdentity
+        ) {
+          return `root-unstable:${rel}`;
+        }
+      } catch {
+        return `root-unstable:${rel}`;
+      }
+    }
     const preParents = parentIdentities(rootPath);
     if (preParents === null) {
       return `unstable:${rel}`;
@@ -1603,6 +1633,17 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         throw runNotFoundError(runId);
       }
       const body = request.body;
+      // The `worker-resume-` key namespace is reserved for
+      // service-owned resume receipts: direct writers must not
+      // plant receipts under it (a same-shape proposal there
+      // would otherwise replay on Resume).
+      const directKey = idempotencyKeyHeader(request);
+      if (directKey?.startsWith('worker-resume-')) {
+        throw new RunError(
+          409,
+          'idempotency-key prefix worker-resume- is reserved for service-owned worker resume receipts',
+        );
+      }
       // Release-bound runs take service-owned evidence only: a
       // caller-authored analysisResult is rejected on this route.
       if (isWorkerStepBound(db, runId) && body.analysisResult !== undefined) {
@@ -1858,7 +1899,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         const stableHistorical = serviceEvidenceFor(
           db,
           runId,
-          undefined,
+          opts.inspectFs,
           historicalReservation.workspaceRootIdentity ?? undefined,
         );
         // Hash in the same stripped shape used for the claim:
@@ -2093,7 +2134,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       const stableEvidence = serviceEvidenceFor(
         db,
         runId,
-        undefined,
+        opts.inspectFs,
         reservation.workspaceRootIdentity ?? undefined,
       );
       const serviceEvidence =

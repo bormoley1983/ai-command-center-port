@@ -5,7 +5,19 @@
  * @vitest-environment node
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -24,7 +36,25 @@ import {
   hashPassword,
 } from '../../src/server/auth/credentials.js';
 import { authRoutes } from '../../src/server/routes/auth.js';
-import { runRoutes } from '../../src/server/routes/runs.js';
+import { runRoutes, type InspectFs } from '../../src/server/routes/runs.js';
+
+/** InspectFs wrapper counting file opens/reads (spy on inspection). */
+function countingFs(counter: { opens: number; reads: number }): InspectFs {
+  return {
+    lstatSync,
+    realpathSync,
+    fstatSync,
+    readSync: ((...args: Parameters<typeof readSync>) => {
+      counter.reads += 1;
+      return readSync(...args);
+    }) as InspectFs['readSync'],
+    openSync: ((...args: Parameters<typeof openSync>) => {
+      counter.opens += 1;
+      return openSync(...args);
+    }) as InspectFs['openSync'],
+    closeSync,
+  };
+}
 import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
 import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
@@ -101,7 +131,11 @@ function merge(jar: Jar, res: { headers: Record<string, unknown> }) {
   }
 }
 
-async function authedServer(app: AppDatabase, workspaceRoot?: string) {
+async function authedServer(
+  app: AppDatabase,
+  workspaceRoot?: string,
+  inspectFs?: import('../../src/server/routes/runs.js').InspectFs,
+) {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
   server.setErrorHandler((error, _r, reply) => {
@@ -118,6 +152,7 @@ async function authedServer(app: AppDatabase, workspaceRoot?: string) {
     db: app,
     providerDeps: { fetchImpl: (async () => new Response('{}', { status: 200 })) as never },
     ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+    ...(inspectFs !== undefined ? { inspectFs } : {}),
   });
   await server.ready();
   const jar: Jar = new Map();
@@ -2509,4 +2544,180 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     app.close();
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it('proceed on an absent workspace root holds the release until the root exists', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-absent-root-'));
+    const absent = join(dir, 'nope');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(absent);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(first.statusCode).toBe(409);
+    expect(
+      (
+        app.statement('SELECT state FROM execution_releases WHERE id = ?').get(releaseId) as {
+          state: string;
+        }
+      ).state,
+    ).toBe('held');
+    expect(
+      (app.statement('SELECT COUNT(*) AS n FROM worker_step_reservations').get() as { n: number })
+        .n,
+    ).toBe(0);
+    mkdirSync(absent);
+    writeFileSync(join(absent, 'data.txt'), 'v1');
+    const second = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(second.statusCode).toBe(201);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a direct-first receipt planted under a worker key (no claimBinding) on Resume', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-direct-first-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    const counter = { opens: 0, reads: 0 };
+    const { server, headers } = await authedServer(app, undefined, countingFs(counter));
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    // Direct writers are refused the reserved namespace outright.
+    const direct = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/proposal',
+      headers: { ...headers(), 'idempotency-key': `worker-resume-proposal-1-${releaseId}-1-0` },
+      payload: {},
+    });
+    expect(direct.statusCode).toBe(409);
+    // Simulate a pre-fix planted receipt: same resource/shape, no
+    // claimBinding, and the reservation already settled by it.
+    app
+      .statement(
+        'INSERT INTO idempotency_keys (key, intent_hash, resource_type, result, created_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(
+        `worker-resume-proposal-1-${releaseId}-1-0`,
+        'planted',
+        'run.worker.proposal',
+        JSON.stringify({ proposal: { id: 'planted-id' } }),
+        '2026-12-26T00:00:00.000Z',
+      );
+    app
+      .statement("UPDATE worker_step_reservations SET state = 'settled' WHERE release_id = ?")
+      .run(releaseId);
+    counter.opens = 0;
+    counter.reads = 0;
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(409);
+    expect(counter.opens).toBe(0);
+    expect(counter.reads).toBe(0);
+    expect(
+      (app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get() as { n: number })
+        .n,
+    ).toBe(0);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each(['absent', 'settled', 'superseded'] as const)(
+    'historical retry with %s reservation 409s with zero workspace inspection',
+    async (mode) => {
+      const dir = mkdtempSync(join(tmpdir(), `p03-hist-${mode}-`));
+      writeFileSync(join(dir, 'data.txt'), 'v1');
+      const { app } = seed('manual');
+      app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+      app
+        .statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1')
+        .run('["data.txt"]');
+      app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+        JSON.stringify([
+          {
+            id: 'cmd-a',
+            executable: process.execPath,
+            arguments: ['-e', 'process.exit(0)'],
+            workingDirectory: '.',
+            purpose: 'prompt command',
+          },
+        ]),
+      );
+      const releaseId = approve(app);
+      const counter = { opens: 0, reads: 0 };
+      const { server, headers } = await authedServer(app, undefined, countingFs(counter));
+      expect(
+        (
+          await server.inject({
+            method: 'POST',
+            url: '/api/v1/runs/1/proceed',
+            headers: headers(),
+            payload: { releaseId, expectedRunVersion: 3 },
+          })
+        ).statusCode,
+      ).toBe(201);
+      const body = { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 };
+      expect(
+        (
+          await server.inject({
+            method: 'POST',
+            url: '/api/v1/runs/1/worker/resume-step',
+            headers: headers(),
+            payload: body,
+          })
+        ).statusCode,
+      ).toBe(200);
+      // Current approval count is now 1, so approvalCount 0 is historical.
+      if (mode === 'absent') {
+        app.statement('DELETE FROM worker_step_reservations WHERE release_id = ?').run(releaseId);
+      } else {
+        app
+          .statement('UPDATE worker_step_reservations SET state = ? WHERE release_id = ?')
+          .run(mode, releaseId);
+      }
+      app
+        .statement('DELETE FROM idempotency_keys WHERE key = ?')
+        .run(`worker-resume-1-${releaseId}-1-0`);
+      counter.opens = 0;
+      counter.reads = 0;
+      const retry = await server.inject({
+        method: 'POST',
+        url: '/api/v1/runs/1/worker/resume-step',
+        headers: headers(),
+        payload: body,
+      });
+      expect(retry.statusCode).toBe(409);
+      expect(counter.opens).toBe(0);
+      expect(counter.reads).toBe(0);
+      await server.close();
+      app.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  );
 });
