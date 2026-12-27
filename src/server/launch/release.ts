@@ -8,7 +8,30 @@
  * that checked claim). Legacy runs with no planning intent keep the
  * historic approve -> executing behaviour.
  */
+import { lstatSync } from 'node:fs';
+
 import type { AppDatabase } from '../db/database.js';
+
+/** Device/inode identity of a directory, or null when it cannot be
+ *  observed (absent, unreadable). Used to bind a reservation to the
+ *  exact root directory it was acquired against. */
+export function rootIdentity(rootPath: string | null | undefined): string | null {
+  if (rootPath === undefined || rootPath === null || rootPath === '') {
+    return null;
+  }
+  try {
+    const st = lstatSync(rootPath);
+    return st.isDirectory() ? `${String(st.dev)}:${String(st.ino)}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A stored identity of null (pre-76 rows) never invalidates; a
+ *  stored identity must match the current root exactly. */
+export function rootIdentityMatches(rootPath: string, stored: string | null): boolean {
+  return stored === null || rootIdentity(rootPath) === stored;
+}
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
 import {
@@ -77,6 +100,7 @@ export interface WorkerStepReservation {
   state: string;
   modeRevision: number | null;
   workspaceRoot: string | null;
+  workspaceRootIdentity: string | null;
 }
 
 export function getWorkerStepReservation(
@@ -92,8 +116,9 @@ export function getWorkerStepReservation(
       state: string;
       mode_revision: number | null;
       workspace_root: string | null;
+      workspace_root_identity: string | null;
     }>(
-      'SELECT id, run_id, release_id, plan_revision, state, mode_revision, workspace_root FROM worker_step_reservations WHERE release_id = ? ORDER BY id DESC LIMIT 1',
+      'SELECT id, run_id, release_id, plan_revision, state, mode_revision, workspace_root, workspace_root_identity FROM worker_step_reservations WHERE release_id = ? ORDER BY id DESC LIMIT 1',
     )
     .get(releaseId);
   if (row === undefined) {
@@ -106,6 +131,7 @@ export function getWorkerStepReservation(
     planRevision: row.plan_revision,
     modeRevision: row.mode_revision,
     workspaceRoot: row.workspace_root,
+    workspaceRootIdentity: row.workspace_root_identity,
     state: row.state,
   };
 }
@@ -202,7 +228,8 @@ export function settleStaleReservation(
     .get(runId);
   if (
     project?.launch_mode_revision === reservation.modeRevision &&
-    project?.root_path === reservation.workspaceRoot
+    project?.root_path === reservation.workspaceRoot &&
+    rootIdentityMatches(project.root_path, reservation.workspaceRootIdentity)
   ) {
     return false;
   }
@@ -599,11 +626,15 @@ function doRelease(
   // Reserve the version-bound worker step atomically with the
   // release, BEFORE entering executing: worker endpoints validate
   // against this server-side reservation, never client keys alone.
+  const workspaceRoot =
+    app
+      .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
+      .get(run.projectId)?.root_path ?? null;
   app
     .statement(
       `INSERT INTO worker_step_reservations
-         (run_id, release_id, plan_revision, state, created_at, mode_revision, workspace_root)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (run_id, release_id, plan_revision, state, created_at, mode_revision, workspace_root, workspace_root_identity)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       release.runId,
@@ -612,9 +643,8 @@ function doRelease(
       'reserved',
       (deps.now?.() ?? new Date()).toISOString(),
       effectiveModeRevision,
-      app
-        .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
-        .get(run.projectId)?.root_path ?? null,
+      workspaceRoot,
+      rootIdentity(workspaceRoot),
     );
   appendEvent(
     app,

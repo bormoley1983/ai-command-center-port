@@ -2353,4 +2353,160 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     await server.close();
     app.close();
   });
+
+  it('binds inner receipts by plan-revision row id across two runs sharing revision 1', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-two-runs-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const now = '2026-12-26T00:00:00.000Z';
+    // Second run: its first revision is id 2 but run-local revision 1.
+    app
+      .statement(
+        "INSERT INTO cards (project_id, title, status, revision, created_at, updated_at) VALUES (1,'T2','todo',1,?,?)",
+      )
+      .run(now, now);
+    app
+      .statement(
+        "INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at) VALUES (2,1,'g2','awaiting_plan_approval',3,?,?)",
+      )
+      .run(now, now);
+    app
+      .statement(
+        "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, frozen, created_at) VALUES (2,1,1,'g2','[]','{}','[\"data.txt\"]','[]',0,?)",
+      )
+      .run(now);
+    app
+      .statement(
+        "INSERT INTO task_launches (receipt_id, idempotency_key, project_id, card_id, run_id, goal, mode, mode_revision, settings_summary_json, frozen_request_json, placement_only, created_at) VALUES ('r2','k2',1,2,2,'g2','manual',1,'{}','{}',0,?)",
+      )
+      .run(now);
+    app
+      .statement(
+        "INSERT INTO planning_intents (task_launch_id, run_id, mode, mode_revision, state, created_at) VALUES (2,2,'manual',1,'dispatched',?)",
+      )
+      .run(now);
+    applyDecision(
+      app,
+      { runId: 2, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, 2);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release action for run 2');
+    }
+    const releaseId = next.releaseId;
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/2/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/2/worker/resume-step',
+          headers: headers(),
+          payload: { releaseId, stepId: `resume-step-2-${releaseId}-1-0`, approvalCount: 0 },
+        })
+      ).statusCode,
+    ).toBe(200);
+    // Inner-only retry: the proposal row (plan_revision_id 2) must
+    // bind to run 2's reservation via its revision row, not the
+    // run-local number shared with run 1.
+    app
+      .statement(
+        "DELETE FROM idempotency_keys WHERE key LIKE 'worker-resume-%' AND key NOT LIKE 'worker-resume-proposal-%'",
+      )
+      .run();
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/2/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-2-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().duplicate).toBe(true);
+    expect(
+      (
+        app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 2').get() as
+          { n: number } | undefined
+      )?.n,
+    ).toBe(1);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a direct proposal replay under a colliding worker key and a tampered intent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-collision-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+        })
+      ).statusCode,
+    ).toBe(200);
+    // The inner worker receipt must not be replayed through the
+    // direct proposal route under its own key.
+    const collision = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/proposal',
+      headers: { ...headers(), 'idempotency-key': `worker-resume-proposal-1-${releaseId}-1-0` },
+      payload: {},
+    });
+    expect(collision.statusCode).toBe(409);
+    // Tampering the stored intent hash breaks the claim binding:
+    // the inner-only retry is refused instead of replayed.
+    app
+      .statement('UPDATE idempotency_keys SET intent_hash = ? WHERE key = ?')
+      .run('tampered', `worker-resume-proposal-1-${releaseId}-1-0`);
+    app
+      .statement(
+        "DELETE FROM idempotency_keys WHERE key LIKE 'worker-resume-%' AND key NOT LIKE 'worker-resume-proposal-%'",
+      )
+      .run();
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(409);
+    expect(
+      (
+        app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get() as
+          { n: number } | undefined
+      )?.n,
+    ).toBe(1);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
 });

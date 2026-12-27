@@ -390,3 +390,30 @@ resume_step_key` is written atomically with the prompt;
   UI timing (`project-select` not visible within 15s) with
   traces retained under `test-results/` — pre-existing, not
   P03 logic.
+
+## Attempt-16 remediation (review 4601a3cd)
+
+- Plan-revision binding by row id: `bindsToClaim` resolves the
+  reservation's run-local `planRevision` to its `plan_revisions`
+  row for the run before comparing `proposals.plan_revision_id`
+  (two runs can both have revision 1 with different row ids).
+- Persisted claim binding: resume receipts carry a `claimBinding`
+  {runId, releaseId, generation, approvalCount, intentHash}
+  written with the receipt on both the outer and inner keys;
+  durable lookups verify it (including the intent hash) against
+  persisted claim rows without any workspace inspection. The
+  direct proposal route binds replays through the latest release
+  when the run is release-bound.
+- Root identity at authorization: migration 76 adds
+  `worker_step_reservations.workspace_root_identity`; releases
+  bind the root's device/inode, `settleStaleReservation` compares
+  it, and `serviceEvidenceFor` refuses a pre-inspection root
+  replacement before opening any file.
+- Historical live-claim gate: fresh inspection on the historical
+  path requires a still-reserved, authority-valid reservation for
+  the exact release; missing/settled/superseded claims 409 with
+  no workspace I/O.
+- Full suite 3969 passed / 36 skipped; coverage all 220 modules
+  ≥90% (runs.ts branches 90.38%). Browser: Chromium and Firefox
+  P03 specs pass; WebKit combined-run UI timing failure
+  persists (pre-existing).

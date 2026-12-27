@@ -123,11 +123,11 @@ describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => 
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 75 (the verified head)', () => {
+  it('tracks the schema marker at version 76 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('75');
+    expect(meta.value).toBe('76');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {

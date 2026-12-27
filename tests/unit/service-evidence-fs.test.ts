@@ -45,6 +45,7 @@ interface FakeStat {
   size: number;
   isSymbolicLink: () => boolean;
   isFile: () => boolean;
+  isDirectory: () => boolean;
 }
 
 const stat = (ino: number, size = 5, isFile = true): FakeStat => ({
@@ -53,6 +54,7 @@ const stat = (ino: number, size = 5, isFile = true): FakeStat => ({
   size,
   isSymbolicLink: () => false,
   isFile: () => isFile,
+  isDirectory: () => !isFile,
 });
 
 function fakeFs(state: {
@@ -71,10 +73,10 @@ function fakeFs(state: {
     const p = raw.replace(/\\/g, '/');
     const c = current();
     if (p === '/root') {
-      return stat(c.rootIno);
+      return stat(c.rootIno, 0, false);
     }
     if (p === '/root/sub') {
-      return stat(c.subIno);
+      return stat(c.subIno, 0, false);
     }
     if (p === '/root/sub/data.txt') {
       return stat(c.fileIno, 5);
@@ -135,6 +137,35 @@ describe('serviceEvidenceFor fs injection', () => {
     );
     expect(ev?.contentOk).toBe(false);
     expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
+  it('refuses a root replaced before the first inspection, with zero file reads', () => {
+    const fs = fakeFs({ rootIno: 99, subIno: 2, fileIno: 3 });
+    let opens = 0;
+    let reads = 0;
+    const counting: InspectFs = {
+      ...fs,
+      openSync: ((...args: Parameters<typeof fs.openSync>) => {
+        opens += 1;
+        return fs.openSync(...args);
+      }) as InspectFs['openSync'],
+      readSync: ((...args: Parameters<typeof fs.readSync>) => {
+        reads += 1;
+        return fs.readSync(...args);
+      }) as InspectFs['readSync'],
+    };
+    // Authorization bound ino 1; the directory now at /root is ino 99.
+    const ev = serviceEvidenceFor(seed(), 1, counting, '1:1');
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('root-unstable:sub/data.txt');
+    expect(opens).toBe(0);
+    expect(reads).toBe(0);
+  });
+
+  it('accepts the authorized root identity and hashes content', () => {
+    const ev = serviceEvidenceFor(seed(), 1, fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 }), '1:1');
+    expect(ev?.contentOk).toBe(true);
+    expect(ev?.stepDigests).toContain(createHash('sha256').update('hello').digest('hex'));
   });
 
   it('fails closed on premature EOF', () => {
