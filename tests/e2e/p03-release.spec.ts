@@ -101,6 +101,7 @@ async function launchAndApprove(page: Page): Promise<number> {
     headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
   });
   const settingsBody = (await settingsRes.json()) as { settings: { revision: number } | null };
+  const launchKey = randomUUID();
   const launch = await page.request.post(`/api/v1/projects/${String(project!.id)}/task-launches`, {
     data: {
       title: 'P03 browser run',
@@ -110,11 +111,35 @@ async function launchAndApprove(page: Page): Promise<number> {
       expectedModeRevision: 1,
       expectedSettingsRevision: settingsBody.settings?.revision ?? 1,
     },
-    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': launchKey },
   });
   expect(launch.ok(), await launch.text()).toBeTruthy();
   const dispatch = (await launch.json()) as { data: { runId?: number; cardId?: number } };
   expect(typeof dispatch.data.runId).toBe('number');
+  // MODE-02 double Start: repeating the Start with the SAME
+  // idempotency key (double-click / lost response) replays the
+  // original launch — 200 duplicate, same runId, one plan.
+  const secondLaunch = await page.request.post(
+    `/api/v1/projects/${String(project!.id)}/task-launches`,
+    {
+      data: {
+        title: 'P03 browser run',
+        goal: 'P03 browser plan',
+        inQueue: true,
+        startPlanning: true,
+        expectedModeRevision: 1,
+        expectedSettingsRevision: settingsBody.settings?.revision ?? 1,
+      },
+      headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': launchKey },
+    },
+  );
+  expect(secondLaunch.status()).toBe(200);
+  const secondDispatch = (await secondLaunch.json()) as {
+    data: { runId?: number };
+    duplicate?: boolean;
+  };
+  expect(secondDispatch.duplicate).toBe(true);
+  expect(secondDispatch.data.runId).toBe(dispatch.data.runId);
 
   // Open the card screen and approve through the UI.
   const card = page.getByRole('button', { name: /P03 browser run/ }).first();

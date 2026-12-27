@@ -5,7 +5,7 @@
  * @vitest-environment node
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -274,18 +274,10 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
     });
-    // ok.txt is read, so the analysis succeeds; the evidence
-    // digests carry explicit markers for the other paths.
-    expect(resume.statusCode).toBe(200);
-    const proposal = app
-      .statement<{ analysis_result: string | null }>(
-        'SELECT analysis_result FROM proposals WHERE run_id = 1',
-      )
-      .get();
-    const digests = JSON.parse(proposal!.analysis_result!).evidence.stepDigests as string[];
-    expect(digests).toContain(createHash('sha256').update('ok').digest('hex'));
-    expect(digests).toContain('missing:sub');
-    expect(digests).toContain('escape:../escape.txt');
+    // One readable file never masks failed required checks:
+    // marker evidence is not a verified inspection.
+    expect(resume.statusCode).toBe(409);
+    expect(app.statement('SELECT 1 AS one FROM proposals WHERE run_id = 1').get()).toBeUndefined();
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
@@ -328,16 +320,8 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
     });
-    expect(resume.statusCode).toBe(200);
-    const proposal = app
-      .statement<{ analysis_result: string | null }>(
-        'SELECT analysis_result FROM proposals WHERE run_id = 1',
-      )
-      .get();
-    const digests = JSON.parse(proposal!.analysis_result!).evidence.stepDigests as string[];
-    expect(digests).toContain('directory:sub');
-    expect(digests).toContain('oversize:big.txt');
-    expect(digests).toContain('out-of-scope:unscoped.txt');
+    expect(resume.statusCode).toBe(409);
+    expect(app.statement('SELECT 1 AS one FROM proposals WHERE run_id = 1').get()).toBeUndefined();
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
@@ -413,6 +397,157 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
     });
     expect(stale.statusCode).toBe(409);
+    await server.close();
+    app.close();
+  });
+
+  it('pending reconciliation identifies approval A by key even after A is decided and B is pending', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-keyed-'));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'first command',
+        },
+        {
+          id: 'cmd-b',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'second command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ requested: true, commandId: 'cmd-a' });
+    // Decide A (denial), then request B: B is now the only pending
+    // approval. Rewind A's outer row to pending (crash fixture).
+    app
+      .statement("UPDATE command_approvals SET status = 'denied' WHERE command_id = 'cmd-a'")
+      .run();
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-0`);
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at, resume_step_key) VALUES (1,'cmd-b','pending','{}','2026-12-27T00:00:00.000Z',?)",
+      )
+      .run(`worker-resume-1-${releaseId}-1`);
+    // Reconciliation must refuse: A's keyed row is no longer
+    // pending, and B belongs to a different step.
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(409);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('service evidence refuses a symlinked path even when its target exists', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-symlink-'));
+    writeFileSync(join(dir, 'real.txt'), 'real');
+    mkdirSync(join(dir, 'target-dir'));
+    symlinkSync(join(dir, 'target-dir'), join(dir, 'link.txt'), 'junction');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ?, steps_json = ? WHERE id = 1').run(
+      JSON.stringify(['link.txt']),
+      JSON.stringify([
+        {
+          kind: 'read',
+          changes: [],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: ['link.txt'],
+          checks: 'inspect',
+          reason: 'read only',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(409);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('root move after Proceed holds the release and Proceed reauthorizes', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    app.statement("UPDATE projects SET root_path = '/tmp/moved' WHERE id = 1").run();
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(409);
+    const releaseRow = app
+      .statement<{ state: string }>('SELECT state FROM execution_releases WHERE id = ?')
+      .get(releaseId);
+    expect(releaseRow?.state).toBe('held');
+    const nextAction = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/1/next-action',
+      headers: headers(),
+    });
+    expect(nextAction.json().nextAction.kind).toBe('release-approved-step');
+    const reProceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: {
+        releaseId,
+        expectedRunVersion: nextAction.json().nextAction.expectedRunVersion,
+      },
+    });
+    expect(reProceed.statusCode).toBe(201);
     await server.close();
     app.close();
   });

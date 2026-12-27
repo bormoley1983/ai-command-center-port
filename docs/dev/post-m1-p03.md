@@ -303,3 +303,36 @@ approval to worker execution without a second lifecycle.
   worker-proposal 8, retention-releases 1, retention-deletion
   12 — 80 total. Full suite 3936 passed / 36 skipped;
   coverage 97.08% lines, all 219 modules ≥90%.
+
+## Attempt-10 (review b05a0f55c129410a9686ff6c204ac9bb)
+
+- Verified-handle evidence reads: open once, fstat identity
+  (dev/ino) against the lstat snapshot, fd-only bounded reads,
+  post-read identity+size recheck. Separator normalization
+  before scope/escape checks. Authority is validated before
+  fresh inspection on historical replays.
+- All-readable gate: analysis-only proposals require every
+  declared inspected path to be actually read; one readable
+  file never masks a failed required check.
+- Approval identity (migration v75): `command_approvals.
+resume_step_key` is written atomically with the prompt;
+  reconciliation prefers the keyed row, falling back to the
+  exactly-one revision+created-after rule for legacy rows.
+  The reservation uniqueness index is now partial (one live
+  reservation per release) so reauthorization can mint a
+  fresh row.
+- Durable hold: authority invalidation settles the reservation,
+  re-holds the release at current authority, and rewinds the
+  run to `awaiting_plan_approval` so next-action offers
+  Proceed as fresh authorization.
+- Browser evidence: MODE-02 double Start reuses the same
+  idempotency key (200 duplicate, same runId, one plan).
+- Still open: invocation-bound worker-output binding, MODE-01
+  and MODE-03–MODE-10 browser journeys, two tabs, disconnect,
+  restart, keyboard-only, 320 px, focus/announcements,
+  effective assignment/model validation, Firefox/WebKit.
+- Corrected test counts: release-proceed 27, release-proceed-
+  routes 30, runs-api-proceed 3, runs-panel-proceed 2,
+  worker-proposal 8, retention-releases 1, retention-deletion
+  12 — 83 total. Full suite 3939 passed / 36 skipped;
+  coverage all 220 modules ≥90%.

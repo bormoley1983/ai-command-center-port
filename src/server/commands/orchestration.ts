@@ -75,6 +75,9 @@ export interface CommandOrchestrationDeps {
   now?: () => Date;
   /** Server instance identity (ownership evidence). */
   serviceInstance?: string;
+  /** Originating worker-resume ledger key, recorded on the
+   *  approval row (migration v75). */
+  resumeStepKey?: string;
   /**
    * Injected capability report (tests, or a session-level cache). When
    * omitted, the platform probes run once per process and are cached.
@@ -275,7 +278,7 @@ export async function requestCommandApproval(
   app: AppDatabase,
   runId: number,
   commandId: string,
-  input: { expectedStateVersion: number },
+  input: { expectedStateVersion: number; resumeStepKey?: string },
   deps: CommandOrchestrationDeps,
 ): Promise<CommandApprovalRequest> {
   const ctx = await buildCommandGateContext(app, runId, deps);
@@ -309,6 +312,7 @@ export async function requestCommandApproval(
         commandId,
         display,
         ...(current === undefined ? {} : { targetPlanRevision: current.revision }),
+        ...(input.resumeStepKey === undefined ? {} : { resumeStepKey: input.resumeStepKey }),
       },
       runDeps,
     );
@@ -410,7 +414,10 @@ export async function requestNextCommandApproval(
     app,
     runId,
     next.id,
-    { expectedStateVersion: run.stateVersion },
+    {
+      expectedStateVersion: run.stateVersion,
+      ...(deps.resumeStepKey === undefined ? {} : { resumeStepKey: deps.resumeStepKey }),
+    },
     deps,
   );
   return { requested: true, commandId: next.id, approval };

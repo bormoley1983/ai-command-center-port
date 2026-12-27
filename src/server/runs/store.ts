@@ -1123,6 +1123,9 @@ export interface RecordCommandApprovalInput {
    * with pre-v13 callers; NULL means "not revision-scoped".
    */
   targetPlanRevision?: number;
+  /** Originating worker-resume ledger key (migration v75), when
+   *  this approval was created by a resume-step prompt. */
+  resumeStepKey?: string;
 }
 
 /**
@@ -1164,8 +1167,8 @@ export function recordCommandApproval(
       .statement(
         `INSERT INTO command_approvals
            (run_id, command_id, status, display_json, requested_at, resolved_at,
-            target_plan_revision)
-         VALUES (?, ?, 'pending', ?, ?, NULL, ?)`,
+            target_plan_revision, resume_step_key)
+         VALUES (?, ?, 'pending', ?, ?, NULL, ?, ?)`,
       )
       .run(
         input.runId,
@@ -1173,6 +1176,7 @@ export function recordCommandApproval(
         JSON.stringify(input.display),
         now,
         input.targetPlanRevision ?? null,
+        input.resumeStepKey ?? null,
       );
     const row = app
       .statement<CommandApprovalRow>(`${COMMAND_APPROVAL_SELECT} WHERE id = ?`)

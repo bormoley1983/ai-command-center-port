@@ -24,7 +24,7 @@
  * variant (`runIdempotentAsync`); every other mutation is synchronous
  * (`runIdempotent`).
  */
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -214,39 +214,75 @@ function serviceEvidenceFor(
   } catch {
     return { source: 'service-owned', inspectedPaths, stepDigests, contentOk: false };
   }
-  let contentOk = false;
   const contentDigests = inspectedPaths.map((rel) => {
-    if (rel.startsWith('/') || rel.split('/').includes('..')) {
+    // Normalize separators before any check: plan strings use
+    // forward slashes; Windows separators must not smuggle a
+    // `..` past the segment test.
+    const normalized = rel.replace(/\\/g, '/');
+    if (normalized.startsWith('/') || normalized.split('/').includes('..')) {
       return `escape:${rel}`;
     }
-    if (!inScope(rel)) {
+    if (!inScope(normalized)) {
       return `out-of-scope:${rel}`;
     }
     let real: string;
     try {
-      real = realpathSync(join(rootPath, rel));
+      real = realpathSync(join(rootPath, normalized));
     } catch {
       return `missing:${rel}`;
     }
     if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) {
       return `escape:${rel}`;
     }
+    // Verified-handle read: open once, verify the handle's
+    // identity (dev/ino) against the resolved path, then read
+    // exclusively through the descriptor — the pathname is never
+    // reopened (a concurrent replacement cannot swap the target
+    // between verification and access). Size is bound-checked
+    // both before and after the read.
+    let fd: number | undefined;
     try {
-      const st = lstatSync(join(rootPath, rel));
+      const st = lstatSync(join(rootPath, normalized));
       if (!st.isFile()) {
         return st.isDirectory() ? `directory:${rel}` : `non-file:${rel}`;
       }
-      const size = statSync(real).size;
-      if (size > MAX_INSPECTED_BYTES) {
+      fd = openSync(real, 'r');
+      const before = fstatSync(fd);
+      // Identity must match the lstat snapshot (guards against a
+      // concurrent swap between resolution and open).
+      if (before.dev !== st.dev || before.ino !== st.ino) {
+        return `unstable:${rel}`;
+      }
+      if (before.size > MAX_INSPECTED_BYTES) {
         return `oversize:${rel}`;
       }
-      const bytes = readFileSync(real);
-      contentOk = true;
-      return createHash('sha256').update(bytes).digest('hex');
+      const buffer = Buffer.alloc(before.size);
+      let offset = 0;
+      while (offset < before.size) {
+        const n = readSync(fd, buffer, offset, before.size - offset, offset);
+        if (n <= 0) {
+          break;
+        }
+        offset += n;
+      }
+      const after = fstatSync(fd);
+      if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size) {
+        return `unstable:${rel}`;
+      }
+      return createHash('sha256').update(buffer.subarray(0, offset)).digest('hex');
     } catch {
       return `unreadable:${rel}`;
+    } finally {
+      if (fd !== undefined) {
+        closeSync(fd);
+      }
     }
   });
+  // Content is verified only when EVERY inspected path was
+  // actually read: one readable file never masks a failed
+  // required check.
+  const contentOk =
+    inspectedPaths.length > 0 && contentDigests.every((digest) => /^[0-9a-f]{64}$/.test(digest));
   return {
     source: 'service-owned',
     inspectedPaths,
@@ -1487,6 +1523,15 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           .get(
             `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
           );
+        // Authority before fresh I/O: a reservation whose
+        // authority was invalidated is settled and the replay
+        // refused WITHOUT reading the (possibly moved) root.
+        if (settleStaleReservation(db, runId, request.body.releaseId)) {
+          throw new RunError(
+            409,
+            `resume step for run ${String(runId)} was held: authority changed after acquisition; reauthorize through Proceed`,
+          );
+        }
         const stableHistorical = serviceEvidenceFor(db, runId);
         // Hash in the same stripped shape used for the claim:
         // {source, inspectedPaths, stepDigests} only.
@@ -1541,15 +1586,31 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           const frozenRevision = listPlanRevisions(db, runId)
             .filter((r) => r.frozen)
             .at(-1)?.revision;
-          // historical !== undefined guarantees the claim row
-          // (and its created_at) exists.
-          const candidates = db
+          // Prefer the approval created by THIS step (resume_step_key,
+          // persisted atomically with the prompt). A later approval
+          // for another step can never be mistaken for this one.
+          // Legacy rows (NULL key) fall back to the exactly-one
+          // revision + created-after rule.
+          const keyed = db
             .statement<{ id: number; command_id: string }>(
               `SELECT id, command_id FROM command_approvals
-               WHERE run_id = ? AND status = 'pending'
-                 AND target_plan_revision = ? AND requested_at >= ?`,
+               WHERE run_id = ? AND status = 'pending' AND resume_step_key = ?`,
             )
-            .all(runId, frozenRevision ?? -1, claimCreatedAt!);
+            .all(
+              runId,
+              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
+            );
+          const candidates =
+            keyed.length > 0
+              ? keyed
+              : db
+                  .statement<{ id: number; command_id: string }>(
+                    `SELECT id, command_id FROM command_approvals
+                     WHERE run_id = ? AND status = 'pending'
+                       AND resume_step_key IS NULL
+                       AND target_plan_revision = ? AND requested_at >= ?`,
+                  )
+                  .all(runId, frozenRevision ?? -1, claimCreatedAt!);
           if (candidates.length === 1) {
             const reconciled = {
               requested: true,
@@ -1700,6 +1761,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
               actor,
               now: opts.now,
+              resumeStepKey: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
             });
             if (next.requested) {
               // Persist the originating approval ID with the step

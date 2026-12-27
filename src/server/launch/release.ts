@@ -93,7 +93,7 @@ export function getWorkerStepReservation(
       mode_revision: number | null;
       workspace_root: string | null;
     }>(
-      'SELECT id, run_id, release_id, plan_revision, state, mode_revision, workspace_root FROM worker_step_reservations WHERE release_id = ?',
+      'SELECT id, run_id, release_id, plan_revision, state, mode_revision, workspace_root FROM worker_step_reservations WHERE release_id = ? ORDER BY id DESC LIMIT 1',
     )
     .get(releaseId);
   if (row === undefined) {
@@ -211,7 +211,25 @@ export function settleStaleReservation(
       "UPDATE worker_step_reservations SET state = 'settled' WHERE run_id = ? AND release_id = ? AND state = 'reserved'",
     )
     .run(runId, releaseId);
-  return res.changes > 0;
+  if (res.changes === 0) {
+    return false;
+  }
+  // Durable, explained hold: re-hold the release at CURRENT
+  // authority so next-action offers Proceed as fresh
+  // authorization instead of a Resume that can never validate.
+  app
+    .statement(
+      "UPDATE execution_releases SET state = 'held', mode = 'manual', mode_revision = ? WHERE id = ? AND state = 'released'",
+    )
+    .run(project!.launch_mode_revision, releaseId);
+  // Rewind the run to the pre-release hold state so Proceed can
+  // reauthorize it as fresh work (doRelease requires it).
+  app
+    .statement(
+      "UPDATE runs SET state = 'awaiting_plan_approval', state_version = state_version + 1 WHERE id = ? AND state = 'executing'",
+    )
+    .run(runId);
+  return true;
 }
 
 export function getLatestRelease(app: AppDatabase, runId: number): ExecutionRelease | null {
@@ -442,6 +460,18 @@ export function getNextAction(app: AppDatabase, runId: number): NextAction {
     // response lost). Offer the durable, release-bound resume step so
     // reload/restart recovers it instead of stranding the run.
     const release = getLatestRelease(app, runId);
+    // Durable hold after authority invalidation: the reservation
+    // was settled and the release re-held at current authority, so
+    // Proceed (fresh authorization) is the recovery path — not a
+    // Resume that would fail validation forever.
+    if (release !== null && release.state === 'held') {
+      return {
+        kind: 'release-approved-step',
+        releaseId: release.id,
+        release,
+        expectedRunVersion: run.stateVersion,
+      };
+    }
     const hasProposal =
       app.statement('SELECT 1 AS one FROM proposals WHERE run_id = ? LIMIT 1').get(runId) !==
       undefined;
