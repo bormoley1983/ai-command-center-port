@@ -69,6 +69,72 @@ export function getRelease(app: AppDatabase, id: number): ExecutionRelease | nul
   return row === undefined ? null : toRelease(row);
 }
 
+export interface WorkerStepReservation {
+  id: number;
+  runId: number;
+  releaseId: number;
+  planRevision: number;
+  state: string;
+}
+
+export function getWorkerStepReservation(
+  app: AppDatabase,
+  releaseId: number,
+): WorkerStepReservation | null {
+  const row = app
+    .statement<{
+      id: number;
+      run_id: number;
+      release_id: number;
+      plan_revision: number;
+      state: string;
+    }>('SELECT * FROM worker_step_reservations WHERE release_id = ?')
+    .get(releaseId);
+  if (row === undefined) {
+    return null;
+  }
+  return {
+    id: row.id,
+    runId: row.run_id,
+    releaseId: row.release_id,
+    planRevision: row.plan_revision,
+    state: row.state,
+  };
+}
+
+/**
+ * Validate a worker step against the server-side reservation bound
+ * at release time: when a release exists, it must be `released`, a
+ * reservation must exist for it, and it must target the run's
+ * current latest plan revision. Returns the reservation, or null
+ * for legacy runs with no release (unbound worker step).
+ */
+export function isWorkerStepBound(app: AppDatabase, runId: number): boolean {
+  return getLatestRelease(app, runId) !== null;
+}
+
+export function validateWorkerStepReservation(
+  app: AppDatabase,
+  runId: number,
+): WorkerStepReservation | null {
+  const release = getLatestRelease(app, runId);
+  if (release === null) {
+    return null;
+  }
+  if (release.state !== 'released') {
+    return null;
+  }
+  const reservation = getWorkerStepReservation(app, release.id);
+  if (reservation?.runId !== runId) {
+    return null;
+  }
+  const latest = listPlanRevisions(app, runId).at(-1);
+  if (latest?.revision !== reservation.planRevision) {
+    return null;
+  }
+  return reservation;
+}
+
 export function getLatestRelease(app: AppDatabase, runId: number): ExecutionRelease | null {
   const row = app
     .statement<Row>('SELECT * FROM execution_releases WHERE run_id = ? ORDER BY id DESC LIMIT 1')
@@ -332,6 +398,20 @@ function doRelease(
   if (Number(claimed.changes) !== 1) {
     throw new Error('release was already claimed by another operator');
   }
+  // Reserve the version-bound worker step atomically with the
+  // release, BEFORE entering executing: worker endpoints validate
+  // against this server-side reservation, never client keys alone.
+  app
+    .statement(
+      'INSERT INTO worker_step_reservations (run_id, release_id, plan_revision, state, created_at) VALUES (?, ?, ?, ?, ?)',
+    )
+    .run(
+      release.runId,
+      release.id,
+      release.planRevision,
+      'reserved',
+      (deps.now?.() ?? new Date()).toISOString(),
+    );
   appendEvent(
     app,
     {

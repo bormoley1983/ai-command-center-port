@@ -13,14 +13,17 @@ import type { RunDetail, RunRecord } from '../../src/client/runs-api.js';
 const hoisted = vi.hoisted(() => ({
   proceedRunMock: vi.fn(async () => ({ ok: true, data: { duplicate: false }, duplicate: false })),
   workerStepMock: vi.fn(async () => ({ ok: true, duplicate: false })),
+  resumeWorkerStepMock: vi.fn(async () => ({ ok: true, duplicate: false })),
 }));
 const proceedRunMock = hoisted.proceedRunMock;
 const workerStepMock = hoisted.workerStepMock;
+const resumeWorkerStepMock = hoisted.resumeWorkerStepMock;
 vi.mock('../../src/client/runs-api.js', () => ({
   listRuns: vi.fn(async () => ({ runs: [runFixture] })),
   getRun: vi.fn(async () => currentDetail),
   proceedRun: hoisted.proceedRunMock,
   requestWorkerStep: hoisted.workerStepMock,
+  resumeWorkerStep: hoisted.resumeWorkerStepMock,
   getCycleCap: vi.fn(async () => ({ available: false })),
 }));
 
@@ -129,7 +132,7 @@ describe('RunsPanel resume worker step', () => {
       button!.click();
     });
     expect(onSubmit).toHaveBeenCalledWith('resume-worker-step', expect.any(Function));
-    expect(workerStepMock).toHaveBeenCalledTimes(1);
-    expect(workerStepMock).toHaveBeenCalledWith(1, 7);
+    expect(resumeWorkerStepMock).toHaveBeenCalledTimes(1);
+    expect(resumeWorkerStepMock).toHaveBeenCalledWith(1, 7);
   });
 });

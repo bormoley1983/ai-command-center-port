@@ -134,27 +134,35 @@ test('Manual approval holds until Proceed, which releases exactly once', async (
   expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(
     plannerCallsBeforeApprove,
   );
-  expect(plannerCallsBeforeApprove).toBeGreaterThan(0);
+  expect(plannerCallsBeforeApprove).toBe(1);
 
-  // Proceed through the UI: releases the run and drives exactly one
-  // worker step. This fixture has no commands, so the step assembles
-  // the proposal from the frozen plan (executing -> reviewing) with
-  // no additional provider calls.
+  // Reload before Proceed preserves the held release (handoff
+  // interrupted by a reload, not lost): the Proceed control is
+  // still offered and the run is still awaiting plan approval.
+  await page.reload();
+  const cardBeforeProceed = page.getByRole('button', { name: /P03 browser run/ }).first();
+  await expect(cardBeforeProceed).toBeVisible({ timeout: 15_000 });
+  await cardBeforeProceed.click();
+  await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('proceed-approved-plan')).toBeVisible({ timeout: 15_000 });
+  // Proceed through the UI after reload: releases exactly once.
+  // This command-free fixture has no file operations, so the
+  // empty-patch gate honestly holds the run at Executing (no
+  // fabricated analysisResult) with a persistent resume control.
   await page.getByTestId('proceed-approved-plan').click();
-  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
     timeout: 15_000,
   });
-  expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(
-    plannerCallsBeforeApprove,
-  );
-  // Reload: no stranded Proceed/resume control once the proposal exists.
+  await expect(page.getByTestId('resume-worker-step')).toBeVisible({ timeout: 15_000 });
+  expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(1);
+  // Reload: the resume control survives (released work is not lost).
   await page.reload();
   const cardAfterReload = page.getByRole('button', { name: /P03 browser run/ }).first();
   await expect(cardAfterReload).toBeVisible({ timeout: 15_000 });
   await cardAfterReload.click();
   await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
     timeout: 15_000,
   });
-  await expect(page.getByTestId('resume-worker-step')).toHaveCount(0);
+  await expect(page.getByTestId('resume-worker-step')).toBeVisible({ timeout: 15_000 });
 });

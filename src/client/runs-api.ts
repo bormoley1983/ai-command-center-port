@@ -378,15 +378,27 @@ export async function requestWorkerStep(
   // frozen approved plan (executing -> reviewing). Deterministic
   // release-bound key makes duplicate retries replay, not re-invoke.
   if (approval.requested === false) {
-    // An empty patch requires an analysis result; supplying one is
-    // harmless for file-operation plans (stored alongside the patch).
+    // No fabricated analysisResult: the server owns the empty-patch
+    // gate; an analysis-only run surfaces its error honestly.
     return mutate(
       `/api/v1/runs/${String(runId)}/worker/proposal`,
       `worker-proposal-${String(runId)}-${String(releaseId)}`,
-      { analysisResult: { summary: 'Worker step after release: no commands in approved plan' } },
+      {},
     );
   }
   return approval;
+}
+
+/** Progression-aware resume via the server-owned resume-step endpoint. */
+export async function resumeWorkerStep(
+  runId: number,
+  releaseId: number,
+): Promise<{ ok: boolean; duplicate: boolean }> {
+  return mutate(
+    `/api/v1/runs/${String(runId)}/worker/resume-step`,
+    `worker-resume-${String(runId)}-${String(releaseId)}`,
+    { releaseId },
+  );
 }
 
 export function getRun(runId: number): Promise<RunDetail> {

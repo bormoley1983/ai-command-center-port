@@ -60,6 +60,7 @@ import { integrationMigration69 } from './migrations-integration-69.js';
 import { startModeMigration } from './migrations-start-mode.js';
 import { startModeOwnershipMigration } from './migrations-start-mode-ownership.js';
 import { executionReleasesMigration } from './migrations-execution-releases.js';
+import { workerStepReservationsMigration } from './migrations-worker-step-reservations.js';
 import {
   teamExecutionMigration,
   teamExecutionRepairMigration,
@@ -155,4 +156,5 @@ export const allMigrations: readonly Migration[] = [
   startModeMigration,
   startModeOwnershipMigration,
   executionReleasesMigration,
+  workerStepReservationsMigration,
 ];

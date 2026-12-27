@@ -48,6 +48,7 @@ import {
   resumeRun,
   proceedRun,
   requestWorkerStep,
+  resumeWorkerStep,
   type CycleCapOptions,
   type CycleDecision,
   type PlanRevisionRecord,
@@ -370,7 +371,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     const run = detail.run;
     const releaseId = detail.nextAction.releaseId;
     await onSubmit('resume-worker-step', () =>
-      requestWorkerStep(run.id, releaseId).then(async () => {
+      resumeWorkerStep(run.id, releaseId).then(async () => {
         await loadDetail(run.id);
       }),
     );

@@ -9,6 +9,7 @@ import {
   getNextAction,
   getLatestRelease,
   proceedRelease,
+  validateWorkerStepReservation,
 } from '../../src/server/launch/release.js';
 import { setLaunchMode } from '../../src/server/launch/store.js';
 
@@ -373,6 +374,37 @@ describe('P03 findings regressions (attempt-2)', () => {
     expect(proceedRelease(app, runId, releaseId, 3, { actor: 'owner' }).run.state).toBe(
       'executing',
     );
+    app.close();
+  });
+});
+
+describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
+  it('reservation is recorded at release and validates only after release', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    const next = getNextAction(app, runId);
+    expect(next.kind).toBe('release-approved-step');
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release-approved-step');
+    }
+    proceedRelease(app, runId, next.releaseId, 3, { actor: 'owner' });
+    const reservation = validateWorkerStepReservation(app, runId);
+    expect(reservation).toMatchObject({
+      releaseId: next.releaseId,
+      planRevision: 1,
+      state: 'reserved',
+    });
+    // Tampered reservation (stale plan revision) no longer validates.
+    app.statement('UPDATE worker_step_reservations SET plan_revision = 99').run();
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    // Missing reservation no longer validates.
+    app.statement('DELETE FROM worker_step_reservations').run();
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
     app.close();
   });
 });

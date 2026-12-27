@@ -101,6 +101,8 @@ import {
   getLatestRelease,
   getNextAction,
   proceedRelease,
+  isWorkerStepBound,
+  validateWorkerStepReservation,
 } from '../launch/release.js';
 import { buildProposalDiff } from '../workspace/fix-diff.js';
 import type { ProbeDeps } from '../provider/probe.js';
@@ -1165,6 +1167,9 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       if (existing === undefined) {
         throw runNotFoundError(runId);
       }
+      if (isWorkerStepBound(db, runId) && validateWorkerStepReservation(db, runId) === null) {
+        throw new RunError(409, `worker step for run ${String(runId)} has no released reservation`);
+      }
       const outcome = await runIdempotentAsync(
         db,
         {
@@ -1217,6 +1222,9 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       if (existing === undefined) {
         throw runNotFoundError(runId);
       }
+      if (isWorkerStepBound(db, runId) && validateWorkerStepReservation(db, runId) === null) {
+        throw new RunError(409, `worker step for run ${String(runId)} has no released reservation`);
+      }
       const body = request.body;
       const outcome = runIdempotent(
         db,
@@ -1231,6 +1239,82 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               body.analysisResult === undefined ? {} : { analysisResult: body.analysisResult },
               { actor, now: opts.now },
             ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/worker/resume-step ----------------------------
+  // P03 attempt-3: progression-aware resume. The ledger key embeds the
+  // current command-approval count, so a denial/grant that resolved a
+  // command advances to the NEXT command instead of replaying the
+  // cached requested:true for the release. When no commands remain,
+  // assembles the proposal with NO fabricated analysisResult — an
+  // analysis-only run surfaces the server's empty-patch error honestly.
+  server.post<{ Body: { releaseId?: number }; Params: { id: string } }>(
+    '/api/v1/runs/:id/worker/resume-step',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: { releaseId: { type: 'integer' } },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const reservation = validateWorkerStepReservation(db, runId);
+      if (reservation === null || request.body.releaseId !== reservation.releaseId) {
+        throw new RunError(
+          409,
+          `worker resume for run ${String(runId)} has no matching released reservation`,
+        );
+      }
+      if (existing.state === 'awaiting_command_approval') {
+        return reply.code(200).send({ requested: true, duplicate: true });
+      }
+      const approvalCount = Number(
+        db
+          .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ?')
+          .get(runId)?.n ?? 0,
+      );
+      const outcome = await runIdempotentAsync(
+        db,
+        {
+          key: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
+          resourceType: 'run.worker.resume-step',
+          intent: { runId, releaseId: reservation.releaseId, approvalCount },
+          apply: async () => {
+            const next = await requestNextCommandApproval(db, runId, {
+              workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
+              actor,
+              now: opts.now,
+            });
+            if (next.requested) {
+              return { requested: true, commandId: next.commandId };
+            }
+            const proposal = runIdempotent(
+              db,
+              {
+                key: `worker-resume-proposal-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
+                resourceType: 'run.worker.proposal',
+                intent: { runId, analysisResult: null },
+                apply: () => submitRunProposal(db, runId, {}, { actor, now: opts.now }),
+              },
+              { now: opts.now },
+            );
+            return { requested: false, ...proposal.result };
+          },
         },
         { now: opts.now },
       );

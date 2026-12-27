@@ -225,4 +225,67 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     await server.close();
     app.close();
   });
+
+  it('worker steps refuse unreleased reservations; resume-step binds release id (attempt-3)', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proposalEarly = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/proposal',
+      headers: headers(),
+      payload: {},
+    });
+    expect(proposalEarly.statusCode).toBe(409);
+    const resumeEarly = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId },
+    });
+    expect(resumeEarly.statusCode).toBe(409);
+    const resumeMissing = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId },
+    });
+    expect(resumeMissing.statusCode).toBe(404);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resumeWrongRelease = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId: 999 },
+    });
+    expect(resumeWrongRelease.statusCode).toBe(409);
+    // Command-free plan with no operations: resume reaches the
+    // proposal step and surfaces the empty-patch error honestly
+    // (no fabricated analysisResult).
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId },
+    });
+    expect(resume.statusCode).toBe(400);
+    // While awaiting a command approval, resume is a no-op replay.
+    app.statement("UPDATE runs SET state = 'awaiting_command_approval' WHERE id = 1").run();
+    const resumeAwaiting = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId },
+    });
+    expect(resumeAwaiting.statusCode).toBe(200);
+    expect(resumeAwaiting.json()).toMatchObject({ requested: true, duplicate: true });
+    await server.close();
+    app.close();
+  });
 });

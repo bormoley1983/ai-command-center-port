@@ -60,6 +60,7 @@ const EXPECTED_TABLES = [
   'sessions',
   'verification_resources',
   'worker_handoffs',
+  'worker_step_reservations',
   'worker_handoff_usage',
   'team_attempts',
   'team_children',
@@ -126,7 +127,7 @@ describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => 
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('72');
+    expect(meta.value).toBe('73');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {
