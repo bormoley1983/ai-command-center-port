@@ -131,7 +131,21 @@ export function validateWorkerStepReservation(
     return null;
   }
   const latest = listPlanRevisions(app, runId).at(-1);
-  if (latest?.revision !== reservation.planRevision) {
+  // Dispatch recheck (start-mode.md:77,94-96): the target revision
+  // must still be the frozen, approved one, and no operation of
+  // this run may be unresolved (intent/started/failed/recovery).
+  // A stale owner, replan, or abandoned effect holds the claim
+  // instead of dispatching a second worker.
+  if (latest?.revision !== reservation.planRevision || !latest?.frozen) {
+    return null;
+  }
+  const unresolved = app
+    .statement<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM operations WHERE run_id = ?
+       AND status IN ('intent', 'started', 'failed', 'recovery_required')`,
+    )
+    .get(runId);
+  if ((unresolved?.n ?? 0) > 0) {
     return null;
   }
   return reservation;

@@ -97,34 +97,58 @@ export function materializeWorkerProposal(
   // Write plans record the intents themselves as the output, so an
   // omitted workerOutput falls back to the frozen changes; an
   // explicitly supplied changes list must still match the frozen plan.
-  const changes = input.workerOutput?.changes ?? frozenChanges;
-  for (const change of changes) {
-    if (!frozenChanges.some((frozen) => JSON.stringify(frozen) === JSON.stringify(change))) {
+  // Canonicalize on the validated fields only, so reordered object
+  // keys compare equal, then validate + dedupe + conflict-check ALL
+  // entries before creating any intent (no partial writes).
+  const canonicalize = (change: WriteChange): WriteChange => {
+    if (
+      typeof change?.operation !== 'string' ||
+      KIND_BY_OPERATION[change.operation] === undefined
+    ) {
+      throw new RunError(409, `worker output change for run ${String(input.runId)} is malformed`);
+    }
+    const canonical: WriteChange = { operation: change.operation, path: change.path ?? '' };
+    if (change.path !== undefined) {
+      canonical.path = change.path;
+    }
+    if (change.destination !== undefined) {
+      canonical.destination = change.destination;
+    }
+    return canonical;
+  };
+  const frozenCanonical = frozenChanges.map(canonicalize);
+  const supplied = (input.workerOutput?.changes ?? frozenChanges).map(canonicalize);
+  for (const change of supplied) {
+    if (!frozenCanonical.some((frozen) => JSON.stringify(frozen) === JSON.stringify(change))) {
       throw new RunError(
         409,
         `worker output change for run ${String(input.runId)} is not in the frozen plan revision`,
       );
     }
   }
-  // The resume-step ledger prevents re-running a settled step, and
-  // submitRunProposal aggregates every intent bound to the frozen
-  // revision, so each authorized change records a fresh intent here.
-  // Conflict: same kind + destination claimed by a different change.
+  const uniqueChanges: WriteChange[] = [];
+  const seen = new Set<string>();
   const destinationOwners = new Map<string, string>();
-  const operationIds: string[] = [];
-  for (const change of changes) {
+  for (const change of supplied) {
+    const fingerprint = JSON.stringify(change);
+    if (seen.has(fingerprint)) {
+      continue;
+    }
+    seen.add(fingerprint);
     const kind = KIND_BY_OPERATION[change.operation];
     const destKey = `${kind}:${change.destination ?? change.path}`;
-    if (
-      destinationOwners.has(destKey) &&
-      destinationOwners.get(destKey) !== JSON.stringify(change)
-    ) {
+    if (destinationOwners.has(destKey) && destinationOwners.get(destKey) !== fingerprint) {
       throw new RunError(
         409,
         `conflicting worker output target ${change.destination ?? change.path} for run ${String(input.runId)}`,
       );
     }
-    destinationOwners.set(destKey, JSON.stringify(change));
+    destinationOwners.set(destKey, fingerprint);
+    uniqueChanges.push(change);
+  }
+  const operationIds: string[] = [];
+  for (const change of uniqueChanges) {
+    const kind = KIND_BY_OPERATION[change.operation];
     const intent = recordOperationIntent(
       app,
       {

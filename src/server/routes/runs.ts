@@ -1224,10 +1224,24 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       if (existing === undefined) {
         throw runNotFoundError(runId);
       }
+      const body = request.body;
+      // Replay a completed direct proposal before requiring a fresh
+      // claim, so a lost response returns the stored receipt instead
+      // of a 409 after settlement.
+      const completedProposal = db
+        .statement<{ intentHash: string; result: string }>(
+          'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
+        )
+        .get(idempotencyKeyHeader(request) ?? '');
+      if (
+        completedProposal?.intentHash ===
+        intentHash({ runId, analysisResult: body.analysisResult ?? null })
+      ) {
+        return reply.code(200).send({ ...JSON.parse(completedProposal.result), duplicate: true });
+      }
       if (isWorkerStepBound(db, runId) && validateWorkerStepReservation(db, runId) === null) {
         throw new RunError(409, `worker step for run ${String(runId)} has no released reservation`);
       }
-      const body = request.body;
       const outcome = runIdempotent(
         db,
         {
@@ -1316,6 +1330,33 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           `worker resume for run ${String(runId)} requires releaseId, stepId and approvalCount`,
         );
       }
+      if (!Number.isInteger(bodyApprovalCount) || bodyApprovalCount < 0) {
+        throw new RunError(
+          400,
+          `worker resume for run ${String(runId)} requires a non-negative integer approvalCount`,
+        );
+      }
+      // The supplied stepId must be the one issued for this exact
+      // (run, release, count) triple, and the release must belong
+      // to this run — validated before either shortcut, so a stale
+      // or awaiting replay cannot be forged with a derived string.
+      if (
+        request.body.stepId !== workerResumeStepId(runId, request.body.releaseId, bodyApprovalCount)
+      ) {
+        throw new RunError(
+          409,
+          `resume step for run ${String(runId)} does not match the issued step identity`,
+        );
+      }
+      const releaseRow = db
+        .statement<{ id: number }>('SELECT id FROM execution_releases WHERE id = ? AND run_id = ?')
+        .get(request.body.releaseId, runId);
+      if (releaseRow === undefined) {
+        throw new RunError(
+          409,
+          `worker resume for run ${String(runId)} references a release that does not belong to this run`,
+        );
+      }
       const approvalCount = Number(
         db
           .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ?')
@@ -1355,6 +1396,33 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           stepId: request.body.stepId,
         });
       }
+      // Replay a completed receipt before requiring a fresh claim:
+      // a lost response after commit must return the stored result,
+      // not a 409 because the reservation has since settled. The
+      // intent binds workerOutput, so changed inputs never replay.
+      const resumeIntent = {
+        runId,
+        releaseId: request.body.releaseId,
+        approvalCount,
+        workerOutput: request.body.workerOutput ?? null,
+      };
+      const completed = db
+        .statement<{ intentHash: string; result: string }>(
+          'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
+        )
+        .get(
+          `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(approvalCount)}`,
+        );
+      if (
+        completed?.intentHash === intentHash(resumeIntent) &&
+        completed.result !== '__idempotency_pending__'
+      ) {
+        return reply.code(200).send({
+          ...JSON.parse(completed.result),
+          duplicate: true,
+          stepId: request.body.stepId,
+        });
+      }
       const reservation = validateWorkerStepReservation(db, runId);
       if (reservation?.releaseId !== request.body.releaseId) {
         throw new RunError(
@@ -1373,7 +1441,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         {
           key: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
           resourceType: 'run.worker.resume-step',
-          intent: { runId, releaseId: reservation.releaseId, approvalCount },
+          intent: resumeIntent,
           apply: async () => {
             const next = await requestNextCommandApproval(db, runId, {
               workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
@@ -1388,7 +1456,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               {
                 key: `worker-resume-proposal-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
                 resourceType: 'run.worker.proposal',
-                intent: { runId, releaseId: reservation.releaseId, approvalCount },
+                intent: resumeIntent,
                 apply: () =>
                   materializeWorkerProposal(
                     db,

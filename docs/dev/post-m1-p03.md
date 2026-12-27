@@ -172,3 +172,47 @@ approval to worker execution without a second lifecycle.
   MODE-01/03–10 browser journeys, and WebKit (fails at
   `project-select` visibility in `ensureProjectWithPrefix`, confirmed
   on `origin/develop` — cause not assumed; tracked separately).
+
+## Attempt-6 (review afcb85dee39b4d99a657a1904f7dfc7c)
+
+- Identity before shortcuts (finding 2): resume-step now requires a
+  non-negative integer approvalCount (400), a stepId exactly equal
+  to the one issued for the supplied (run, release, count) triple,
+  and a release that belongs to this run — all validated before the
+  stale-replay and awaiting-approval shortcuts. Route tests cover
+  foreign release, negative count, wrong stepId, and awaiting
+  mismatch. A full two-command denial/grant/explicit-execution
+  journey via the API remains open (current denial fixture is still
+  a SQL insert).
+- Canonical dedupe (finding 1): worker output is canonicalized on
+  validated fields only (reordered keys compare equal), validated
+  against the frozen plan, deduplicated, and conflict-checked for
+  the whole list BEFORE any intent is created — no partial writes,
+  moves keep both paths. Unit tests: repeated supplied list,
+  repeated frozen fallback, conflict-after-valid with zero leftover
+  rows, malformed change.
+- Replay before claim (finding 3): both resume-step and direct
+  proposal intents bind workerOutput/analysisResult; a completed
+  ledger receipt replays (200 duplicate) before the reservation
+  gate, so a lost response after settlement returns the stored
+  result; changed inputs conflict (409). Route test asserts
+  settle-then-retry and changed-output refusal.
+- Dispatch recheck (finding 4): `validateWorkerStepReservation`
+  now also requires the target revision to still be frozen and no
+  unresolved operation (intent/started/failed/recovery_required)
+  on the run — a stale owner or abandoned effect holds the claim.
+  Automatic admission remains gated; effective assignment/model/
+  workspace validation at dispatch is still open.
+- Still open (honest partials): finding 0 — no service-owned
+  provider invocation exists; browser-authored workerOutput is
+  recorded as authorized output, not genuine worker evidence.
+  Finding 5 — MODE-01/03–10 browser journeys, double-Start and
+  response-loss recovery, two tabs, disconnect, restart,
+  keyboard-only and 320 px remain undemonstrated; WebKit
+  `project-select` failure is pre-existing on `origin/develop`
+  (cause not assumed).
+- Corrected test counts (finding 6): verified with
+  `npx vitest run --testTimeout=30000 --reporter=verbose`:
+  release-proceed 20, release-proceed-routes 13, runs-api-proceed
+  3, runs-panel-proceed 2, worker-proposal 11,
+  retention-releases 1, retention-deletion 12 — 62 total.

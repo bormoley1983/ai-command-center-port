@@ -409,4 +409,33 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
     expect(validateWorkerStepReservation(app, runId)).toBeNull();
     app.close();
   });
+
+  it('dispatch recheck holds when an operation is unresolved or the revision is unfrozen', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release-approved-step');
+    }
+    proceedRelease(app, runId, next.releaseId, 3, { actor: 'owner' });
+    expect(validateWorkerStepReservation(app, runId)).not.toBeNull();
+    // An unresolved intent operation holds dispatch.
+    app
+      .statement(
+        `INSERT INTO operations (id, kind, run_id, project_id, plan_revision_id, status, intent_at)
+         VALUES ('op-1', 'file_create', ?, ?, 1, 'intent', '2026-12-26T00:00:00.000Z')`,
+      )
+      .run(runId, 1);
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    app.statement("UPDATE operations SET status = 'completed' WHERE id = 'op-1'").run();
+    expect(validateWorkerStepReservation(app, runId)).not.toBeNull();
+    // Unfreezing the target revision holds dispatch again.
+    app.statement('UPDATE plan_revisions SET frozen = 0 WHERE id = 1').run();
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    app.close();
+  });
 });

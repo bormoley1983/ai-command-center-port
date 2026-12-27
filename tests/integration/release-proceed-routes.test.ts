@@ -498,6 +498,107 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     app.close();
   });
 
+  it('resume-step validates release ownership and stepId before stale/awaiting shortcuts', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    // Unrelated releaseId with a self-derived stepId must not replay.
+    const foreign = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId: 999, stepId: 'resume-step-1-999-0', approvalCount: 0 },
+    });
+    expect(foreign.statusCode).toBe(409);
+    // Negative count is refused.
+    const negative = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${String(releaseId)}--1`, approvalCount: -1 },
+    });
+    expect(negative.statusCode).toBe(400);
+    // Wrong stepId for the carried count is refused, not replayed.
+    const wrongStep = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${String(releaseId)}-99`, approvalCount: 0 },
+    });
+    expect(wrongStep.statusCode).toBe(409);
+    // Awaiting approval: a stepId derived from a foreign release is
+    // refused before the awaiting shortcut.
+    app.statement("UPDATE runs SET state = 'awaiting_command_approval' WHERE id = 1").run();
+    const awaitingForeign = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId: 999, stepId: 'resume-step-1-999-0', approvalCount: 0 },
+    });
+    expect(awaitingForeign.statusCode).toBe(409);
+    await server.close();
+    app.close();
+  });
+
+  it('resume replays a completed receipt after the reservation settled', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const body = {
+      releaseId,
+      stepId: `resume-step-1-${String(releaseId)}-0`,
+      approvalCount: 0,
+      workerOutput: { analysis: 'worker verified the read-only plan' },
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ duplicate: false });
+    const row = app
+      .statement<{ state: string }>(
+        'SELECT state FROM worker_step_reservations WHERE release_id = ?',
+      )
+      .get(releaseId);
+    expect(row?.state).toBe('settled');
+    // Lost-response retry: same identity, reservation now settled.
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({ duplicate: true });
+    // Changed worker output under the same step is refused.
+    const changed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { ...body, workerOutput: { analysis: 'different evidence' } },
+    });
+    expect(changed.statusCode).toBe(409);
+    await server.close();
+    app.close();
+  });
+
   it('direct worker proposal settles the live reservation (single progression path)', async () => {
     const { app } = seed('manual');
     const releaseId = approve(app);

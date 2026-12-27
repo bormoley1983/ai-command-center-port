@@ -300,6 +300,122 @@ describe('materializeWorkerProposal', () => {
     ).toThrow(/missing an analysis result/);
   });
 
+  it('deduplicates repeated supplied changes and repeated frozen fallback entries', () => {
+    const change: { operation: 'create'; path: string } = { operation: 'create', path: 'src/x.ts' };
+    const step = {
+      kind: 'files',
+      changes: [change, change],
+      dependencies: [],
+      checkResources: [],
+      checkFiles: [],
+      checks: '',
+      reason: 'x',
+    };
+    seedPlan([step, step]);
+    freezeAndExecute();
+    // Repeated supplied list (reordered keys on one entry).
+    const supplied = materializeWorkerProposal(
+      app,
+      {
+        runId: 1,
+        releaseId: 1,
+        stepId: 's',
+        workerOutput: {
+          changes: [change, { path: 'src/x.ts', operation: 'create' as const }],
+        },
+      },
+      { actor: 'test' },
+    );
+    expect(supplied.run.state).toBe('reviewing');
+    const ops = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM operations').get();
+    expect(ops!.n).toBe(1);
+    // Frozen fallback with duplicated entries also records one intent.
+    app.statement("UPDATE runs SET state = 'executing' WHERE id = 1").run();
+    const fallback = materializeWorkerProposal(
+      app,
+      { runId: 1, releaseId: 1, stepId: 's2' },
+      { actor: 'test' },
+    );
+    expect(fallback.run.state).toBe('reviewing');
+    const total = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM operations').get();
+    expect(total!.n).toBe(2);
+  });
+
+  it('refuses a conflict after a valid change with zero leftover rows', () => {
+    const move = (from: string) => ({
+      kind: 'files',
+      changes: [{ operation: 'move', path: from, destination: 'src/b.ts' }],
+      dependencies: [],
+      checkResources: [],
+      checkFiles: [],
+      checks: '',
+      reason: 'move',
+    });
+    seedPlan([
+      move('src/a.ts'),
+      move('src/c.ts'),
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/ok.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'ok',
+      },
+    ]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 's',
+          workerOutput: {
+            changes: [
+              { operation: 'create', path: 'src/ok.ts' },
+              { operation: 'move', path: 'src/a.ts', destination: 'src/b.ts' },
+              { operation: 'move', path: 'src/c.ts', destination: 'src/b.ts' },
+            ],
+          },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/conflicting worker output target/);
+    const ops = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM operations').get();
+    expect(ops!.n).toBe(0);
+  });
+
+  it('refuses malformed worker output changes', () => {
+    seedPlan([
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/x.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'x',
+      },
+    ]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 's',
+          workerOutput: { changes: [{ path: 'src/x.ts' } as never] },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/worker output change/);
+    const ops = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM operations').get();
+    expect(ops!.n).toBe(0);
+  });
+
   it('fails closed when no frozen revision exists', () => {
     seedPlan([
       {
