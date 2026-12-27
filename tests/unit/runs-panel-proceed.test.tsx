@@ -1,0 +1,92 @@
+/**
+ * P03 RunsPanel Proceed control: renders only for a
+ * release-approved-step next action and submits proceedRun with the
+ * release id / expected run version. Test-evidence remediation only.
+ *
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import type { RunDetail, RunRecord } from '../../src/client/runs-api.js';
+
+const hoisted = vi.hoisted(() => ({
+  proceedRunMock: vi.fn(async () => ({ ok: true, data: { duplicate: false }, duplicate: false })),
+}));
+const proceedRunMock = hoisted.proceedRunMock;
+vi.mock('../../src/client/runs-api.js', () => ({
+  listRuns: vi.fn(async () => ({ runs: [runFixture] })),
+  getRun: vi.fn(async () => detailFixture),
+  proceedRun: hoisted.proceedRunMock,
+  getCycleCap: vi.fn(async () => ({ available: false })),
+}));
+
+import { RunsPanel } from '../../src/client/RunsPanel.js';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const runFixture: RunRecord = {
+  id: 1,
+  cardId: 11,
+  projectId: 1,
+  goal: 'g',
+  state: 'awaiting_plan_approval',
+  stateVersion: 3,
+  resumeState: null,
+  resumeReason: null,
+  createdAt: '2026-06-01T12:00:00.000Z',
+  updatedAt: '2026-06-01T12:00:00.000Z',
+  cycleExtension: 0,
+};
+const detailFixture: RunDetail = {
+  run: runFixture,
+  planRevisions: [],
+  questions: [],
+  decisions: [],
+  failureReason: null,
+  cycleCapPause: false,
+  nextAction: { kind: 'release-approved-step', releaseId: 7, expectedRunVersion: 3 },
+};
+
+let root: Root | undefined;
+let container: HTMLDivElement;
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+afterEach(async () => {
+  await act(async () => {
+    await root?.unmount();
+  });
+  container.remove();
+  proceedRunMock.mockClear();
+});
+
+describe('RunsPanel Proceed', () => {
+  it('renders the Proceed control and submits proceedRun', async () => {
+    const onSubmit = vi.fn(async (_label: string, run: (key: string) => Promise<void>) => {
+      await run('k1');
+    });
+    await act(async () => {
+      root!.render(
+        createElement(RunsPanel, {
+          cardId: 11,
+          projectId: 1,
+          busy: false,
+          onSubmit,
+          refreshTick: 0,
+        }),
+      );
+    });
+    const button = container.querySelector(
+      '[data-testid="proceed-approved-plan"]',
+    ) as HTMLButtonElement | null;
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button!.click();
+    });
+    expect(onSubmit).toHaveBeenCalledWith('proceed', expect.any(Function));
+    expect(proceedRunMock).toHaveBeenCalledWith(1, 7, 3);
+  });
+});
