@@ -9,6 +9,8 @@ import {
   getNextAction,
   getLatestRelease,
   proceedRelease,
+  recordApprovedRelease,
+  supersedeReleasesForRun,
   validateWorkerStepReservation,
 } from '../../src/server/launch/release.js';
 import { setLaunchMode } from '../../src/server/launch/store.js';
@@ -410,6 +412,79 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
     app.close();
   });
 
+  it('dispatch recheck holds on mode-revision change and workspace move', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release-approved-step');
+    }
+    proceedRelease(app, runId, next.releaseId, 3, { actor: 'owner' });
+    expect(validateWorkerStepReservation(app, runId)).not.toBeNull();
+    app.statement('UPDATE projects SET launch_mode_revision = 2 WHERE id = 1').run();
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    app
+      .statement(
+        "UPDATE projects SET launch_mode_revision = 1, root_path = '/tmp/other' WHERE id = 1",
+      )
+      .run();
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    app.close();
+  });
+
+  it('one worker slot per project: a second run holds until the first settles', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release-approved-step');
+    }
+    proceedRelease(app, runId, next.releaseId, 3, { actor: 'owner' });
+    // Second run on the same project, approved and ready to proceed.
+    const now = '2026-12-26T00:00:00.000Z';
+    app
+      .statement(
+        "INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at) VALUES (1,1,'g2','awaiting_plan_approval',3,?,?)",
+      )
+      .run(now, now);
+    app
+      .statement(
+        "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at) VALUES (2,1,1,'g2','[]','{}' ,'{}' ,'[]',?)",
+      )
+      .run(now);
+    app
+      .statement(
+        "INSERT INTO task_launches (receipt_id, idempotency_key, project_id, card_id, run_id, goal, mode, mode_revision, settings_summary_json, frozen_request_json, placement_only, created_at) VALUES ('r2','k2',1,1,2,'g2',?,1,'{}','{}',0,?)",
+      )
+      .run('manual', now);
+    app
+      .statement(
+        "INSERT INTO planning_intents (task_launch_id, run_id, mode, mode_revision, state, created_at) VALUES (2,2,?,1,'dispatched',?)",
+      )
+      .run('manual', now);
+    applyDecision(
+      app,
+      { runId: 2, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const second = getNextAction(app, 2);
+    if (second.kind !== 'release-approved-step') {
+      throw new Error('expected release-approved-step for run 2');
+    }
+    expect(() => proceedRelease(app, 2, second.releaseId, 3, { actor: 'owner' })).toThrow(
+      /live worker-step reservation/,
+    );
+    app.close();
+  });
+
   it('dispatch recheck holds when an operation is unresolved or the revision is unfrozen', () => {
     const { app, runId } = seed('manual');
     applyDecision(
@@ -436,6 +511,71 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
     // Unfreezing the target revision holds dispatch again.
     app.statement('UPDATE plan_revisions SET frozen = 0 WHERE id = 1').run();
     expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    app.close();
+  });
+
+  it('duplicate approval returns true without a second release', () => {
+    const { app, runId } = seed('manual');
+    expect(recordApprovedRelease(app, runId, 1, 'd1', { actor: 'owner' })).toBe(true);
+    expect(recordApprovedRelease(app, runId, 1, 'd2', { actor: 'owner' })).toBe(true);
+    const count = app
+      .statement<{ n: number }>('SELECT COUNT(*) AS n FROM execution_releases')
+      .get()?.n;
+    expect(count).toBe(1);
+    app.close();
+  });
+
+  it('next action without a release falls back to open-decision / inspect-activity', () => {
+    const { app, runId } = seed('manual');
+    expect(getLatestRelease(app, runId)).toBeNull();
+    expect(getNextAction(app, runId)).toMatchObject({ kind: 'open-decision' });
+    app.statement("UPDATE runs SET state = 'executing' WHERE id = 1").run();
+    expect(getNextAction(app, runId)).toMatchObject({ kind: 'inspect-activity' });
+    app.close();
+  });
+
+  it('proceed refuses a superseded release and a live reservation blocks doRelease', () => {
+    const { app, runId } = seed('manual');
+    const out = applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const releaseId =
+      getNextAction(app, runId).kind === 'release-approved-step'
+        ? (getNextAction(app, runId) as { releaseId: number }).releaseId
+        : -1;
+    expect(releaseId).toBeGreaterThan(0);
+    // A pre-existing live reservation blocks release.
+    app
+      .statement(
+        "INSERT INTO worker_step_reservations (run_id, release_id, plan_revision, state, created_at, mode_revision, workspace_root) VALUES (?, ?, 1, 'reserved', '2026-12-26T00:00:00.000Z', 1, '/tmp/p')",
+      )
+      .run(runId, releaseId);
+    expect(() => proceedRelease(app, runId, releaseId, 3, { actor: 'owner' })).toThrow(
+      /live worker-step reservation/,
+    );
+    app.statement('DELETE FROM worker_step_reservations WHERE run_id = 1').run();
+    supersedeReleasesForRun(app, runId, { actor: 'owner' }, 'test');
+    expect(() => proceedRelease(app, runId, releaseId, 3, { actor: 'owner' })).toThrow(
+      /cannot proceed/,
+    );
+    expect(out.transition).toBeNull();
+    app.close();
+  });
+
+  it('proceed on an orphan release throws run-not-found; claim returns null', () => {
+    const { app, runId } = seed('manual');
+    recordApprovedRelease(app, runId, 1, 'd1', { actor: 'owner' });
+    const releaseId = getLatestRelease(app, runId)?.id ?? -1;
+    expect(releaseId).toBeGreaterThan(0);
+    app.statement('PRAGMA foreign_keys = OFF').run();
+    app.statement('DELETE FROM runs WHERE id = 1').run();
+    app.statement('PRAGMA foreign_keys = ON').run();
+    expect(() => proceedRelease(app, runId, releaseId, 3, { actor: 'owner' })).toThrow(
+      /run 1 not found/,
+    );
+    expect(claimRelease(app, runId, releaseId, { actor: 'owner' })).toBeNull();
     app.close();
   });
 });

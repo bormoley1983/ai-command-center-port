@@ -137,6 +137,103 @@ async function authedServer(app: AppDatabase) {
 }
 
 describe('P03 next-action / proceed / release-claim routes', () => {
+  it('resume-step without a session or with a bad token is 401', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server } = await authedServer(app);
+    const noCookie = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(noCookie.statusCode).toBe(401);
+    const badToken = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: { cookie: 'acc_session=bogus', 'x-csrf-token': 'x' },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(badToken.statusCode).toBe(401);
+    await server.close();
+    app.close();
+  });
+
+  it('command approval refuses a worker-step-bound run with no released reservation', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    app.statement('DELETE FROM worker_step_reservations WHERE release_id = ?').run(releaseId);
+    const approval = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/commands/approval',
+      headers: headers(),
+    });
+    expect(approval.statusCode).toBe(409);
+    await server.close();
+    app.close();
+  });
+
+  it('resume refuses when the frozen revision is gone or evidence inputs are malformed', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    // No frozen revision: service-owned evidence is unavailable.
+    app.statement('UPDATE plan_revisions SET frozen = 0 WHERE run_id = 1').run();
+    const unfrozen = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(unfrozen.statusCode).not.toBe(200);
+    // Malformed read scope / step without checkFiles on the frozen rev.
+    app
+      .statement('UPDATE plan_revisions SET frozen = 1, read_scope_json = ? WHERE run_id = 1')
+      .run('{}');
+    app.statement('UPDATE plan_revisions SET steps_json = ? WHERE run_id = 1').run(
+      JSON.stringify([
+        {
+          kind: 'read',
+          changes: [],
+          dependencies: [],
+          checkResources: [],
+          checks: 'x',
+          reason: 'r',
+        },
+      ]),
+    );
+    const malformed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    // Malformed inputs degrade to empty evidence, never a crash.
+    expect(malformed.statusCode).toBe(200);
+    const proposal = app
+      .statement<{ analysis_result: string | null }>(
+        'SELECT analysis_result FROM proposals WHERE run_id = 1',
+      )
+      .get();
+    expect(JSON.parse(proposal!.analysis_result!).evidence.stepDigests).toHaveLength(1);
+    await server.close();
+    app.close();
+  });
+
   it('next-action read returns the release action; unknown run 404s', async () => {
     const { app } = seed('manual');
     approve(app);
@@ -276,7 +373,6 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         releaseId,
         stepId: `resume-step-1-${releaseId}-0`,
         approvalCount: 0,
-        workerOutput: { analysis: 'Read src/index.ts: entrypoint wires the server.' },
       },
     });
     expect(resume.statusCode).toBe(200);
@@ -286,9 +382,14 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       )
       .get();
     expect(JSON.parse(analysisProposal!.analysis_result!)).toMatchObject({
-      source: 'worker-output',
+      source: 'service-owned',
     });
     // While awaiting a command approval, resume is a no-op replay.
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at) VALUES (1,'cmd-1','pending','{}','2026-12-26T00:00:00.000Z')",
+      )
+      .run();
     app.statement("UPDATE runs SET state = 'awaiting_command_approval' WHERE id = 1").run();
     const resumeAwaiting = await server.inject({
       method: 'POST',
@@ -297,7 +398,9 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
     });
     expect(resumeAwaiting.statusCode).toBe(200);
-    expect(resumeAwaiting.json()).toMatchObject({ requested: true, duplicate: true });
+    // The stored receipt replays (requested:false from the completed
+    // proposal) rather than re-executing the step.
+    expect(resumeAwaiting.json()).toMatchObject({ duplicate: true });
     await server.close();
     app.close();
   });
@@ -313,9 +416,17 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: { releaseId, expectedRunVersion: 3 },
     });
     expect(proceed.statusCode).toBe(201);
+    // First perform the step at count 0, creating its completed receipt.
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: 'resume-step-1-1-0', approvalCount: 0 },
+    });
+    expect(first.statusCode).toBe(200);
     // One command approval has been recorded (e.g. a denial): current
     // progression is 1. A delayed retry for the old step (count 0)
-    // must replay as a duplicate no-op, never advance to the next command.
+    // must replay its receipt as a duplicate no-op.
     app
       .statement(
         "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at, resolved_at, target_plan_revision) VALUES (1, 'cmd-a', 'denied', '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 1)",
@@ -328,7 +439,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: { releaseId, stepId: 'resume-step-1-1-0', approvalCount: 0 },
     });
     expect(stale.statusCode).toBe(200);
-    expect(stale.json()).toMatchObject({ requested: true, duplicate: true });
+    expect(stale.json()).toMatchObject({ duplicate: true });
     const future = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
@@ -391,7 +502,6 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         releaseId,
         stepId: `resume-step-1-${releaseId}-0`,
         approvalCount: 0,
-        workerOutput: { changes: [{ operation: 'create', path: 'src/x.ts' }] },
       },
     });
     expect(resume.statusCode).toBe(200);
@@ -450,7 +560,6 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         releaseId,
         stepId: `resume-step-1-${releaseId}-0`,
         approvalCount: 0,
-        workerOutput: { analysis: 'Inspected the entrypoint; no changes needed.' },
       },
     });
     expect(resume.statusCode).toBe(200);
@@ -460,11 +569,13 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       )
       .get();
     expect(proposal).toBeDefined();
-    expect(JSON.parse(proposal!.analysis_result!)).toMatchObject({
-      source: 'worker-output',
-      analysis: 'Inspected the entrypoint; no changes needed.',
+    const persisted = JSON.parse(proposal!.analysis_result!);
+    expect(persisted).toMatchObject({
+      source: 'service-owned',
+      evidence: { source: 'service-owned', inspectedPaths: [] },
       planRevision: 1,
     });
+    expect(persisted.evidence.stepDigests).toHaveLength(1);
     await server.close();
     app.close();
   });
@@ -562,7 +673,6 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       releaseId,
       stepId: `resume-step-1-${String(releaseId)}-0`,
       approvalCount: 0,
-      workerOutput: { analysis: 'worker verified the read-only plan' },
     };
     const first = await server.inject({
       method: 'POST',
@@ -587,19 +697,19 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     });
     expect(retry.statusCode).toBe(200);
     expect(retry.json()).toMatchObject({ duplicate: true });
-    // Changed worker output under the same step is refused.
-    const changed = await server.inject({
+    // Caller-authored worker output is rejected on release-bound work.
+    const forged = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
       payload: { ...body, workerOutput: { analysis: 'different evidence' } },
     });
-    expect(changed.statusCode).toBe(409);
+    expect(forged.statusCode).toBe(400);
     await server.close();
     app.close();
   });
 
-  it('direct worker proposal settles the live reservation (single progression path)', async () => {
+  it('resume refuses a stale step with no completed receipt (409)', async () => {
     const { app } = seed('manual');
     const releaseId = approve(app);
     const { server, headers } = await authedServer(app);
@@ -610,19 +720,113 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: { releaseId, expectedRunVersion: 3 },
     });
     expect(proceed.statusCode).toBe(201);
+    // Progression advanced (denial recorded) but step 0 never completed:
+    // a stale retry has no receipt to replay and must be refused.
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at, resolved_at, target_plan_revision) VALUES (1, 'cmd-a', 'denied', '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 1)",
+      )
+      .run();
+    const stale = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(stale.statusCode).toBe(409);
+    await server.close();
+    app.close();
+  });
+
+  it('resume refuses awaiting state with no live reservation and no pending approval', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    app.statement('DELETE FROM worker_step_reservations WHERE release_id = ?').run(releaseId);
+    app.statement("UPDATE runs SET state = 'awaiting_command_approval' WHERE id = 1").run();
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(409);
+    await server.close();
+    app.close();
+  });
+
+  it('resume replays a durable inner receipt after a simulated crash finalization', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    // Simulate a crash between the inner proposal commit and the
+    // outer ledger finalization: run reviewing, reservation settled,
+    // inner receipt durable, outer receipt absent.
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(first.statusCode).toBe(200);
+    app
+      .statement(
+        "DELETE FROM idempotency_keys WHERE key LIKE 'worker-resume-%' AND key NOT LIKE 'worker-resume-proposal-%'",
+      )
+      .run();
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({ duplicate: true });
+    await server.close();
+    app.close();
+  });
+
+  it('direct worker proposal rejects caller-authored analysis on a release-bound run', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    // Release-bound work takes service-owned evidence only: a
+    // caller-supplied analysisResult is refused, and the reservation
+    // is left live (no orphan settle).
     const proposal = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/proposal',
       headers: { ...headers(), 'idempotency-key': 'direct-proposal-1' },
       payload: { analysisResult: { summary: 'verified by worker' } },
     });
-    expect(proposal.statusCode).toBe(200);
+    expect(proposal.statusCode).toBe(400);
     const row = app
       .statement<{ state: string }>(
         'SELECT state FROM worker_step_reservations WHERE release_id = ?',
       )
       .get(releaseId);
-    expect(row?.state).toBe('settled');
+    expect(row?.state).toBe('reserved');
     await server.close();
     app.close();
   });

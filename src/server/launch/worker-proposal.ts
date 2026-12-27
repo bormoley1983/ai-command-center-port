@@ -36,16 +36,19 @@ const KIND_BY_OPERATION: Record<WriteChangeOperation, string> = {
   move: 'file_move',
 };
 
-export interface WorkerOutput {
-  analysis?: string;
-  changes?: WriteChange[];
-}
-
 export interface WorkerProposalInput {
   runId: number;
   releaseId: number;
   stepId: string;
-  workerOutput?: WorkerOutput;
+  /** Service-owned evidence gathered by the server itself (read-only
+   * inspection of the frozen read scope). Never caller-authored:
+   * release-bound routes reject browser-supplied output outright. */
+  serviceEvidence?: {
+    source: 'service-owned';
+    observedAt: string;
+    inspectedPaths: string[];
+    stepDigests: string[];
+  };
 }
 
 export function materializeWorkerProposal(
@@ -69,20 +72,19 @@ export function materializeWorkerProposal(
     .filter((step) => (WRITE_KINDS as readonly string[]).includes(step.kind))
     .flatMap((step) => step.changes);
   if (frozenChanges.length === 0) {
-    const analysis = input.workerOutput?.analysis;
-    if (analysis === undefined || analysis.trim() === '') {
-      throw new RunError(
-        409,
-        `worker output for run ${String(input.runId)} is missing an analysis result`,
-      );
+    // Analysis-only work requires service-owned evidence gathered
+    // by the server at resume time; absent evidence holds the step
+    // instead of persisting caller-authored text.
+    if (input.serviceEvidence === undefined) {
+      throw new RunError(409, `service-owned evidence for run ${String(input.runId)} is missing`);
     }
     const result = submitRunProposal(
       app,
       input.runId,
       {
         analysisResult: {
-          source: 'worker-output',
-          analysis,
+          source: 'service-owned',
+          evidence: input.serviceEvidence,
           goal: current.goal,
           planRevision: current.revision,
           releaseId: input.releaseId,
@@ -94,38 +96,22 @@ export function materializeWorkerProposal(
     settle();
     return result;
   }
-  // Write plans record the intents themselves as the output, so an
-  // omitted workerOutput falls back to the frozen changes; an
-  // explicitly supplied changes list must still match the frozen plan.
-  // Canonicalize on the validated fields only, so reordered object
-  // keys compare equal, then validate + dedupe + conflict-check ALL
-  // entries before creating any intent (no partial writes).
+  // Write plans: the server records intents bound to the frozen
+  // plan itself (never caller-authored changes). Canonicalize on
+  // the validated fields only, so reordered object keys compare
+  // equal, then dedupe + conflict-check ALL entries before
+  // creating any intent (no partial writes).
   const canonicalize = (change: WriteChange): WriteChange => {
-    if (
-      typeof change?.operation !== 'string' ||
-      KIND_BY_OPERATION[change.operation] === undefined
-    ) {
+    if (KIND_BY_OPERATION[change.operation] === undefined) {
       throw new RunError(409, `worker output change for run ${String(input.runId)} is malformed`);
     }
-    const canonical: WriteChange = { operation: change.operation, path: change.path ?? '' };
-    if (change.path !== undefined) {
-      canonical.path = change.path;
-    }
+    const canonical: WriteChange = { operation: change.operation, path: change.path };
     if (change.destination !== undefined) {
       canonical.destination = change.destination;
     }
     return canonical;
   };
-  const frozenCanonical = frozenChanges.map(canonicalize);
-  const supplied = (input.workerOutput?.changes ?? frozenChanges).map(canonicalize);
-  for (const change of supplied) {
-    if (!frozenCanonical.some((frozen) => JSON.stringify(frozen) === JSON.stringify(change))) {
-      throw new RunError(
-        409,
-        `worker output change for run ${String(input.runId)} is not in the frozen plan revision`,
-      );
-    }
-  }
+  const supplied = frozenChanges.map(canonicalize);
   const uniqueChanges: WriteChange[] = [];
   const seen = new Set<string>();
   const destinationOwners = new Map<string, string>();
@@ -169,7 +155,7 @@ export function materializeWorkerProposal(
       },
       { now: deps.now },
     );
-    const paths = [{ relPath: change.path ?? '' }];
+    const paths = [{ relPath: change.path }];
     if (
       change.destination !== undefined &&
       change.destination !== null &&

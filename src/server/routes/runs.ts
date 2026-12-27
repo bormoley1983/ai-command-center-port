@@ -27,6 +27,7 @@
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { createHash } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
 import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME, verifyCsrfToken } from '../auth/csrf.js';
 import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js';
@@ -156,6 +157,37 @@ export interface RunRoutesOptions {
 
 interface IdParams {
   Params: { id: string };
+}
+
+/** Service-owned evidence for a frozen revision: inspected paths
+ *  (read scope + step check files) and per-step digests. */
+function serviceEvidenceFor(
+  db: AppDatabase,
+  runId: number,
+): {
+  source: 'service-owned';
+  inspectedPaths: string[];
+  stepDigests: string[];
+} | null {
+  const rev = listPlanRevisions(db, runId)
+    .filter((r) => r.frozen)
+    .at(-1);
+  if (rev === undefined) {
+    return null;
+  }
+  const steps = Array.isArray(rev.steps) ? rev.steps : [];
+  return {
+    source: 'service-owned',
+    inspectedPaths: [
+      ...new Set([
+        ...(Array.isArray(rev.readScope) ? rev.readScope : []),
+        ...steps.flatMap((step) => step.checkFiles ?? []),
+      ]),
+    ],
+    stepDigests: steps.map((step) =>
+      createHash('sha256').update(JSON.stringify(step)).digest('hex'),
+    ),
+  };
 }
 
 interface DecisionBody {
@@ -1225,6 +1257,14 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         throw runNotFoundError(runId);
       }
       const body = request.body;
+      // Release-bound runs take service-owned evidence only: a
+      // caller-authored analysisResult is rejected on this route.
+      if (isWorkerStepBound(db, runId) && body.analysisResult !== undefined) {
+        throw new RunError(
+          400,
+          `worker proposal for run ${String(runId)} does not accept caller-authored analysisResult`,
+        );
+      }
       // Replay a completed direct proposal before requiring a fresh
       // claim, so a lost response returns the stored receipt instead
       // of a 409 after settlement.
@@ -1287,7 +1327,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       releaseId?: number;
       stepId?: string;
       approvalCount?: number;
-      workerOutput?: { analysis?: string; changes?: unknown[] };
+      workerOutput?: unknown;
     };
     Params: { id: string };
   }>(
@@ -1319,6 +1359,15 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // stepId + approvalCount + releaseId must be present and match
       // the live reservation and current progression. Incomplete or
       // wrong identities are refused even while awaiting approval.
+      // Release-bound work takes only service-owned evidence: a
+      // caller-authored workerOutput is never accepted as worker
+      // evidence on this route.
+      if (request.body.workerOutput !== undefined) {
+        throw new RunError(
+          400,
+          `worker resume for run ${String(runId)} does not accept caller-authored workerOutput`,
+        );
+      }
       const bodyApprovalCount = request.body.approvalCount;
       if (
         request.body.releaseId === undefined ||
@@ -1362,15 +1411,39 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ?')
           .get(runId)?.n ?? 0,
       );
-      // Progression identity first (no live reservation needed): a
-      // superseded step replays as a duplicate; a future step or a
-      // mismatched stepId for the carried count is refused.
+      // A superseded step replays as a duplicate ONLY against its
+      // own completed receipt (intent-bound); an invented historical
+      // count or a superseded release without a receipt is refused.
       if (bodyApprovalCount < approvalCount) {
-        return reply.code(200).send({
-          requested: true,
-          duplicate: true,
-          stepId: workerResumeStepId(runId, request.body.releaseId, bodyApprovalCount),
-        });
+        const historical = db
+          .statement<{ intentHash: string; result: string }>(
+            'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
+          )
+          .get(
+            `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
+          );
+        const historicalEvidence = serviceEvidenceFor(db, runId);
+        if (
+          historical !== undefined &&
+          historical.result !== '__idempotency_pending__' &&
+          historical.intentHash ===
+            intentHash({
+              runId,
+              releaseId: request.body.releaseId,
+              approvalCount: bodyApprovalCount,
+              serviceEvidence: historicalEvidence,
+            })
+        ) {
+          return reply.code(200).send({
+            ...JSON.parse(historical.result),
+            duplicate: true,
+            stepId: request.body.stepId,
+          });
+        }
+        throw new RunError(
+          409,
+          `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+        );
       }
       if (bodyApprovalCount > approvalCount) {
         throw new RunError(
@@ -1388,23 +1461,55 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       }
       // Correctly issued identity while awaiting a command approval:
       // the pending approval is the live step, so replay as a no-op
-      // even if the reservation has settled.
+      // — but only against the live reservation for this release.
       if (existing.state === 'awaiting_command_approval') {
+        const live = validateWorkerStepReservation(db, runId);
+        const pending = db
+          .statement<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ? AND status = 'pending'",
+          )
+          .get(runId)?.n;
+        if (live?.releaseId !== request.body.releaseId && (pending ?? 0) === 0) {
+          throw new RunError(
+            409,
+            `worker resume for run ${String(runId)} has no matching live reservation`,
+          );
+        }
         return reply.code(200).send({
           requested: true,
           duplicate: true,
           stepId: request.body.stepId,
         });
       }
+      // Service-owned evidence, gathered by the server from the
+      // frozen revision at resume time (read scope + step digests).
+      // Bound into the intent so a replay can only reproduce the
+      // receipt this evidence produced.
+      const stableEvidence = serviceEvidenceFor(db, runId);
+      const serviceEvidence =
+        stableEvidence === null
+          ? undefined
+          : {
+              ...stableEvidence,
+              observedAt: (opts.now?.() ?? new Date()).toISOString(),
+            };
       // Replay a completed receipt before requiring a fresh claim:
       // a lost response after commit must return the stored result,
-      // not a 409 because the reservation has since settled. The
-      // intent binds workerOutput, so changed inputs never replay.
+      // not a 409 because the reservation has since settled.
+      // Bind the intent to the stable evidence content (not the
+      // timestamp), so a lost-response retry reproduces the hash.
+      const intentEvidence = serviceEvidence
+        ? {
+            source: serviceEvidence.source,
+            inspectedPaths: serviceEvidence.inspectedPaths,
+            stepDigests: serviceEvidence.stepDigests,
+          }
+        : null;
       const resumeIntent = {
         runId,
         releaseId: request.body.releaseId,
         approvalCount,
-        workerOutput: request.body.workerOutput ?? null,
+        serviceEvidence: intentEvidence,
       };
       const completed = db
         .statement<{ intentHash: string; result: string }>(
@@ -1419,6 +1524,27 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       ) {
         return reply.code(200).send({
           ...JSON.parse(completed.result),
+          duplicate: true,
+          stepId: request.body.stepId,
+        });
+      }
+      // Crash reconciliation: if the inner proposal transaction
+      // committed but the outer ledger finalization was lost, the
+      // inner receipt is durable — replay it instead of failing the
+      // live-reservation check after settlement.
+      const inner = db
+        .statement<{ intentHash: string; result: string }>(
+          'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
+        )
+        .get(
+          `worker-resume-proposal-${String(runId)}-${String(request.body.releaseId)}-${String(approvalCount)}`,
+        );
+      if (
+        inner?.intentHash === intentHash(resumeIntent) &&
+        inner.result !== '__idempotency_pending__'
+      ) {
+        return reply.code(200).send({
+          ...JSON.parse(inner.result),
           duplicate: true,
           stepId: request.body.stepId,
         });
@@ -1464,12 +1590,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                       runId,
                       releaseId: reservation.releaseId,
                       stepId: workerResumeStepId(runId, reservation.releaseId, approvalCount),
-                      workerOutput: request.body.workerOutput as
-                        | {
-                            analysis?: string;
-                            changes?: import('../runs/plan-schema.js').WriteChange[];
-                          }
-                        | undefined,
+                      serviceEvidence,
                     },
                     { actor, now: opts.now },
                   ),

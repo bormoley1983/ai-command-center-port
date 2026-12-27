@@ -150,6 +150,9 @@ test('Manual approval holds until Proceed, which releases exactly once', async (
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
     timeout: 15_000,
   });
+  // Double-Start: the Proceed control is gone after release, so a
+  // second click cannot create a second release.
+  await expect(page.getByTestId('proceed-approved-plan')).toHaveCount(0);
   await expect(page.getByTestId('resume-worker-step')).toBeVisible({ timeout: 15_000 });
   expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(1);
   // Reload: the resume control survives (released work is not lost).

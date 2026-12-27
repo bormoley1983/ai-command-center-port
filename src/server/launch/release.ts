@@ -75,6 +75,8 @@ export interface WorkerStepReservation {
   releaseId: number;
   planRevision: number;
   state: string;
+  modeRevision: number | null;
+  workspaceRoot: string | null;
 }
 
 export function getWorkerStepReservation(
@@ -88,7 +90,11 @@ export function getWorkerStepReservation(
       release_id: number;
       plan_revision: number;
       state: string;
-    }>('SELECT * FROM worker_step_reservations WHERE release_id = ?')
+      mode_revision: number | null;
+      workspace_root: string | null;
+    }>(
+      'SELECT id, run_id, release_id, plan_revision, state, mode_revision, workspace_root FROM worker_step_reservations WHERE release_id = ?',
+    )
     .get(releaseId);
   if (row === undefined) {
     return null;
@@ -98,6 +104,8 @@ export function getWorkerStepReservation(
     runId: row.run_id,
     releaseId: row.release_id,
     planRevision: row.plan_revision,
+    modeRevision: row.mode_revision,
+    workspaceRoot: row.workspace_root,
     state: row.state,
   };
 }
@@ -146,6 +154,22 @@ export function validateWorkerStepReservation(
     )
     .get(runId);
   if ((unresolved?.n ?? 0) > 0) {
+    return null;
+  }
+  // Authority recheck at dispatch (start-mode.md:77,94-96): the
+  // claim is bound to the mode revision and workspace root that
+  // were current at acquisition. A mode switch or workspace move
+  // since then holds the claim; the run keeps its checkpoint.
+  const project = app
+    .statement<{ launch_mode_revision: number; root_path: string }>(
+      `SELECT p.launch_mode_revision AS launch_mode_revision, p.root_path AS root_path
+       FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?`,
+    )
+    .get(runId);
+  if (
+    project?.launch_mode_revision !== reservation.modeRevision ||
+    project?.root_path !== reservation.workspaceRoot
+  ) {
     return null;
   }
   return reservation;
@@ -377,7 +401,7 @@ export function getNextAction(app: AppDatabase, runId: number): NextAction {
       const approvalCount = Number(
         app
           .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ?')
-          .get(runId)?.n ?? 0,
+          .get(runId)!.n,
       );
       return {
         kind: 'resume-worker-step',
@@ -441,6 +465,21 @@ function doRelease(
       `run ${release.runId} already has a live worker-step reservation (${liveReservation.id}); release is blocked until it settles`,
     );
   }
+  // One worker slot per project: a second run in the same project
+  // must hold until the current reservation settles, so two runs
+  // never hold concurrent worker authority on one workspace.
+  const projectSlot = app
+    .statement<{ id: number }>(
+      `SELECT wr.id AS id FROM worker_step_reservations wr
+       JOIN runs r ON r.id = wr.run_id
+       WHERE wr.state = 'reserved' AND r.project_id = ? AND wr.run_id <> ? LIMIT 1`,
+    )
+    .get(run.projectId, release.runId);
+  if (projectSlot !== undefined) {
+    throw new Error(
+      `project ${run.projectId} already has a live worker-step reservation (${projectSlot.id}); release is held until it settles`,
+    );
+  }
   const latest = listPlanRevisions(app, release.runId).at(-1);
   if (latest?.revision !== release.planRevision) {
     throw new Error(
@@ -460,7 +499,9 @@ function doRelease(
   // against this server-side reservation, never client keys alone.
   app
     .statement(
-      'INSERT INTO worker_step_reservations (run_id, release_id, plan_revision, state, created_at) VALUES (?, ?, ?, ?, ?)',
+      `INSERT INTO worker_step_reservations
+         (run_id, release_id, plan_revision, state, created_at, mode_revision, workspace_root)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       release.runId,
@@ -468,6 +509,10 @@ function doRelease(
       release.planRevision,
       'reserved',
       (deps.now?.() ?? new Date()).toISOString(),
+      release.modeRevision,
+      app
+        .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
+        .get(run.projectId)?.root_path ?? null,
     );
   appendEvent(
     app,

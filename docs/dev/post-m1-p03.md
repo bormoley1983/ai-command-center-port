@@ -216,3 +216,33 @@ approval to worker execution without a second lifecycle.
   release-proceed 20, release-proceed-routes 13, runs-api-proceed
   3, runs-panel-proceed 2, worker-proposal 11,
   retention-releases 1, retention-deletion 12 — 62 total.
+
+## Attempt-7 (review 54ffd325770941979f7c5772fb0c7b2d)
+
+- Service-owned evidence (finding 0): release-bound resume no
+  longer accepts caller-authored worker output — `workerOutput`
+  is refused (400) and analysis-only plans require service-owned
+  evidence gathered from the frozen revision (read scope, check
+  files, per-step digests). Write plans record frozen-plan intents
+  only. Still no genuine provider invocation; browser-authored
+  evidence is refused, not merely relabeled.
+- Identity before shortcuts (finding 1): stale replays require
+  the step's own completed receipt (intent-bound, stable evidence
+  hash excluding timestamps); the awaiting shortcut requires a
+  live reservation or a pending command approval. A crash between
+  inner proposal commit and outer ledger finalization replays the
+  durable inner receipt.
+- Versioned claim (finding 2): migration v74 adds mode_revision
+  and workspace_root to worker_step_reservations (backfilled from
+  execution_releases/projects); validation rechecks project
+  launch_mode_revision and root_path at claim time, one live
+  reservation per project.
+- Still open (honest): effective assignment/model/workspace
+  validation beyond mode+root, MODE-01/03–10 browser journeys,
+  two tabs, disconnect, restart, keyboard-only, 320 px, WebKit
+  `project-select` (pre-existing on `origin/develop`).
+- Corrected test counts: release-proceed 26, release-proceed-
+  routes 19, runs-api-proceed 3, runs-panel-proceed 2,
+  worker-proposal 7, retention-releases 1, retention-deletion
+  12 — 70 total. Full suite 3926 passed / 36 skipped;
+  coverage 97.09% lines, all 219 modules ≥90%.
