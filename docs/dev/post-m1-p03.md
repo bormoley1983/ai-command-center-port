@@ -548,6 +548,19 @@ resume_step_key` is written atomically with the prompt;
   malformed/invented output and provider failures return 409 with
   zero proposals/intents. Auto-gathered hashes alone never mint a
   proposal, including for create-only and empty-checkFiles plans.
+- Worker execution (attempt 35, review 3e7a9c14): the inner
+  `worker-resume-proposal-*` receipt is finalized INSIDE the same
+  write transaction as submission + settlement (`innerReceiptKey` +
+  `innerClaimBinding` on `materializeWorkerProposal`, update count
+  checked) — a crash can no longer leave a committed proposal with
+  a pending receipt, and the stored result keeps its claimBinding
+  so generation-bound replay still verifies. Resume additionally
+  re-validates evidence addressing the frozen plan BEFORE any
+  provider I/O. On POSIX, component-wise traversal now opens every
+  parent component and the leaf through the deepest held parent
+  descriptor (root open via O_NOFOLLOW), so no pathname open
+  remains in the evidence path; the Windows-only residual is
+  unchanged.
 - Worker execution (attempt 33, review c4d8f1a2): `executeWorkerStep`
   enforces the frozen launch route — settings-revision drift after
   approval holds with zero fetches, and local-only launches dispatch

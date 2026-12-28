@@ -189,12 +189,15 @@ function fakeFs(state: {
           throw err;
         }
         const parts = p.slice('/proc/self/fd/'.length).split('/');
+        if (state.fileOpenThrows && parts.length > 1) {
+          throw new Error('file open failure');
+        }
         const anchorStat = fdStats.get(Number(parts[0]));
         const fd = nextFd++;
         if (
           anchorStat !== undefined &&
           anchorStat.isDirectory() &&
-          anchorStat.ino === state.subIno
+          (anchorStat.ino === state.subIno || anchorStat.ino === state.rootIno)
         ) {
           fdStats.set(fd, stat(state.fileIno, 5));
         } else {

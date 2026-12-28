@@ -67,6 +67,16 @@ export interface WorkerProposalInput {
   };
   /** Goal-specific output produced by the worker role. Required. */
   workerOutput?: WorkerOutput;
+  /**
+   * Inner idempotency receipt to finalize INSIDE this transaction
+   * (review 3e7a9c14 finding 2): after submission and settlement,
+   * the pending placeholder for this key is replaced with the
+   * proposal result and the update count is checked, so a crash
+   * can never leave a committed proposal with a pending receipt.
+   */
+  innerReceiptKey?: string;
+  /** Persisted with the finalized inner receipt (see above). */
+  innerClaimBinding?: Record<string, unknown>;
 }
 
 export function materializeWorkerProposal(
@@ -80,6 +90,30 @@ export function materializeWorkerProposal(
         "UPDATE worker_step_reservations SET state = 'settled' WHERE run_id = ? AND release_id = ? AND state = 'reserved'",
       )
       .run(input.runId, input.releaseId);
+  };
+  // Finalize the inner receipt in the SAME write transaction as
+  // submission + settlement. The update must affect exactly one
+  // pending placeholder; a missing/foreign row rolls everything
+  // back instead of leaving a proposal without a durable receipt.
+  const finalizeInnerReceipt = (result: ReturnType<typeof submitRunProposal>): void => {
+    if (input.innerReceiptKey === undefined) {
+      return;
+    }
+    const stored =
+      input.innerClaimBinding !== undefined
+        ? { ...result, claimBinding: input.innerClaimBinding }
+        : result;
+    const outcome = app
+      .statement(
+        "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
+      )
+      .run(JSON.stringify(stored), input.innerReceiptKey);
+    if (outcome.changes !== 1) {
+      throw new RunError(
+        409,
+        `worker proposal for run ${String(input.runId)} could not finalize its receipt; rolled back`,
+      );
+    }
   };
   const revisions = listPlanRevisions(app, input.runId).filter((r) => r.frozen);
   const current = revisions.at(-1);
@@ -190,6 +224,7 @@ export function materializeWorkerProposal(
     if (input.serviceEvidence === undefined) {
       throw new RunError(409, `service-owned evidence for run ${String(input.runId)} is missing`);
     }
+    const analysisEvidence = input.serviceEvidence;
     // An analysis result must be backed by at least one actually
     // read file when the frozen plan declared inspected paths:
     // all-marker evidence (missing/oversize/escape) is not a
@@ -212,25 +247,28 @@ export function materializeWorkerProposal(
         `service-owned evidence for run ${String(input.runId)} read no inspected files`,
       );
     }
-    const result = submitRunProposal(
-      app,
-      input.runId,
-      {
-        analysisResult: {
-          source: 'service-owned',
-          evidence: input.serviceEvidence,
-          findings: workerOutput.findings ?? input.serviceEvidence.findings ?? [],
-          workerOutput,
-          goal: current.goal,
-          planRevision: current.revision,
-          releaseId: input.releaseId,
-          stepId: input.stepId,
+    return withWriteTransaction(app, () => {
+      const result = submitRunProposal(
+        app,
+        input.runId,
+        {
+          analysisResult: {
+            source: 'service-owned',
+            evidence: analysisEvidence,
+            findings: workerOutput.findings ?? analysisEvidence.findings ?? [],
+            workerOutput,
+            goal: current.goal,
+            planRevision: current.revision,
+            releaseId: input.releaseId,
+            stepId: input.stepId,
+          },
         },
-      },
-      deps,
-    );
-    settle();
-    return result;
+        deps,
+      );
+      settle();
+      finalizeInnerReceipt(result);
+      return result;
+    });
   }
   // Write plans require service-owned evidence gathered at
   // resume time, bound to this frozen revision, release, and
@@ -330,6 +368,7 @@ export function materializeWorkerProposal(
     }
     const result = submitRunProposal(app, input.runId, { operationIds }, deps);
     settle();
+    finalizeInnerReceipt(result);
     return result;
   });
 }

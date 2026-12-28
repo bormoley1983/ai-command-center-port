@@ -24,7 +24,15 @@
  * variant (`runIdempotentAsync`); every other mutation is synchronous
  * (`runIdempotent`).
  */
-import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -67,6 +75,7 @@ import {
   executeRunCommand,
 } from '../commands/orchestration.js';
 import { applyIntent } from '../runs/apply-intent.js';
+import { WRITE_KINDS } from '../runs/plan-schema.js';
 import {
   cancelActiveReviewerReview,
   abandonUncertainReviewerReview,
@@ -354,6 +363,7 @@ function receiptOnlyReplay(
   );
 }
 export interface InspectFs {
+  constants?: typeof import('node:fs').constants;
   lstatSync: typeof import('node:fs').lstatSync;
   realpathSync: typeof import('node:fs').realpathSync;
   openSync: typeof import('node:fs').openSync;
@@ -396,7 +406,15 @@ export function serviceEvidenceFor(
   /** The frozen plan revision this evidence was gathered against. */
   planRevision: number;
 } | null {
-  const fs = fsx ?? { lstatSync, realpathSync, openSync, fstatSync, readSync, closeSync };
+  const fs = fsx ?? {
+    constants,
+    lstatSync,
+    realpathSync,
+    openSync,
+    fstatSync,
+    readSync,
+    closeSync,
+  };
   const rev = (
     planRevision === undefined
       ? listPlanRevisions(db, runId).filter((r) => r.frozen)
@@ -677,7 +695,10 @@ export function serviceEvidenceFor(
     try {
       if (expectedRootIdentity !== undefined) {
         try {
-          rootFd = fs.openSync(rootPath, 'r');
+          rootFd =
+            useFdRelativeOpen() && fs.constants?.O_NOFOLLOW !== undefined
+              ? fs.openSync(rootPath, 'r', fs.constants.O_NOFOLLOW)
+              : fs.openSync(rootPath, 'r');
           const rootStat = fs.fstatSync(rootFd);
           if (
             rootStat.isSymbolicLink() ||
@@ -709,7 +730,20 @@ export function serviceEvidenceFor(
           if (snap.isSymbolicLink() || !snap.isDirectory()) {
             return `unstable:${rel}`;
           }
-          const pfd = fs.openSync(join(rootPath, prefix), 'r');
+          // Component-wise containment at open: when a root
+          // descriptor is held (fd-relative platforms), each
+          // parent is opened through the previous descriptor with
+          // O_NOFOLLOW, so no intermediate pathname component
+          // can redirect the traversal to a foreign directory.
+          const anchor = parentFds.at(-1)?.fd ?? rootFd;
+          const pfd =
+            anchor !== undefined && useFdRelativeOpen() && fs.constants?.O_NOFOLLOW !== undefined
+              ? fs.openSync(
+                  `/proc/self/fd/${String(anchor)}/${String(parts[depth])}`,
+                  'r',
+                  fs.constants.O_NOFOLLOW,
+                )
+              : fs.openSync(join(rootPath, prefix), 'r');
           // Register the fd immediately: the outer finally closes
           // every registered fd exactly once even if fstat throws.
           parentFds.push({ fd: pfd, key: `${String(snap.dev)}:${String(snap.ino)}` });
@@ -736,7 +770,9 @@ export function serviceEvidenceFor(
         const anchor = parentFds.at(-1)?.fd ?? rootFd;
         if (anchor !== undefined && useFdRelativeOpen()) {
           const base = normalized.split('/').filter(Boolean).at(-1) ?? '';
-          return fs.openSync(`/proc/self/fd/${String(anchor)}/${base}`, 'r');
+          return fs.constants?.O_NOFOLLOW !== undefined
+            ? fs.openSync(`/proc/self/fd/${String(anchor)}/${base}`, 'r', fs.constants.O_NOFOLLOW)
+            : fs.openSync(`/proc/self/fd/${String(anchor)}/${base}`, 'r');
         }
         return fs.openSync(real, 'r');
       };
@@ -2913,6 +2949,40 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                       }
                     }
                   }
+                  // Pre-dispatch evidence gate: unsafe or
+                  // plan-unaddressing evidence holds the step
+                  // BEFORE any provider I/O (review 3e7a9c14
+                  // finding 1). Materialization re-validates the
+                  // same rules inside the write transaction.
+                  {
+                    const frozenNow = listPlanRevisions(db, runId)
+                      .filter((r) => r.frozen)
+                      .at(-1);
+                    const ev = serviceEvidenceForProposal;
+                    const findings = ev.findings ?? [];
+                    const found = new Set(findings.map((f) => f.path));
+                    const addressesPlan =
+                      frozenNow === undefined ||
+                      (frozenNow.steps
+                        .flatMap((s) => s.checkFiles ?? [])
+                        .every((p) => found.has(p)) &&
+                        frozenNow.steps
+                          .filter((s) => (WRITE_KINDS as readonly string[]).includes(s.kind))
+                          .flatMap((s) => s.changes)
+                          .every((c) => c.operation === 'create' || found.has(c.path)));
+                    if (
+                      ev.contentOk !== true ||
+                      ev.inspectedPaths.length === 0 ||
+                      findings.length === 0 ||
+                      (frozenNow !== undefined && ev.planRevision !== frozenNow.revision) ||
+                      !addressesPlan
+                    ) {
+                      throw new RunError(
+                        409,
+                        `run ${String(runId)} cannot resume: service-owned evidence does not verify the frozen plan`,
+                      );
+                    }
+                  }
                   // Goal-specific worker work: the authorized worker
                   // role produces analysis/changes against the frozen
                   // plan. Auto-gathered hashes alone never mint a
@@ -2947,6 +3017,14 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                           generation,
                         ),
                         workerOutput,
+                        innerReceiptKey: `worker-resume-proposal-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
+                        innerClaimBinding: {
+                          runId,
+                          releaseId: reservation.releaseId,
+                          generation,
+                          approvalCount,
+                          intentHash: intentHash(resumeIntent),
+                        },
                         serviceEvidence: {
                           source: 'service-owned' as const,
                           observedAt: serviceEvidence!.observedAt!,

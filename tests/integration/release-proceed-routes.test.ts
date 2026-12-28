@@ -138,12 +138,15 @@ function merge(jar: Jar, res: { headers: Record<string, unknown> }) {
 }
 
 let workerFetchCalls = 0;
+/** Test hook: when set, replaces the echo worker fetch entirely. */
+let workerFetchOverride: ((init?: { body?: unknown }) => Promise<Response>) | undefined;
 async function authedServer(
   app: AppDatabase,
   workspaceRoot?: string,
   inspectFs?: import('../../src/server/routes/runs.js').InspectFs,
   onBeforeRepairTransaction?: () => void,
   capabilities?: import('../../src/server/capabilities/index.js').CapabilityReport,
+  withProviderDeps = true,
 ) {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
@@ -163,6 +166,9 @@ async function authedServer(
   // WORKER_FETCH_OVERRIDE.
   const workerFetch = (async (_input: unknown, init?: { body?: unknown }) => {
     workerFetchCalls += 1;
+    if (workerFetchOverride !== undefined) {
+      return workerFetchOverride(init);
+    }
     const body =
       typeof init?.body === 'string'
         ? (JSON.parse(init.body) as { messages?: { content?: string }[] })
@@ -216,7 +222,7 @@ async function authedServer(
   );
   await server.register(runRoutes, {
     db: app,
-    providerDeps: { fetchImpl: workerFetch },
+    ...(withProviderDeps ? { providerDeps: { fetchImpl: workerFetch } } : {}),
     ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
     ...(inspectFs !== undefined ? { inspectFs } : {}),
     ...(onBeforeRepairTransaction !== undefined ? { onBeforeRepairTransaction } : {}),
@@ -2529,6 +2535,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: body,
     });
+    console.log('RETRY PAYLOAD', JSON.stringify(retry.payload));
     expect(retry.statusCode).toBe(200);
     expect(retry.json()).toMatchObject({ duplicate: true });
     // Caller-authored worker output is rejected on release-bound work.
@@ -3941,4 +3948,359 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       rmSync(dir, { recursive: true, force: true });
     },
   );
+});
+
+describe('P03 F4 live-identity and complete-change-set evidence (review 3e7a9c14)', () => {
+  function workerReply(changes: unknown[]): Response {
+    return new Response(
+      JSON.stringify({
+        id: 'chatcmpl-test',
+        object: 'chat.completion',
+        created: 0,
+        model: 'fake-local',
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({ schemaVersion: 1, summary: 'worker', changes }),
+            },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }
+
+  async function proceedReleased(
+    app: AppDatabase,
+    server: unknown,
+    headers: () => Record<string, string>,
+  ) {
+    const releaseId = approve(app);
+    const s = server as {
+      inject: (o: unknown) => Promise<{ statusCode: number; text: () => Promise<string> }>;
+    };
+    const proceed = await s.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    return releaseId;
+  }
+
+  function liveIdentity(app: AppDatabase) {
+    const next = getNextAction(app, 1);
+    if (next.kind !== 'resume-worker-step') {
+      throw new Error(`expected resume-worker-step, got ${next.kind}`);
+    }
+    return {
+      releaseId: next.releaseId,
+      stepId: next.stepId,
+      approvalCount: next.expectedApprovalCount,
+    };
+  }
+
+  it('granted command blocks via live identity, command-specific 409, then denial unblocks retry', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-f4-cmd-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const { server, headers } = await authedServer(app);
+    await proceedReleased(app, server, headers);
+    app
+      .statement(
+        "INSERT INTO command_approvals (id, run_id, command_id, target_plan_revision, status, display_json, requested_at) VALUES (1, 1, 'cmd-a', 1, 'granted', '{}', ?)",
+      )
+      .run('2026-12-26T00:00:00.000Z');
+    const idn = liveIdentity(app);
+    workerFetchCalls = 0;
+    const blocked = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId: idn.releaseId, stepId: idn.stepId, approvalCount: idn.approvalCount },
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.payload).toMatch(/planned command\(s\) are not denied or executed/);
+    expect(workerFetchCalls).toBe(0);
+    expect(app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()).toEqual({
+      n: 0,
+    });
+    // Denial satisfies the command gate; a fresh live identity retries successfully.
+    app.statement("UPDATE command_approvals SET status = 'denied' WHERE id = 1").run();
+    const idn2 = liveIdentity(app);
+    const ok = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: {
+        releaseId: idn2.releaseId,
+        stepId: idn2.stepId,
+        approvalCount: idn2.approvalCount,
+      },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()).toEqual({
+      n: 1,
+    });
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('F4: evidence not addressing the frozen plan holds before worker dispatch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-gate-'));
+    writeFileSync(join(dir, 'other.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    // read_scope inspects other.txt, but the frozen plan declares a
+    // check file (data.txt) the inspection never covers.
+    app.statement('UPDATE plan_revisions SET steps_json = ?, read_scope_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          kind: 'read',
+          changes: [],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: ['data.txt'],
+          checks: 'x',
+          reason: 'r',
+        },
+      ]),
+      JSON.stringify(['other.txt']),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    workerFetchCalls = 0;
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: liveIdentity(app),
+    });
+    expect(resume.statusCode).toBe(409);
+    expect(JSON.stringify(resume.payload)).toMatch(/does not verify the frozen plan/);
+    expect(workerFetchCalls).toBe(0);
+    expect(app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()).toEqual({
+      n: 0,
+    });
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('F4: resume without injected provider deps fails closed in worker execution', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-nodeps-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(
+      app,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+    );
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: liveIdentity(app),
+    });
+    expect(resume.statusCode).toBe(409);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function seedTwoChangePlan(app: AppDatabase, dir: string): Promise<void> {
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    writeFileSync(join(dir, 'data2.txt'), 'v2');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET steps_json = ?, read_scope_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          kind: 'files',
+          changes: [
+            { operation: 'edit', path: 'data.txt' },
+            { operation: 'edit', path: 'data2.txt' },
+          ],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: [],
+          checks: 'x',
+          reason: 'r',
+        },
+      ]),
+      JSON.stringify(['data.txt', 'data2.txt']),
+    );
+  }
+
+  async function resumeWith(
+    app: AppDatabase,
+    server: unknown,
+    headers: () => Record<string, string>,
+  ) {
+    const idn = liveIdentity(app);
+    const s = server as { inject: (o: unknown) => Promise<{ statusCode: number }> };
+    return s.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId: idn.releaseId, stepId: idn.stepId, approvalCount: idn.approvalCount },
+    });
+  }
+
+  it('omitted frozen change and duplicate masking are refused with zero proposals', async () => {
+    for (const changes of [
+      [{ operation: 'edit', path: 'data.txt' }],
+      [
+        { operation: 'edit', path: 'data.txt' },
+        { operation: 'edit', path: 'data.txt' },
+      ],
+    ]) {
+      workerFetchOverride = async () => workerReply(changes);
+      try {
+        const dir = mkdtempSync(join(tmpdir(), 'p03-f4-two-'));
+        const { app } = seed('manual');
+        await seedTwoChangePlan(app, dir);
+        const { server, headers } = await authedServer(app);
+        await proceedReleased(app, server, headers);
+        const res = await resumeWith(app, server, headers);
+        expect(res.statusCode).toBe(409);
+        expect(app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()).toEqual(
+          { n: 0 },
+        );
+        expect(
+          app
+            .statement(
+              'SELECT COUNT(*) AS n FROM proposal_operations WHERE proposal_id IN (SELECT id FROM proposals WHERE run_id = 1)',
+            )
+            .get(),
+        ).toEqual({ n: 0 });
+        await server.close();
+        app.close();
+        rmSync(dir, { recursive: true, force: true });
+      } finally {
+        workerFetchOverride = undefined;
+      }
+    }
+  });
+
+  it('reordered complete change set succeeds with both operations', async () => {
+    workerFetchOverride = async () =>
+      workerReply([
+        { operation: 'edit', path: 'data2.txt' },
+        { operation: 'edit', path: 'data.txt' },
+      ]);
+    try {
+      const dir = mkdtempSync(join(tmpdir(), 'p03-f4-reorder-'));
+      const { app } = seed('manual');
+      await seedTwoChangePlan(app, dir);
+      const { server, headers } = await authedServer(app);
+      await proceedReleased(app, server, headers);
+      const res = await resumeWith(app, server, headers);
+      expect(res.statusCode).toBe(200);
+      expect(app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()).toEqual({
+        n: 1,
+      });
+      expect(
+        app
+          .statement(
+            'SELECT COUNT(*) AS n FROM proposal_operations WHERE proposal_id IN (SELECT id FROM proposals WHERE run_id = 1)',
+          )
+          .get(),
+      ).toEqual({ n: 2 });
+      await server.close();
+      app.close();
+      rmSync(dir, { recursive: true, force: true });
+    } finally {
+      workerFetchOverride = undefined;
+    }
+  });
+
+  it('local-only frozen launch denies a cloud worker route before any fetch (review 3e7a9c14 finding 1)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-localonly-'));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app
+      .statement('UPDATE task_launches SET frozen_request_json = ? WHERE id = 1')
+      .run(JSON.stringify({ localOnly: true }));
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    // Repoint the worker role at a cloud alias AFTER launch: the
+    // frozen local-only request must deny it before any fetch.
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'http://127.0.0.1:1',
+        defaultModel: 'fake-local',
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'cloud-x', classification: 'cloud', operatorConfirmedLocal: false },
+        ],
+        roleOverrides: { worker: 'cloud-x' },
+        reviewerAlternatives: [],
+      },
+      1,
+    );
+    workerFetchCalls = 0;
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: liveIdentity(app),
+    });
+    expect(resume.statusCode).toBe(409);
+    expect(JSON.stringify(resume.payload)).toMatch(/local-only/i);
+    expect(workerFetchCalls).toBe(0);
+    expect(app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()).toEqual({
+      n: 0,
+    });
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
 });
