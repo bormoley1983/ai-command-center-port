@@ -461,6 +461,35 @@ describe('requestCommandApproval — the command-request trigger', () => {
     expect(display.plannedWorkingDirectory).toBe('.');
   });
 
+  it('validateAuthority refusal inside the transaction leaves no prompt or transition', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const version = getRun(app, runId)!.stateVersion;
+    await expectStatusAsync(
+      () =>
+        requestCommandApproval(
+          app,
+          runId,
+          CMD_A,
+          { expectedStateVersion: version },
+          makeOrchDeps({
+            capabilities: fakeCapabilities(),
+            validateAuthority: () => {
+              const e = new Error('authority changed during discovery') as Error & {
+                statusCode: number;
+              };
+              e.statusCode = 409;
+              throw e;
+            },
+          }),
+        ),
+      409,
+      'authority changed during discovery',
+    );
+    expect(getRun(app, runId)!.state).toBe('executing');
+    expect(listCommandApprovals(app, runId)).toHaveLength(0);
+  });
+
   it('refuses a command not in the CURRENT approved revision (409)', async () => {
     seedPlan([{ id: CMD_A }]);
     driveToExecuting();

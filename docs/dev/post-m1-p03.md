@@ -471,3 +471,11 @@ resume_step_key` is written atomically with the prompt;
 - Terminal transitions atomically settle reserved worker-step reservations and supersede held/pending releases (cancellation frees project slot).
 - Resume revalidates live reservation at write boundary after async discovery; evidence read adds late-swap root/file re-check before reading descriptor; write plans with declared inspected paths require contentOk service evidence.
 - Automatic dispatch remains disabled pending integrated scheduler mode-revision claim check.
+
+## Attempt 25 (534292de remediation)
+
+- Analysis/write proposals with declared paths now require a 64-hex content digest (not plan digests alone); empty inspection no longer reports contentOk.
+- Added regressions: command_id change during legacy repair (409, unbound, ledger pending); cancel before Proceed supersedes held release.
+- Finding 1 (in-transaction authority revalidation) landed in 663f797. FS handle-relative traversal remains stdlib-unavailable; worker-result/MODE exit demo remains open.
+
+- Attempt 25 (534292de remediation, coverage gate restored): runs.ts capabilities injection for discovery-time authority tests; mode-flip-during-discovery 409 regression; command_approval capabilities test; analysis/write declared-path proposals require 64-hex content digest.

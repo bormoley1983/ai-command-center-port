@@ -23,7 +23,7 @@ const SERVICE_EVIDENCE: {
   source: 'service-owned' as const,
   observedAt: '2026-12-26T00:00:00.000Z',
   inspectedPaths: ['src/index.ts'],
-  stepDigests: ['digest-1'],
+  stepDigests: ['a'.repeat(64)],
   contentOk: true,
 };
 

@@ -137,6 +137,7 @@ async function authedServer(
   workspaceRoot?: string,
   inspectFs?: import('../../src/server/routes/runs.js').InspectFs,
   onBeforeRepairTransaction?: () => void,
+  capabilities?: import('../../src/server/capabilities/index.js').CapabilityReport,
 ) {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
@@ -156,6 +157,7 @@ async function authedServer(
     ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
     ...(inspectFs !== undefined ? { inspectFs } : {}),
     ...(onBeforeRepairTransaction !== undefined ? { onBeforeRepairTransaction } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
   });
   await server.ready();
   const jar: Jar = new Map();
@@ -611,6 +613,198 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     });
     expect(repaired.statusCode).toBe(200);
     expect(repaired.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('legacy repair refuses a command_id change on the same approval before the write transaction', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-legacy-cmdchange-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    let approvalId: number | undefined;
+    let hookFired = false;
+    const { server, headers } = await authedServer(app, undefined, undefined, () => {
+      if (approvalId !== undefined && !hookFired) {
+        hookFired = true;
+        app
+          .statement("UPDATE command_approvals SET command_id = 'cmd-other' WHERE id = ?")
+          .run(approvalId);
+      }
+    });
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const body = { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 };
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(first.statusCode).toBe(200);
+    approvalId = first.json().approvalId as number;
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    app
+      .statement('UPDATE command_approvals SET resume_step_key = NULL WHERE id = ?')
+      .run(approvalId);
+    const refused = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(hookFired).toBe(true);
+    expect(
+      app
+        .statement<{ k: string | null }>(
+          'SELECT resume_step_key AS k FROM command_approvals WHERE id = ?',
+        )
+        .get(approvalId)!.k,
+    ).toBeNull();
+    expect(
+      app
+        .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+        .get(`worker-resume-1-${releaseId}-1-0`)!.result,
+    ).toBe('__idempotency_pending__');
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('resume-step refuses when the mode revision changes during discovery', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-modeflip-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const baseCaps = {
+      platform: process.platform,
+      arch: process.arch,
+      probedAt: '2026-12-07T12:00:00.000Z',
+      results: [],
+      isSupported: () => true,
+    } as unknown as import('../../src/server/capabilities/index.js').CapabilityReport;
+    let flipped = false;
+    const caps = new Proxy(baseCaps, {
+      get(target, prop, receiver) {
+        if (!flipped) {
+          flipped = true;
+          app
+            .statement(
+              'UPDATE projects SET launch_mode_revision = launch_mode_revision + 1 WHERE id = 1',
+            )
+            .run();
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const { server, headers } = await authedServer(app, undefined, undefined, undefined, caps);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const refused = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(flipped).toBe(true);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals').get()!.n,
+    ).toBe(0);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('worker/commands/approval honors injected capabilities', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-caps-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const baseCaps = {
+      platform: process.platform,
+      arch: process.arch,
+      probedAt: '2026-12-07T12:00:00.000Z',
+      results: [],
+      isSupported: () => true,
+    } as unknown as import('../../src/server/capabilities/index.js').CapabilityReport;
+    const { server, headers } = await authedServer(app, undefined, undefined, undefined, baseCaps);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/commands/approval',
+      headers: { ...headers(), 'idempotency-key': 'cmd-approval-1' },
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });

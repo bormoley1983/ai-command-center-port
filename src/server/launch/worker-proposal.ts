@@ -85,9 +85,13 @@ export function materializeWorkerProposal(
     // read file when the frozen plan declared inspected paths:
     // all-marker evidence (missing/oversize/escape) is not a
     // verified inspection and must not become a proposal.
+    // An analysis result must be backed by at least one actually
+    // read file: empty inspection or all-marker evidence is not a
+    // verified inspection and must not become a proposal.
     if (
       input.serviceEvidence.inspectedPaths.length > 0 &&
-      input.serviceEvidence.contentOk !== true
+      (input.serviceEvidence.contentOk !== true ||
+        !input.serviceEvidence.stepDigests.some((d) => /^[0-9a-f]{64}$/.test(d)))
     ) {
       throw new RunError(
         409,
@@ -118,7 +122,11 @@ export function materializeWorkerProposal(
   const declaredFiles = (input.serviceEvidence?.inspectedPaths ?? []).filter(
     (p) => !p.endsWith('/'),
   );
-  if (declaredFiles.length > 0 && input.serviceEvidence?.contentOk !== true) {
+  if (
+    declaredFiles.length > 0 &&
+    (input.serviceEvidence?.contentOk !== true ||
+      !input.serviceEvidence.stepDigests.some((d) => /^[0-9a-f]{64}$/.test(d)))
+  ) {
     throw new RunError(
       409,
       `service-owned evidence for run ${String(input.runId)} read no inspected files`,

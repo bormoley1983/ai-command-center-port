@@ -153,6 +153,8 @@ export interface RunRoutesOptions {
   onBeforeRepairTransaction?: () => void;
   /** Injectable capability-probe deps (F5-1 tests: fetchImpl/timeoutMs). */
   probeDeps?: ProbeDeps;
+  /** Injected capability report (tests: flip authority during discovery). */
+  capabilities?: import('../capabilities/index.js').CapabilityReport;
   /**
    * Content-store private-data directory override (tests; production
    * derives it from the database — an in-memory test database has no
@@ -421,13 +423,12 @@ export function serviceEvidenceFor(
   }
   if (rootPath === undefined || inspectedPaths.length === 0) {
     // No root (or nothing to read): digests only, never a
-    // content claim. The all-readable gate in the caller
-    // rejects declared-but-unread paths.
+    // content claim — empty inspection must not read as verified.
     return {
       source: 'service-owned',
       inspectedPaths,
       stepDigests,
-      contentOk: inspectedPaths.length === 0,
+      contentOk: false,
     };
   }
   const contentDigests = inspectedPaths.map((rel) => {
@@ -1747,6 +1748,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
               actor,
               now: opts.now,
+              ...(opts.capabilities !== undefined ? { capabilities: opts.capabilities } : {}),
             }),
         },
         { now: opts.now },
@@ -2505,17 +2507,9 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               );
             }
             const revalidateAuthority = (): void => {
-              const live = validateWorkerStepReservation(db, runId);
-              const proj = db
-                .statement<{ launch_mode_revision: number }>(
-                  'SELECT p.launch_mode_revision AS launch_mode_revision FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?',
-                )
-                .get(runId);
-              if (
-                live?.releaseId !== reservation.releaseId ||
-                live.modeRevision !== reservation.modeRevision ||
-                proj?.launch_mode_revision !== reservation.modeRevision
-              ) {
+              // validateWorkerStepReservation rechecks mode revision
+              // and workspace root against the reservation.
+              if (validateWorkerStepReservation(db, runId)?.releaseId !== reservation.releaseId) {
                 throw new RunError(
                   409,
                   `worker resume for run ${String(runId)} has no matching live reservation after discovery`,
@@ -2526,6 +2520,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
               actor,
               now: opts.now,
+              ...(opts.capabilities !== undefined ? { capabilities: opts.capabilities } : {}),
               validateAuthority: revalidateAuthority,
               resumeStepKey: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
             });

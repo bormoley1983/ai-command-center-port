@@ -608,6 +608,27 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
     app.close();
   });
 
+  it('cancelling before Proceed supersedes the held release and frees the slot', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release action');
+    }
+    transitionRun(app, runId, { to: 'cancelled', expectedStateVersion: 3 }, { actor: 'owner' });
+    expect(
+      app
+        .statement<{ s: string }>('SELECT state AS s FROM execution_releases WHERE id = ?')
+        .get(next.releaseId)?.s,
+    ).toBe('superseded');
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    app.close();
+  });
+
   it('proceed on an orphan release throws run-not-found; claim returns null', () => {
     const { app, runId } = seed('manual');
     recordApprovedRelease(app, runId, 1, 'd1', { actor: 'owner' });
