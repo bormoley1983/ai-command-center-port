@@ -34,6 +34,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { inspectionOpener } from '../workspace/inspection-open.js';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createHash } from 'node:crypto';
@@ -363,6 +364,7 @@ function receiptOnlyReplay(
   );
 }
 export interface InspectFs {
+  platform?: NodeJS.Platform;
   constants?: typeof import('node:fs').constants;
   lstatSync: typeof import('node:fs').lstatSync;
   realpathSync: typeof import('node:fs').realpathSync;
@@ -370,18 +372,6 @@ export interface InspectFs {
   fstatSync: typeof import('node:fs').fstatSync;
   readSync: typeof import('node:fs').readSync;
   closeSync: typeof import('node:fs').closeSync;
-}
-
-// Test seam: force fd-relative leaf opens on platforms that
-// would otherwise use pathname opens (unit tests for the POSIX
-// containment-at-open path run on Windows CI).
-let fdRelativeForced = false;
-export function setFdRelativeForcedForTests(value: boolean): void {
-  fdRelativeForced = value;
-}
-
-function useFdRelativeOpen(): boolean {
-  return process.platform !== 'win32' || fdRelativeForced;
 }
 
 export function serviceEvidenceFor(
@@ -406,7 +396,7 @@ export function serviceEvidenceFor(
   /** The frozen plan revision this evidence was gathered against. */
   planRevision: number;
 } | null {
-  const fs = fsx ?? {
+  const fs: InspectFs = fsx ?? {
     constants,
     lstatSync,
     realpathSync,
@@ -687,301 +677,235 @@ export function serviceEvidenceFor(
     // is verified before the file open and again before any
     // byte is read; the file descriptor's identity is then
     // verified against the pre-open snapshot.
+    const open = inspectionOpener(fs);
+    const rootIdentity = expectedRootIdentity ?? preParents[0];
+    const parts = normalized.split('/').filter((part) => part !== '' && part !== '.');
+    const leaf = parts.pop();
+    if (leaf === undefined) {
+      return `unstable:${rel}`;
+    }
     let rootFd: number | undefined;
     const parentFds: { fd: number; key: string }[] = [];
     // Single cleanup scope for every descriptor acquired below:
     // root, parent chain, and file are all closed exactly once in
     // the finally, including when a parent lstat/open/fstat fails.
     try {
-      if (expectedRootIdentity !== undefined) {
-        try {
-          rootFd =
-            useFdRelativeOpen() && fs.constants?.O_NOFOLLOW !== undefined
-              ? fs.openSync(rootPath, 'r', fs.constants.O_NOFOLLOW)
-              : fs.openSync(rootPath, 'r');
-          const rootStat = fs.fstatSync(rootFd);
-          if (
-            rootStat.isSymbolicLink() ||
-            !rootStat.isDirectory() ||
-            `${String(rootStat.dev)}:${String(rootStat.ino)}` !== expectedRootIdentity
-          ) {
-            return `root-unstable:${rel}`;
-          }
-        } catch {
+      try {
+        rootFd = open(undefined, rootPath, true);
+        const rootStat = fs.fstatSync(rootFd);
+        if (
+          rootStat.isSymbolicLink() ||
+          !rootStat.isDirectory() ||
+          `${String(rootStat.dev)}:${String(rootStat.ino)}` !== rootIdentity
+        ) {
           return `root-unstable:${rel}`;
         }
-      }
-      // Parent-directory descriptor chain: hold a descriptor for
-      // every directory component between the root and the file,
-      // identity-verified against a pre-open lstat snapshot, for
-      // the whole read. (Node has no handle-relative open on
-      // Windows, so the final file open is pathname-based; the
-      // held parent fds bound the traversal and are re-verified
-      // after the read, so a swapped parent is caught even when
-      // the pathname resolves back to the original.)
-      if (expectedRootIdentity !== undefined) {
-        const parts = normalized
-          .replace(/\/$/, '')
-          .split('/')
-          .filter((part) => part !== '' && part !== '.');
-        for (let depth = 0; depth < parts.length - 1; depth += 1) {
-          const prefix = parts.slice(0, depth + 1).join('/');
-          const snap = fs.lstatSync(join(rootPath, prefix));
-          if (snap.isSymbolicLink() || !snap.isDirectory()) {
-            return `unstable:${rel}`;
-          }
-          // Component-wise containment at open: when a root
-          // descriptor is held (fd-relative platforms), each
-          // parent is opened through the previous descriptor with
-          // O_NOFOLLOW, so no intermediate pathname component
-          // can redirect the traversal to a foreign directory.
-          const anchor = parentFds.at(-1)?.fd ?? rootFd;
-          const pfd =
-            anchor !== undefined && useFdRelativeOpen() && fs.constants?.O_NOFOLLOW !== undefined
-              ? fs.openSync(
-                  `/proc/self/fd/${String(anchor)}/${String(parts[depth])}`,
-                  'r',
-                  fs.constants.O_NOFOLLOW,
-                )
-              : fs.openSync(join(rootPath, prefix), 'r');
-          // Register the fd immediately: the outer finally closes
-          // every registered fd exactly once even if fstat throws.
-          parentFds.push({ fd: pfd, key: `${String(snap.dev)}:${String(snap.ino)}` });
-          const pstat = fs.fstatSync(pfd);
-          // The held descriptor must be the same directory object
-          // the pre-open lstat snapshot named; a parent re-bound
-          // between lstat and open is refused here.
-          if (
-            !pstat.isDirectory() ||
-            `${String(pstat.dev)}:${String(pstat.ino)}` !==
-              `${String(snap.dev)}:${String(snap.ino)}`
-          ) {
-            return `unstable:${rel}`;
-          }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOTSUP') {
+          return `unsupported:${rel}`;
         }
+        return `root-unstable:${rel}`;
       }
-      // Containment at open (POSIX): open the leaf THROUGH the
-      // deepest held parent descriptor (/proc/self/fd/<fd>/<base>)
-      // so a parent re-bound after the snapshot cannot redirect
-      // the open to a foreign file. Windows has no handle-relative
-      // open; there the pathname open is bracketed by parent
-      // re-verification before and after (documented residual).
-      const openLeaf = (): number => {
+      // Each new descriptor is relative to the verified directory held above it.
+      for (const [depth, part] of parts.entries()) {
+        const prefix = parts.slice(0, depth + 1).join('/');
+        const snap = fs.lstatSync(join(rootPath, prefix));
+        if (snap.isSymbolicLink() || !snap.isDirectory()) {
+          return `unstable:${rel}`;
+        }
         const anchor = parentFds.at(-1)?.fd ?? rootFd;
-        if (anchor !== undefined && useFdRelativeOpen()) {
-          const base = normalized.split('/').filter(Boolean).at(-1) ?? '';
-          return fs.constants?.O_NOFOLLOW !== undefined
-            ? fs.openSync(`/proc/self/fd/${String(anchor)}/${base}`, 'r', fs.constants.O_NOFOLLOW)
-            : fs.openSync(`/proc/self/fd/${String(anchor)}/${base}`, 'r');
+        const pfd = open(anchor, part, true);
+        // Register the fd immediately: the outer finally closes
+        // every registered fd exactly once even if fstat throws.
+        parentFds.push({ fd: pfd, key: `${String(snap.dev)}:${String(snap.ino)}` });
+        const pstat = fs.fstatSync(pfd);
+        // The held descriptor must be the same directory object
+        // the pre-open lstat snapshot named; a parent re-bound
+        // between lstat and open is refused here.
+        if (
+          !pstat.isDirectory() ||
+          `${String(pstat.dev)}:${String(pstat.ino)}` !== `${String(snap.dev)}:${String(snap.ino)}`
+        ) {
+          return `unstable:${rel}`;
         }
-        return fs.openSync(real, 'r');
-      };
-      // Verified-handle read: open once, verify the handle's
-      // identity (dev/ino) against the resolved path, then read
-      // exclusively through the descriptor — the pathname is never
-      // reopened (a concurrent replacement cannot swap the target
-      // between verification and access). Size is bound-checked
-      // both before and after the read. The root handle is
-      // released in the outer finally on EVERY path, including
-      // a throwing file open or root fstat.
+      }
+      const anchor = parentFds.at(-1)?.fd ?? rootFd;
+      const openLeaf = (): number => open(anchor, leaf, false);
+      const fd = openLeaf();
       try {
-        let fd: number;
-        try {
-          fd = openLeaf();
-        } catch (error) {
-          if (
-            (parentFds.at(-1)?.fd ?? rootFd) !== undefined &&
-            useFdRelativeOpen() &&
-            (error as NodeJS.ErrnoException).code !== undefined &&
-            ['ENOENT', 'EINVAL', 'ENOSYS', 'EPERM', 'EACCES'].includes(
-              (error as NodeJS.ErrnoException).code!,
-            )
-          ) {
-            return `unsupported:${rel}`;
-          }
-          throw error;
+        // Verify the held root handle before reading, but KEEP
+        // it open across the read so a second fstat after the
+        // read can catch a root replacement that lands during
+        // the read itself. The outer finally closes it on
+        // every path.
+        const rootStat = fs.fstatSync(rootFd);
+        if (
+          rootStat.isSymbolicLink() ||
+          !rootStat.isDirectory() ||
+          `${String(rootStat.dev)}:${String(rootStat.ino)}` !== rootIdentity
+        ) {
+          return `root-unstable:${rel}`;
         }
+        // Re-verify the traversal against the opened descriptor
+        // BEFORE reading: a parent swapped between resolution and
+        // open cannot redirect the descriptor (identity is checked
+        // against the pre-open snapshot below) and a swapped parent
+        // component is caught here.
+        const postParents = parentIdentities(rootPath);
+        // Final verification: the actual root entry of this
+        // traversal must still be the reservation identity.
+        if (
+          expectedRootIdentity !== undefined &&
+          postParents !== null &&
+          postParents[0] !== rootIdentity
+        ) {
+          return `root-unstable:${rel}`;
+        }
+        if (postParents === null || JSON.stringify(postParents) !== JSON.stringify(preParents)) {
+          return `unstable:${rel}`;
+        }
+        // Late-swap guard: re-check pathname root/file identity
+        // after the open, while the descriptor is held, before any
+        // byte is read; drift refuses without reading the object.
         try {
-          if (rootFd !== undefined) {
-            // Verify the held root handle before reading, but KEEP
-            // it open across the read so a second fstat after the
-            // read can catch a root replacement that lands during
-            // the read itself. The outer finally closes it on
-            // every path.
-            const rootStat = fs.fstatSync(rootFd);
-            if (
-              rootStat.isSymbolicLink() ||
-              !rootStat.isDirectory() ||
-              `${String(rootStat.dev)}:${String(rootStat.ino)}` !== expectedRootIdentity
-            ) {
-              return `root-unstable:${rel}`;
-            }
-          }
-          // Re-verify the traversal against the opened descriptor
-          // BEFORE reading: a parent swapped between resolution and
-          // open cannot redirect the descriptor (identity is checked
-          // against the pre-open snapshot below) and a swapped parent
-          // component is caught here.
-          const postParents = parentIdentities(rootPath);
-          // Final verification: the actual root entry of this
-          // traversal must still be the reservation identity.
+          const lateRoot = fs.lstatSync(rootPath);
+          const lateFile = fs.lstatSync(join(rootPath, normalized));
           if (
-            postParents !== null &&
-            expectedRootIdentity !== undefined &&
-            (preParents[0] !== expectedRootIdentity || postParents[0] !== expectedRootIdentity)
+            lateRoot.isSymbolicLink() ||
+            !lateRoot.isDirectory() ||
+            `${String(lateRoot.dev)}:${String(lateRoot.ino)}` !== rootIdentity ||
+            !lateFile.isFile() ||
+            `${String(lateFile.dev)}:${String(lateFile.ino)}:${String(lateFile.size)}` !==
+              `${String(firstFile.dev)}:${String(firstFile.ino)}:${String(firstFile.size)}`
+          ) {
+            return `unstable:${rel}`;
+          }
+        } catch {
+          return `unstable:${rel}`;
+        }
+        const before = fs.fstatSync(fd);
+        // Bind opened object to pre-resolution snapshot BEFORE reading:
+        // a parent swapped after lstat but before open yields a different
+        // dev/ino/size, so the external file is never read.
+        const idKey = (st: { dev: number; ino: number; size: number }): string =>
+          `${String(st.dev)}:${String(st.ino)}:${String(st.size)}`;
+        if (idKey(before) !== idKey(preOpen)) {
+          return `unstable:${rel}`;
+        }
+        if (before.size > MAX_INSPECTED_BYTES) {
+          return `oversize:${rel}`;
+        }
+        const buffer = Buffer.alloc(before.size);
+        let offset = 0;
+        while (offset < before.size) {
+          const n = fs.readSync(fd, buffer, offset, before.size - offset, offset);
+          if (n <= 0) {
+            break;
+          }
+          offset += n;
+        }
+        if (offset < before.size) {
+          return `unstable:${rel}`;
+        } // incomplete read: fail closed
+        try {
+          const after = fs.fstatSync(fd);
+          const nowLstat = fs.lstatSync(join(rootPath, normalized));
+          const nowParents = parentIdentities(rootPath);
+          // Second verification of the HELD root handle after
+          // the read: a root replaced during the read still
+          // holds the original directory object, whose identity
+          // must still match the reservation.
+          const rootAfter = fs.fstatSync(rootFd);
+          if (
+            rootAfter.isSymbolicLink() ||
+            !rootAfter.isDirectory() ||
+            `${String(rootAfter.dev)}:${String(rootAfter.ino)}` !== rootIdentity
           ) {
             return `root-unstable:${rel}`;
           }
-          if (postParents === null || JSON.stringify(postParents) !== JSON.stringify(preParents)) {
+          if (
+            idKey(after) !== idKey(before) ||
+            idKey(nowLstat) !== idKey(preOpen) ||
+            JSON.stringify(nowParents) !== JSON.stringify(preParents)
+          ) {
             return `unstable:${rel}`;
           }
-          // Late-swap guard: re-check pathname root/file identity
-          // after the open, while the descriptor is held, before any
-          // byte is read; drift refuses without reading the object.
-          try {
-            const lateRoot = fs.lstatSync(rootPath);
-            const lateFile = fs.lstatSync(join(rootPath, normalized));
-            if (
-              lateRoot.isSymbolicLink() ||
-              !lateRoot.isDirectory() ||
-              (expectedRootIdentity !== undefined &&
-                `${String(lateRoot.dev)}:${String(lateRoot.ino)}` !== expectedRootIdentity) ||
-              !lateFile.isFile() ||
-              `${String(lateFile.dev)}:${String(lateFile.ino)}:${String(lateFile.size)}` !==
-                `${String(firstFile.dev)}:${String(firstFile.ino)}:${String(firstFile.size)}`
-            ) {
+          // Re-verify every held parent descriptor after the read.
+          for (const entry of parentFds) {
+            const held = fs.fstatSync(entry.fd);
+            if (!held.isDirectory() || `${String(held.dev)}:${String(held.ino)}` !== entry.key) {
               return `unstable:${rel}`;
             }
-          } catch {
-            return `unstable:${rel}`;
           }
-          const before = fs.fstatSync(fd);
-          // Bind opened object to pre-resolution snapshot BEFORE reading:
-          // a parent swapped after lstat but before open yields a different
-          // dev/ino/size, so the external file is never read.
-          const idKey = (st: { dev: number; ino: number; size: number }): string =>
-            `${String(st.dev)}:${String(st.ino)}:${String(st.size)}`;
-          if (idKey(before) !== idKey(preOpen)) {
-            return `unstable:${rel}`;
-          }
-          if (before.size > MAX_INSPECTED_BYTES) {
-            return `oversize:${rel}`;
-          }
-          const buffer = Buffer.alloc(before.size);
-          let offset = 0;
-          while (offset < before.size) {
-            const n = fs.readSync(fd, buffer, offset, before.size - offset, offset);
-            if (n <= 0) {
-              break;
-            }
-            offset += n;
-          }
-          if (offset < before.size) {
-            return `unstable:${rel}`;
-          } // incomplete read: fail closed
-          try {
-            const after = fs.fstatSync(fd);
-            const nowLstat = fs.lstatSync(join(rootPath, normalized));
-            const nowParents = parentIdentities(rootPath);
-            // Second verification of the HELD root handle after
-            // the read: a root replaced during the read still
-            // holds the original directory object, whose identity
-            // must still match the reservation.
-            if (rootFd !== undefined) {
-              const rootAfter = fs.fstatSync(rootFd);
-              if (
-                rootAfter.isSymbolicLink() ||
-                !rootAfter.isDirectory() ||
-                `${String(rootAfter.dev)}:${String(rootAfter.ino)}` !== expectedRootIdentity
-              ) {
-                return `root-unstable:${rel}`;
-              }
-            }
-            if (
-              idKey(after) !== idKey(before) ||
-              idKey(nowLstat) !== idKey(preOpen) ||
-              JSON.stringify(nowParents) !== JSON.stringify(preParents)
-            ) {
-              return `unstable:${rel}`;
-            }
-            // Re-verify every held parent descriptor after the read.
-            for (const entry of parentFds) {
-              const held = fs.fstatSync(entry.fd);
-              if (!held.isDirectory() || `${String(held.dev)}:${String(held.ino)}` !== entry.key) {
-                return `unstable:${rel}`;
-              }
-            }
-          } catch {
-            return `unstable:${rel}`;
-          }
-          const digest = createHash('sha256').update(buffer.subarray(0, offset)).digest('hex');
-          // Second, independent read: a consistent foreign object
-          // seen by every observation of one read must be exposed
-          // by a fresh open + re-read that disagrees on identity
-          // or bytes. If the second pass cannot reproduce the
-          // first, the inspection is refused.
-          let second: string | null = null;
-          try {
-            const again = fs.lstatSync(join(rootPath, normalized));
-            let againReal: string;
-            try {
-              againReal = fs.realpathSync(join(rootPath, normalized));
-            } catch {
-              return `unstable:${rel}`;
-            }
-            if (
-              againReal.replace(/\\/g, '/').replace(/\/$/, '') !==
-                real.replace(/\\/g, '/').replace(/\/$/, '') ||
-              !again.isFile() ||
-              idKey(again) !== idKey(preOpen) ||
-              JSON.stringify(parentIdentities(rootPath)) !== JSON.stringify(preParents)
-            ) {
-              return `unstable:${rel}`;
-            }
-            for (const entry of parentFds) {
-              const held = fs.fstatSync(entry.fd);
-              if (!held.isDirectory() || `${String(held.dev)}:${String(held.ino)}` !== entry.key) {
-                return `unstable:${rel}`;
-              }
-            }
-            const fd2 = openLeaf();
-            try {
-              const st2 = fs.fstatSync(fd2);
-              if (idKey(st2) !== idKey(preOpen)) {
-                return `unstable:${rel}`;
-              }
-              const buf2 = Buffer.alloc(st2.size);
-              let off2 = 0;
-              while (off2 < st2.size) {
-                const n2 = fs.readSync(fd2, buf2, off2, st2.size - off2, off2);
-                if (n2 <= 0) {
-                  break;
-                }
-                off2 += n2;
-              }
-              if (off2 !== st2.size) {
-                return `unstable:${rel}`;
-              }
-              second = createHash('sha256').update(buf2.subarray(0, off2)).digest('hex');
-            } finally {
-              fs.closeSync(fd2);
-            }
-          } catch {
-            return `unstable:${rel}`;
-          }
-          if (second !== digest) {
-            return `unstable:${rel}`;
-          }
-          return digest;
-        } finally {
-          fs.closeSync(fd);
+        } catch {
+          return `unstable:${rel}`;
         }
-      } catch {
-        return `unreadable:${rel}`;
+        const digest = createHash('sha256').update(buffer.subarray(0, offset)).digest('hex');
+        // Second, independent read: a consistent foreign object
+        // seen by every observation of one read must be exposed
+        // by a fresh open + re-read that disagrees on identity
+        // or bytes. If the second pass cannot reproduce the
+        // first, the inspection is refused.
+        let second: string | null = null;
+        try {
+          const again = fs.lstatSync(join(rootPath, normalized));
+          let againReal: string;
+          try {
+            againReal = fs.realpathSync(join(rootPath, normalized));
+          } catch {
+            return `unstable:${rel}`;
+          }
+          if (
+            againReal.replace(/\\/g, '/').replace(/\/$/, '') !==
+              real.replace(/\\/g, '/').replace(/\/$/, '') ||
+            !again.isFile() ||
+            idKey(again) !== idKey(preOpen) ||
+            JSON.stringify(parentIdentities(rootPath)) !== JSON.stringify(preParents)
+          ) {
+            return `unstable:${rel}`;
+          }
+          for (const entry of parentFds) {
+            const held = fs.fstatSync(entry.fd);
+            if (!held.isDirectory() || `${String(held.dev)}:${String(held.ino)}` !== entry.key) {
+              return `unstable:${rel}`;
+            }
+          }
+          const fd2 = openLeaf();
+          try {
+            const st2 = fs.fstatSync(fd2);
+            if (idKey(st2) !== idKey(preOpen)) {
+              return `unstable:${rel}`;
+            }
+            const buf2 = Buffer.alloc(st2.size);
+            let off2 = 0;
+            while (off2 < st2.size) {
+              const n2 = fs.readSync(fd2, buf2, off2, st2.size - off2, off2);
+              if (n2 <= 0) {
+                break;
+              }
+              off2 += n2;
+            }
+            if (off2 !== st2.size) {
+              return `unstable:${rel}`;
+            }
+            second = createHash('sha256').update(buf2.subarray(0, off2)).digest('hex');
+          } finally {
+            fs.closeSync(fd2);
+          }
+        } catch {
+          return `unstable:${rel}`;
+        }
+        if (second !== digest) {
+          return `unstable:${rel}`;
+        }
+        return digest;
       } finally {
-        /* only the file descriptor; parent/root closed by outer finally */
+        fs.closeSync(fd);
       }
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOTSUP') {
+        return `unsupported:${rel}`;
+      }
       return `unreadable:${rel}`;
     } finally {
       for (const entry of parentFds) {

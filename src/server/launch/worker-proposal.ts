@@ -70,9 +70,8 @@ export interface WorkerProposalInput {
   /**
    * Inner idempotency receipt to finalize INSIDE this transaction
    * (review 3e7a9c14 finding 2): after submission and settlement,
-   * the pending placeholder for this key is replaced with the
-   * proposal result and the update count is checked, so a crash
-   * can never leave a committed proposal with a pending receipt.
+   * match the pending key, resource and intent before publishing a result.
+   * A crash cannot leave a committed proposal with a pending receipt.
    */
   innerReceiptKey?: string;
   /** Persisted with the finalized inner receipt (see above). */
@@ -99,15 +98,18 @@ export function materializeWorkerProposal(
     if (input.innerReceiptKey === undefined) {
       return;
     }
-    const stored =
-      input.innerClaimBinding !== undefined
-        ? { ...result, claimBinding: input.innerClaimBinding }
-        : result;
+    const binding = input.innerClaimBinding;
+    if (typeof binding?.intentHash !== 'string' || !binding.intentHash) {
+      throw new RunError(409, 'worker proposal receipt has no bound intent');
+    }
+    const stored = { ...result, claimBinding: binding };
     const outcome = app
       .statement(
-        "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
+        `UPDATE idempotency_keys SET result = ?
+       WHERE key = ? AND result = '__idempotency_pending__'
+         AND resource_type = 'run.worker.proposal' AND intent_hash = ?`,
       )
-      .run(JSON.stringify(stored), input.innerReceiptKey);
+      .run(JSON.stringify(stored), input.innerReceiptKey, binding.intentHash);
     if (outcome.changes !== 1) {
       throw new RunError(
         409,
@@ -191,7 +193,7 @@ export function materializeWorkerProposal(
     (frozenChanges.length > 0 && (workerOutput.changes?.length ?? 0) === 0) ||
     // Complete canonical change-set equality (multiset): omitted or
     // duplicate-masked changes are refused; reordered complete sets pass.
-    (() => {
+    ((): boolean => {
       const key = (c: { operation: string; path: string; destination?: string | null }): string =>
         JSON.stringify([c.operation, c.path, c.destination ?? null]);
       const remaining = new Map<string, number>();
@@ -247,7 +249,7 @@ export function materializeWorkerProposal(
         `service-owned evidence for run ${String(input.runId)} read no inspected files`,
       );
     }
-    return withWriteTransaction(app, () => {
+    return withWriteTransaction(app, (): ReturnType<typeof submitRunProposal> => {
       const result = submitRunProposal(
         app,
         input.runId,
@@ -330,7 +332,7 @@ export function materializeWorkerProposal(
   // nests inside this transaction and rechecks command
   // completion). A failure after the first intent leaves no
   // orphan intents blocking the reservation.
-  return withWriteTransaction(app, () => {
+  return withWriteTransaction(app, (): ReturnType<typeof submitRunProposal> => {
     const operationIds: string[] = [];
     for (const change of uniqueChanges) {
       const kind = KIND_BY_OPERATION[change.operation];

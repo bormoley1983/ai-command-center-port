@@ -13,13 +13,7 @@ import { describe, expect, it } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
-import {
-  serviceEvidenceFor,
-  setFdRelativeForcedForTests,
-  type InspectFs,
-} from '../../src/server/routes/runs.js';
-import { afterEach } from 'vitest';
-afterEach(() => setFdRelativeForcedForTests(false));
+import { serviceEvidenceFor, type InspectFs } from '../../src/server/routes/runs.js';
 
 function seed(): AppDatabase {
   const app = openDatabase({ path: ':memory:' });
@@ -180,36 +174,38 @@ function fakeFs(state: {
       }
       return p;
     }) as unknown as InspectFs['realpathSync'],
+    // The injected tree models descriptor-relative Linux lookups on every host.
+    platform: 'linux',
+    constants: {
+      O_RDONLY: 0,
+      O_NOFOLLOW: 131072,
+      O_DIRECTORY: 65536,
+      O_NONBLOCK: 2048,
+    } as InspectFs['constants'],
     openSync: ((raw: string) => {
-      const p = raw.replace(/\\/g, '/').replace(/\/+$/, '');
-      if (p.startsWith('/proc/self/fd/')) {
-        if (state.fdRelativeThrows) {
-          const err = new Error('EINVAL fd-relative open') as NodeJS.ErrnoException;
-          err.code = 'EINVAL';
-          throw err;
+      let p = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+      const relative = p.startsWith('/proc/self/fd/');
+      if (relative) {
+        const [anchor, leaf, ...extra] = p.slice('/proc/self/fd/'.length).split('/');
+        const dir = fdStats.get(Number(anchor));
+        if (!dir?.isDirectory() || extra.length || !leaf) {
+          throw new Error('invalid anchor');
         }
-        const parts = p.slice('/proc/self/fd/'.length).split('/');
-        if (state.fileOpenThrows && parts.length > 1) {
-          throw new Error('file open failure');
-        }
-        const anchorStat = fdStats.get(Number(parts[0]));
-        const fd = nextFd++;
-        if (
-          anchorStat !== undefined &&
-          anchorStat.isDirectory() &&
-          (anchorStat.ino === state.subIno || anchorStat.ino === state.rootIno)
-        ) {
-          fdStats.set(fd, stat(state.fileIno, 5));
+        if (dir.ino === state.rootIno && (leaf === 'sub' || leaf === 'top.txt')) {
+          p = '/root/' + leaf;
+        } else if (dir.ino === state.subIno && leaf === 'data.txt') {
+          p = '/root/sub/' + leaf;
         } else {
-          fdStats.set(fd, stat(88, 8));
-          foreignLeafFds.add(fd);
+          throw new Error('unexpected descriptor or basename');
         }
-        if (state.counter) {
-          state.counter.opens += 1;
+        if (state.fdRelativeThrows && leaf !== 'sub') {
+          throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
         }
-        return fd;
       }
       const isRoot = p === '/root';
+      if (!relative && !isRoot) {
+        throw new Error('unexpected absolute descendant');
+      }
       const isSub = p === '/root/sub';
       const isDir = isRoot || isSub;
       if (state.parentOpenThrows && isSub) {
@@ -223,17 +219,6 @@ function fakeFs(state: {
       }
       if (state.restoreBetweenReads && !isDir && fileOpens >= 2) {
         swappedMidRead = false;
-      }
-      if (!isDir && state.foreignLeafStable) {
-        fileOpens += 1;
-        const fd = nextFd++;
-        fdStats.set(fd, stat(88, 8));
-        foreignLeafFds.add(fd);
-        if (state.counter) {
-          state.counter.opens += 1;
-          state.counter.foreignOpens = (state.counter.foreignOpens ?? 0) + 1;
-        }
-        return fd;
       }
       if (!isDir) {
         fileOpens += 1;
@@ -949,9 +934,54 @@ describe('serviceEvidenceFor fs injection', () => {
   });
 });
 
+describe('contained traversal flags', () => {
+  it('rejects a parent replaced after the snapshot even when the filename still resolves', () => {
+    const calls: string[] = [];
+    const fs = fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 });
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      {
+        ...fs,
+        platform: 'linux',
+        openSync: ((name: string, flags: number) => {
+          calls.push(name);
+          if (name.endsWith('/sub') && (flags & 131072) !== 0) {
+            throw new Error('link refused');
+          }
+          return fs.openSync(name, flags);
+        }) as InspectFs['openSync'],
+      },
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(calls).toEqual(['/root', '/proc/self/fd/42/sub']);
+    expect(ev?.findings).toEqual([]);
+  });
+  it('uses numeric no-follow flags at every open and the live parent at each depth', () => {
+    const fs = fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 });
+    // Record handle acquisition and both independent leaf opens.
+    const calls: [string, number][] = [];
+    const checked = {
+      ...fs,
+      openSync: ((path: string, flags: number) => {
+        calls.push([path.replace(/\\/g, '/'), flags]);
+        return fs.openSync(path, flags);
+      }) as InspectFs['openSync'],
+    };
+    const result = serviceEvidenceFor(seed(), 1, checked, '1:1');
+    expect(calls.slice(0, 4)).toEqual([
+      ['/root', 65536 | 131072],
+      ['/proc/self/fd/42/sub', 65536 | 131072],
+      ['/proc/self/fd/43/data.txt', 131072 | 2048],
+      ['/proc/self/fd/43/data.txt', 131072 | 2048],
+    ]);
+    expect(result?.contentOk).toBe(true);
+  });
+});
+
 describe('fd-relative containment at open (review c4d8f1a2 finding 3)', () => {
   it('opens through the held parent descriptor when the pathname leaf is stably foreign', () => {
-    setFdRelativeForcedForTests(true);
     const counter = { opens: 0, reads: 0, foreignOpens: 0 };
     const ev = serviceEvidenceFor(
       seed(),
@@ -962,11 +992,11 @@ describe('fd-relative containment at open (review c4d8f1a2 finding 3)', () => {
     expect(ev?.contentOk).toBe(false);
     expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
     expect(counter.foreignOpens).toBe(0);
-    expect(JSON.stringify(ev?.findings ?? [])).not.toContain('FOREIGN');
+    expect(counter.reads).toBe(0);
+    expect(ev?.findings).toEqual([]);
   });
 
   it('refuses unsupported fd-relative opens instead of falling back to pathname', () => {
-    setFdRelativeForcedForTests(true);
     const ev = serviceEvidenceFor(
       seed(),
       1,

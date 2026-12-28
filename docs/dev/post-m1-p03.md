@@ -4,6 +4,39 @@ Base: fresh develop (3b7f7458c64ae76b9b5098c939edbc0f35f36bdd). P02 Manual/YOLO
 launchMode and the launch transaction are the foundation; P03 connects
 approval to worker execution without a second lifecycle.
 
+## Resume containment and receipt recovery (9a1c4e77)
+
+Remediation for 9a1c4e77-2b6d-4f03-8c5a-d1e9b7f02c64 on 1f52ad0. Independent review pending.
+
+Resume verifies the opened workspace root against its reservation. Each parent
+and both opens of the leaf resolve a single component from a held directory.
+Linux uses `/proc/self/fd` with numeric read-only and no-follow flags and
+`O_DIRECTORY` for directories. macOS uses native `openat` with the same
+restrictions. Windows uses `NtOpenFile` with `RootDirectory`, rejects reparse
+points and transfers the handle to Node via libuv. A missing required
+primitive or anchor stops inspection before worker dispatch. This read-only
+adapter uses the existing Koffi dependency and grants no mutation authority.
+The ADR 0014 workspace apply gates still govern writes. This supersedes the
+historical traversal limitations in the attempt notes below.
+
+The pending inner receipt must match the key, resource type and intent hash.
+Submission, reservation settlement and finalization share a transaction.
+Failure cleanup releases only the matching pending claim. Tests cover drift,
+aborted and ignored updates, rollback after the first intent and replay after
+an outer receipt failure across database reopen.
+
+Windows verification: clean `npm ci`, format check, lint, typecheck, build and
+distribution smoke passed. The ten targeted files passed (399 passed, 3 skipped).
+`npm run test:coverage` and `npm run coverage:check` passed with 4172 passed,
+42 skipped, 96.92% lines and 93.21% branches. All 226 production modules met
+the 90% gates. The P03 browser job passed 21 cases across Chromium, Firefox
+and WebKit using the fake provider. The Windows run exercised native handles.
+Linux and macOS native traversal await the OS matrix in CI.
+
+Regression tests: `tests/unit/inspection-open.test.ts`,
+`tests/unit/service-evidence-fs.test.ts` and
+`tests/integration/release-proceed-routes.test.ts`.
+
 ## Inventory (service-owned transition drivers)
 
 - `src/server/launch/store.ts` — launch mode/revision, task-launch
@@ -556,11 +589,8 @@ resume_step_key` is written atomically with the prompt;
   a pending receipt, and the stored result keeps its claimBinding
   so generation-bound replay still verifies. Resume additionally
   re-validates evidence addressing the frozen plan BEFORE any
-  provider I/O. On POSIX, component-wise traversal now opens every
-  parent component and the leaf through the deepest held parent
-  descriptor (root open via O_NOFOLLOW), so no pathname open
-  remains in the evidence path; the Windows-only residual is
-  unchanged.
+  provider I/O. Earlier pathname and platform limitations below are
+  historical. The review 3e7a9c14 corrections above supersede them.
 - Worker execution (attempt 33, review c4d8f1a2): `executeWorkerStep`
   enforces the frozen launch route — settings-revision drift after
   approval holds with zero fetches, and local-only launches dispatch

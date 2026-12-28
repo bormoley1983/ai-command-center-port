@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import {
   closeSync,
+  constants,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -43,6 +44,7 @@ import { saveProviderSettings } from '../../src/server/provider/settings.js';
 /** InspectFs wrapper counting file opens/reads (spy on inspection). */
 function countingFs(counter: { opens: number; reads: number }): InspectFs {
   return {
+    constants,
     lstatSync,
     realpathSync,
     fstatSync,
@@ -63,8 +65,8 @@ import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
 
 const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
 
-function seed(mode: 'manual' | 'yolo'): { app: AppDatabase; runId: number } {
-  const app = openDatabase({ path: ':memory:' });
+function seed(mode: 'manual' | 'yolo', path = ':memory:'): { app: AppDatabase; runId: number } {
+  const app = openDatabase({ path });
   runMigrations(app, allMigrations);
   const now = '2026-12-26T00:00:00.000Z';
   // Real workspace so declared read scopes resolve to content;
@@ -154,7 +156,10 @@ async function authedServer(
     const m = mapErrorToEnvelope(error);
     return sendError(reply, m.statusCode, m.code, m.message, m.retryable);
   });
-  await createAccount(app, { username: 'owner', credential: await hashPassword('horse', FLOOR) });
+  const reopened = app.statement('SELECT 1 FROM accounts LIMIT 1').get() !== undefined;
+  if (!reopened) {
+    await createAccount(app, { username: 'owner', credential: await hashPassword('horse', FLOOR) });
+  }
   await server.register(authRoutes, {
     db: app,
     rateLimiter: new LoginRateLimiter(),
@@ -209,17 +214,19 @@ async function authedServer(
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
   }) as never;
-  saveProviderSettings(
-    app,
-    {
-      endpoint: 'http://127.0.0.1:1',
-      defaultModel: 'fake-local',
-      models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
-      roleOverrides: {},
-      reviewerAlternatives: [],
-    },
-    0,
-  );
+  if (!reopened) {
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'http://127.0.0.1:1',
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+    );
+  }
   await server.register(runRoutes, {
     db: app,
     ...(withProviderDeps ? { providerDeps: { fetchImpl: workerFetch } } : {}),
@@ -2535,7 +2542,6 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: body,
     });
-    console.log('RETRY PAYLOAD', JSON.stringify(retry.payload));
     expect(retry.statusCode).toBe(200);
     expect(retry.json()).toMatchObject({ duplicate: true });
     // Caller-authored worker output is rejected on release-bound work.
@@ -3951,6 +3957,215 @@ describe('P03 next-action / proceed / release-claim routes', () => {
 });
 
 describe('P03 F4 live-identity and complete-change-set evidence (review 3e7a9c14)', () => {
+  it('rejects a restored parent when every file sample observes the same outside identity, before any read or worker I/O', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-restored-'));
+    const { app } = seed('manual');
+    const sub = join(dir, 'sub');
+    const moved = join(dir, 'held');
+    const foreign = join(dir, 'other');
+    mkdirSync(sub);
+    mkdirSync(foreign);
+    writeFileSync(join(sub, 'data.txt'), 'approved');
+    writeFileSync(join(foreign, 'data.txt'), 'outside!');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app
+      .statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1')
+      .run('["sub/data.txt"]');
+    const counter = { opens: 0, reads: 0 };
+    const base = countingFs(counter);
+    let swaps = 0;
+    const { server, headers } = await authedServer(app, undefined, {
+      ...base,
+      constants,
+      lstatSync: ((p: string) => {
+        if (p !== join(sub, 'data.txt')) {
+          return lstatSync(p);
+        }
+        renameSync(sub, moved);
+        renameSync(foreign, sub);
+        try {
+          swaps++;
+          return lstatSync(p);
+        } finally {
+          renameSync(sub, foreign);
+          renameSync(moved, sub);
+        }
+      }) as InspectFs['lstatSync'],
+    });
+    try {
+      await proceedReleased(app, server, headers);
+      workerFetchCalls = 0;
+      expect((await resumeWith(app, server, headers)).statusCode).toBe(409);
+      expect(swaps).toBeGreaterThan(2);
+      expect(counter.reads).toBe(0);
+      expect(workerFetchCalls).toBe(0);
+      expect(app.statement('SELECT COUNT(*) AS n FROM proposals').get()).toEqual({ n: 0 });
+      expect(app.statement('SELECT COUNT(*) AS n FROM operations').get()).toEqual({ n: 0 });
+    } finally {
+      await server.close();
+      app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it('holds when the intermediate fd-relative open is unavailable, without reading or dispatching', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-unsupported-'));
+    const { app } = seed('manual');
+    mkdirSync(join(dir, 'sub'));
+    writeFileSync(join(dir, 'sub', 'data.txt'), 'approved');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app
+      .statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1')
+      .run('["sub/data.txt"]');
+    const counter = { opens: 0, reads: 0 };
+    const base = countingFs(counter);
+    const attempted: string[] = [];
+    const { server, headers } = await authedServer(app, undefined, {
+      ...base,
+      platform: 'linux',
+      constants: {
+        O_RDONLY: 0,
+        O_DIRECTORY: 65536,
+        O_NOFOLLOW: 131072,
+        O_NONBLOCK: 2048,
+      } as typeof import('node:fs').constants,
+      openSync: ((path: string) => {
+        attempted.push(path);
+        if (path.startsWith('/proc/self/fd/')) {
+          throw Object.assign(new Error('unavailable'), { code: 'ENOENT' });
+        }
+        return openSync(path, 'r');
+      }) as InspectFs['openSync'],
+    });
+    try {
+      await proceedReleased(app, server, headers);
+      workerFetchCalls = 0;
+      expect((await resumeWith(app, server, headers)).statusCode).toBe(409);
+      expect(attempted).toEqual([dir, expect.stringMatching(/^\/proc\/self\/fd\/\d+\/sub$/)]);
+      expect(counter.reads).toBe(0);
+      expect(workerFetchCalls).toBe(0);
+      expect(app.statement('SELECT COUNT(*) AS n FROM proposals').get()).toEqual({ n: 0 });
+      expect(app.statement('SELECT COUNT(*) AS n FROM operations').get()).toEqual({ n: 0 });
+    } finally {
+      await server.close();
+      app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it.each(['abort', 'ignore', 'first intent', 'outer receipt'])(
+    'recovers a write after %s without orphan operations or repeat submission',
+    async (fault) => {
+      const dir = mkdtempSync(join(tmpdir(), 'p03-inner-'));
+      const dbPath = join(dir, 'recovery.sqlite');
+      let { app } = seed('manual', dbPath);
+      await seedTwoChangePlan(app, dir);
+      let { server, headers } = await authedServer(app);
+      try {
+        await proceedReleased(app, server, headers);
+        const identity = liveIdentity(app);
+        const resume = () =>
+          server.inject({
+            method: 'POST',
+            url: '/api/v1/runs/1/worker/resume-step',
+            headers: headers(),
+            payload: identity,
+          });
+        const outer = fault === 'outer receipt';
+        const faultPoint =
+          fault === 'first intent'
+            ? 'BEFORE INSERT ON operation_paths'
+            : "BEFORE UPDATE OF result ON idempotency_keys WHEN OLD.resource_type = '" +
+              (outer ? 'run.worker.resume-step' : 'run.worker.proposal') +
+              "'";
+        app.exec(
+          'CREATE TRIGGER fail_apply ' +
+            faultPoint +
+            ' BEGIN SELECT ' +
+            (fault === 'ignore' ? 'RAISE(IGNORE)' : "RAISE(ABORT, 'forced')") +
+            '; END',
+        );
+        workerFetchCalls = 0;
+        const failed = await resume();
+        expect(failed.statusCode).toBeGreaterThanOrEqual(400);
+        await server.close();
+        app.close();
+        app = openDatabase({ path: dbPath });
+        ({ server, headers } = await authedServer(app));
+        app.exec('DROP TRIGGER fail_apply');
+        for (const table of ['operations', 'operation_paths', 'proposals', 'proposal_operations']) {
+          expect(app.statement('SELECT COUNT(*) AS n FROM ' + table).get()).toEqual({
+            n: outer ? (table === 'proposals' ? 1 : 2) : 0,
+          });
+        }
+        if (!outer) {
+          expect(liveIdentity(app)).toEqual(identity);
+        }
+        const retry = await resume();
+        expect(retry.statusCode).toBe(200);
+        expect(retry.json().duplicate).toBe(outer);
+        expect((await resume()).json().duplicate).toBe(true);
+        expect(workerFetchCalls).toBe(outer ? 1 : 2);
+        expect(app.statement('SELECT COUNT(*) AS n FROM proposals').get()).toEqual({ n: 1 });
+        expect(app.statement('SELECT COUNT(*) AS n FROM operations').get()).toEqual({ n: 2 });
+      } finally {
+        await server.close();
+        app.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+  it.each(['abort', 'ignore'])(
+    'rolls back analysis and reservation when receipt update uses %s',
+    async (fault) => {
+      const { app } = seed('manual');
+      const { server, headers } = await authedServer(app);
+      try {
+        await proceedReleased(app, server, headers);
+        const before = liveIdentity(app);
+        app.exec(
+          "CREATE TRIGGER interrupt_claim BEFORE UPDATE OF result ON idempotency_keys WHEN OLD.resource_type='run.worker.proposal' BEGIN SELECT " +
+            (fault === 'ignore' ? 'RAISE(IGNORE)' : "RAISE(ABORT, 'failure')") +
+            '; END',
+        );
+        expect((await resumeWith(app, server, headers)).statusCode).toBeGreaterThanOrEqual(400);
+        expect(app.statement('SELECT COUNT(*) AS n FROM proposals').get()).toEqual({ n: 0 });
+        expect(liveIdentity(app)).toEqual(before);
+        app.exec('DROP TRIGGER interrupt_claim');
+        expect((await resumeWith(app, server, headers)).statusCode).toBe(200);
+        expect(app.statement('SELECT COUNT(*) AS n FROM proposals').get()).toEqual({ n: 1 });
+      } finally {
+        await server.close();
+        app.close();
+      }
+    },
+  );
+  it.each(['intent_hash', 'resource_type'])(
+    'refuses a replaced pending proposal %s and leaves the replacement alone',
+    async (column) => {
+      const { app } = seed('manual');
+      const { server, headers } = await authedServer(app);
+      await proceedReleased(app, server, headers);
+      const key = 'worker-resume-proposal-1-1-1-0';
+      app
+        .statement(
+          "CREATE TRIGGER replace_claim AFTER INSERT ON idempotency_keys WHEN NEW.resource_type='run.worker.proposal' BEGIN UPDATE idempotency_keys SET " +
+            column +
+            " = 'foreign' WHERE key = NEW.key; END",
+        )
+        .run();
+      try {
+        const refused = await resumeWith(app, server, headers);
+        expect(refused.statusCode).toBe(409);
+        expect(app.statement('SELECT result FROM idempotency_keys WHERE key = ?').get(key)).toEqual(
+          { result: '__idempotency_pending__' },
+        );
+        expect(app.statement('SELECT COUNT(*) AS n FROM proposals').get()).toEqual({ n: 0 });
+        expect(liveIdentity(app).releaseId).toBe(1);
+      } finally {
+        await server.close();
+        app.close();
+      }
+    },
+  );
   function workerReply(changes: unknown[]): Response {
     return new Response(
       JSON.stringify({
@@ -4211,6 +4426,9 @@ describe('P03 F4 live-identity and complete-change-set evidence (review 3e7a9c14
             )
             .get(),
         ).toEqual({ n: 0 });
+        expect(app.statement('SELECT COUNT(*) AS n FROM operations WHERE run_id=1').get()).toEqual({
+          n: 0,
+        });
         await server.close();
         app.close();
         rmSync(dir, { recursive: true, force: true });
@@ -4252,6 +4470,47 @@ describe('P03 F4 live-identity and complete-change-set evidence (review 3e7a9c14
     }
   });
 
+  it.each([false, true])(
+    'dispatches the approved local role only at the frozen settings revision (drift=%s)',
+    async (drift) => {
+      const { app } = seed('manual');
+      const { server, headers } = await authedServer(app);
+      try {
+        app
+          .statement('UPDATE task_launches SET frozen_request_json = ? WHERE id = 1')
+          .run(JSON.stringify({ localOnly: true, settingsRevision: 1, workerModel: 'fake-local' }));
+        await proceedReleased(app, server, headers);
+        if (drift) {
+          saveProviderSettings(
+            app,
+            {
+              endpoint: 'http://127.0.0.1:2',
+              defaultModel: 'other-local',
+              models: [
+                { alias: 'other-local', classification: 'local', operatorConfirmedLocal: true },
+              ],
+              roleOverrides: {},
+              reviewerAlternatives: [],
+            },
+            1,
+          );
+        }
+        workerFetchCalls = 0;
+        const retry = await resumeWith(app, server, headers);
+        expect(retry.statusCode).toBe(drift ? 409 : 200);
+        expect(workerFetchCalls).toBe(drift ? 0 : 1);
+        expect(app.statement('SELECT COUNT(*) AS n FROM proposals').get()).toEqual({
+          n: drift ? 0 : 1,
+        });
+        if (drift) {
+          expect(liveIdentity(app).releaseId).toBe(1);
+        }
+      } finally {
+        await server.close();
+        app.close();
+      }
+    },
+  );
   it('local-only frozen launch denies a cloud worker route before any fetch (review 3e7a9c14 finding 1)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'p03-localonly-'));
     const { app } = seed('manual');
