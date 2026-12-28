@@ -145,6 +145,29 @@ it('uses openat on Darwin and refuses unsupported platforms without a pathname r
   expect(() => inspectionOpener({ platform: 'linux', openSync })(5, 'a', false)).toThrow();
 });
 
+it.skipIf(process.platform !== 'darwin')(
+  'opens real directories and files through Darwin openat (diagnostic: surfaces the native error)',
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-darwin-openat-'));
+    try {
+      mkdirSync(join(dir, 'sub'));
+      writeFileSync(join(dir, 'sub', 'data.txt'), 'hello');
+      const open = inspectionOpener({ openSync });
+      const rootFd = open(undefined, dir, true);
+      expect(() => fstatSync(rootFd).isDirectory()).not.toThrow();
+      const subFd = open(rootFd, 'sub', true);
+      expect(fstatSync(subFd).isDirectory()).toBe(true);
+      const fileFd = open(subFd, 'data.txt', false);
+      expect(fstatSync(fileFd).isFile()).toBe(true);
+      closeSync(fileFd);
+      closeSync(subFd);
+      closeSync(rootFd);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 it('refuses procfs failures and malformed components without opening the original path', () => {
   const c = { O_NOFOLLOW: 1, O_DIRECTORY: 2, O_RDONLY: 0, O_NONBLOCK: 4 } as typeof constants;
   for (const code of ['ENOENT', 'ELOOP']) {
