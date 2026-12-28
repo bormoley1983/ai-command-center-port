@@ -111,7 +111,6 @@ it.skipIf(process.platform === 'darwin')(
         openSync,
       });
       expect(() => open(5, 'sub', true)).toThrow(/Unsupported/);
-      expect(load).toHaveBeenCalledWith(null);
       expect(load).toHaveBeenCalledWith('/usr/lib/libSystem.B.dylib');
       expect(load).toHaveBeenCalledWith('libSystem.dylib');
     } finally {

@@ -25,13 +25,13 @@ const native = (): typeof import('koffi') => createRequire(import.meta.url)('kof
 type OpenAt = (parent: number, name: string, flags: number, mode: number) => number;
 let macOpen: OpenAt | undefined;
 function macOpenAt(): OpenAt {
-  // Bind once. Node's own image links libSystem, so `null` (the
-  // process image) is the most portable handle; fall back to the
-  // absolute and bare library names. A missing primitive on every
-  // candidate must never select an absolute-path retry.
+  // Bind once via the absolute then bare library names (the
+  // process-image `null` handle proved flaky on macOS runners).
+  // A missing primitive on every candidate must never select an
+  // absolute-path retry.
   const k = native();
   let lastError: unknown;
-  for (const target of [null, '/usr/lib/libSystem.B.dylib', 'libSystem.dylib'] as const) {
+  for (const target of ['/usr/lib/libSystem.B.dylib', 'libSystem.dylib'] as const) {
     try {
       macOpen = k.load(target).func('int openat(int, str, int, uint32)') as OpenAt;
       return macOpen;
