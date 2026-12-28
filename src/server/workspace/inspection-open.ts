@@ -25,11 +25,21 @@ const native = (): typeof import('koffi') => createRequire(import.meta.url)('kof
 type OpenAt = (parent: number, name: string, flags: number, mode: number) => number;
 let macOpen: OpenAt | undefined;
 function macOpenAt(): OpenAt {
-  // Bind once. A missing native primitive must never select an absolute-path retry.
-  macOpen ??= native()
-    .load('/usr/lib/libSystem.B.dylib')
-    .func('int openat(int, str, int, uint32)') as OpenAt;
-  return macOpen;
+  // Bind once. Node's own image links libSystem, so `null` (the
+  // process image) is the most portable handle; fall back to the
+  // absolute and bare library names. A missing primitive on every
+  // candidate must never select an absolute-path retry.
+  const k = native();
+  let lastError: unknown;
+  for (const target of [null, '/usr/lib/libSystem.B.dylib', 'libSystem.dylib'] as const) {
+    try {
+      macOpen = k.load(target).func('int openat(int, str, int, uint32)') as OpenAt;
+      return macOpen;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
 }
 
 // Use libuv's public conversion functions so the fd is owned by the same

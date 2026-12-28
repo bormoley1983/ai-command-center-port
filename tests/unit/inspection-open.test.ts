@@ -101,7 +101,7 @@ it.skipIf(process.platform === 'darwin')(
   'loads only the Darwin system library for openat and refuses when the native symbol is absent',
   () => {
     const ffi = createRequire(import.meta.url)('koffi') as typeof import('koffi');
-    const load = vi.spyOn(ffi, 'load').mockImplementationOnce(() => {
+    const load = vi.spyOn(ffi, 'load').mockImplementation(() => {
       throw new Error('missing libc');
     });
     try {
@@ -111,7 +111,9 @@ it.skipIf(process.platform === 'darwin')(
         openSync,
       });
       expect(() => open(5, 'sub', true)).toThrow(/Unsupported/);
+      expect(load).toHaveBeenCalledWith(null);
       expect(load).toHaveBeenCalledWith('/usr/lib/libSystem.B.dylib');
+      expect(load).toHaveBeenCalledWith('libSystem.dylib');
     } finally {
       load.mockRestore();
     }
