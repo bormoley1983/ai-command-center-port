@@ -521,6 +521,14 @@ resume_step_key` is written atomically with the prompt;
   returns non-review output. A verified review with a provider
   returning a valid review response remains the F5/P04 path, not
   P03 evidence.
+  CORRECTION (attempt 31, review 2d6e1b4a): the valid reviewer
+  path is now demonstrated through ordinary controls: the
+  'valid independent reviewer approves a P03-produced proposal
+  through /review' e2e uses the fake provider (reviewer-routed
+  response) after Proceed + Resume and asserts completed +
+  applied, a completed invocation linked to the exact proposal
+  id/digest, and the transition to Awaiting acceptance. The
+  fail-closed case below is retained alongside it.
   CORRECTION (attempt 30, review 7f9b7c30): the attempt-29
   fail-closed e2e asserted only `invocation.state`, which does not
   exist on the response — undefined passed vacuously. The e2e now
@@ -530,6 +538,24 @@ resume_step_key` is written atomically with the prompt;
   proposal digest) is demonstrated at the dispatch level in
   tests/integration/review-dispatch.test.ts; P03's ordinary-control
   e2e demonstrates fail-closed dispatch only.
+- Evidence binding (attempt 31): `contentDigests` stays parallel
+  to `inspectedPaths` (directory identity markers included) so
+  findings pair by position without compaction shifts. Evidence
+  must address the frozen plan: every declared check file and
+  every non-create write source path must be covered by a
+  finding — auto-paired hashes for unrelated readable files
+  return 409 with zero proposals/intents. FS inspection refuses
+  symlinked intermediate components and canonical-path drift
+  before opening, and compares each held parent descriptor
+  against its pre-open lstat snapshot.
+  Residual risk, stated plainly: Node has no handle-relative
+  open on Windows, so the final file open is still pathname-
+  based. A foreign object consistently visible to every
+  observation (first and second read, parent and root) with
+  identical dev/ino/size is indistinguishable by any pathname
+  API; the double-read + held-descriptor re-verification
+  catches replacements between samples, not a replacement
+  installed before the first sample and never reverted.
 - Evidence binding (attempt 30): evidence is bound to the
   reservation's frozen revision, release, and step end-to-end
   (fresh + historical intents carry releaseId/stepId;

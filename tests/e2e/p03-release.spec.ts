@@ -77,9 +77,12 @@ test.beforeEach(async () => {
 
 // The fake's response is fixed at startup (beforeEach runs before
 // the test body), so plan-variant tests replace it before launch.
-async function replaceFake(responseText: string): Promise<void> {
+async function replaceFake(
+  responseText: string,
+  extra: Parameters<typeof startLitellmFake>[0] = {},
+): Promise<void> {
   await fake.close();
-  fake = await startLitellmFake({ responseText });
+  fake = await startLitellmFake({ responseText, ...extra });
 }
 
 function readOnlyPlanJson(goal: string): string {
@@ -384,6 +387,65 @@ test('read-only plan proposes from service-owned evidence and reaches Reviewing'
   await page.reload();
   await selectRunById(page, alias, runId);
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+    timeout: 15_000,
+  });
+});
+
+test('valid independent reviewer approves a P03-produced proposal through /review', async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await replaceFake(readOnlyPlanJson('P03 valid review plan'), {
+    responsesBySubstring: [
+      {
+        substring: 'READ-ONLY reviewer',
+        responseText: JSON.stringify({
+          schemaVersion: 1,
+          outcome: 'approved',
+          findings: [],
+          observedCheckIds: [],
+        }),
+      },
+    ],
+  });
+  await signIn(page);
+  const { runId, alias } = await launchAndApprove(page);
+  await page.getByTestId('proceed-approved-plan').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, { timeout: 15_000 });
+  await page.getByTestId('resume-worker-step').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, { timeout: 15_000 });
+  const proposalsBody = (await (
+    await page.request.get(`/api/v1/runs/${String(runId)}/proposals`, {
+      headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+    })
+  ).json()) as { proposals: { id: string; digest?: string }[] };
+  expect(proposalsBody.proposals).toHaveLength(1);
+  const proposalDigest = proposalsBody.proposals[0]!.digest;
+  const reviewRes = await page.request.post(`/api/v1/runs/${String(runId)}/review`, {
+    data: {},
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+  });
+  expect(reviewRes.ok(), await reviewRes.text()).toBeTruthy();
+  const reviewBody = (await reviewRes.json()) as {
+    status?: string;
+    applied?: boolean;
+    invocation?: {
+      status?: string;
+      proposalId?: string;
+      proposalDigest?: string;
+      verified?: boolean;
+    };
+  };
+  expect(reviewBody.status).toBe('completed');
+  expect(reviewBody.applied).toBe(true);
+  expect(reviewBody.invocation?.status).toBe('completed');
+  expect(reviewBody.invocation?.proposalId).toBe(proposalsBody.proposals[0]!.id);
+  if (proposalDigest !== undefined) {
+    expect(reviewBody.invocation?.proposalDigest).toBe(proposalDigest);
+  }
+  await page.reload();
+  await selectRunById(page, alias, runId);
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Awaiting acceptance/i, {
     timeout: 15_000,
   });
 });

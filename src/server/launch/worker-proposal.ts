@@ -127,6 +127,19 @@ export function materializeWorkerProposal(
   const frozenChanges = current.steps
     .filter((step) => (WRITE_KINDS as readonly string[]).includes(step.kind))
     .flatMap((step) => step.changes);
+  // Goal-addressing: service evidence must actually cover the
+  // frozen steps' declared check files (when any are declared)
+  // and, for write plans, every non-create source path. A bare
+  // set of auto-paired hashes for unrelated readable files must
+  // not mint a proposal or intents.
+  const checkFiles = current.steps.flatMap((step) => step.checkFiles ?? []);
+  const evidenceAddressesPlan = (evidence: NonNullable<typeof input.serviceEvidence>): boolean => {
+    const found = new Set((evidence.findings ?? []).map((f) => f.path));
+    if (checkFiles.some((path) => !found.has(path))) {
+      return false;
+    }
+    return frozenChanges.every((change) => change.operation === 'create' || found.has(change.path));
+  };
   if (frozenChanges.length === 0) {
     // Analysis-only work requires service-owned evidence gathered
     // by the server at resume time; absent evidence holds the step
@@ -148,7 +161,8 @@ export function materializeWorkerProposal(
       (input.serviceEvidence.findings?.length ?? 0) === 0 ||
       !input.serviceEvidence.findings!.every(
         (f) => Array.isArray(current.readScope) && current.readScope.includes(f.path),
-      )
+      ) ||
+      !evidenceAddressesPlan(input.serviceEvidence)
     ) {
       throw new RunError(
         409,
@@ -185,7 +199,8 @@ export function materializeWorkerProposal(
     (input.serviceEvidence.findings?.length ?? 0) === 0 ||
     !input.serviceEvidence.findings?.every(
       (f) => Array.isArray(current.readScope) && current.readScope.includes(f.path),
-    )
+    ) ||
+    !evidenceAddressesPlan(input.serviceEvidence)
   ) {
     throw new RunError(
       409,

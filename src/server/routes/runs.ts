@@ -609,6 +609,13 @@ export function serviceEvidenceFor(
     } catch {
       return `missing:${rel}`;
     }
+    // Unsupported traversal: a symlinked intermediate component
+    // resolves the file under a different canonical path than
+    // the authorized tree. Refuse before opening anything.
+    const expectedReal = join(rootPath, normalized).replace(/\\/g, '/').replace(/\/$/, '');
+    if (real.replace(/\\/g, '/').replace(/\/$/, '') !== expectedReal) {
+      return `unstable:${rel}`;
+    }
     // Pre-open re-verification: the root re-sample and file
     // lstat above are separated by the parent walk and
     // realpath resolution, during which a replacement could
@@ -685,12 +692,22 @@ export function serviceEvidenceFor(
         for (let depth = 0; depth < parts.length - 1; depth += 1) {
           const prefix = parts.slice(0, depth + 1).join('/');
           const snap = fs.lstatSync(join(rootPath, prefix));
+          if (snap.isSymbolicLink() || !snap.isDirectory()) {
+            return `unstable:${rel}`;
+          }
           const pfd = fs.openSync(join(rootPath, prefix), 'r');
           // Register the fd immediately: the outer finally closes
           // every registered fd exactly once even if fstat throws.
           parentFds.push({ fd: pfd, key: `${String(snap.dev)}:${String(snap.ino)}` });
           const pstat = fs.fstatSync(pfd);
-          if (!pstat.isDirectory()) {
+          // The held descriptor must be the same directory object
+          // the pre-open lstat snapshot named; a parent re-bound
+          // between lstat and open is refused here.
+          if (
+            !pstat.isDirectory() ||
+            `${String(pstat.dev)}:${String(pstat.ino)}` !==
+              `${String(snap.dev)}:${String(snap.ino)}`
+          ) {
             return `unstable:${rel}`;
           }
         }
@@ -827,12 +844,26 @@ export function serviceEvidenceFor(
           let second: string | null = null;
           try {
             const again = fs.lstatSync(join(rootPath, normalized));
+            let againReal: string;
+            try {
+              againReal = fs.realpathSync(join(rootPath, normalized));
+            } catch {
+              return `unstable:${rel}`;
+            }
             if (
+              againReal.replace(/\\/g, '/').replace(/\/$/, '') !==
+                real.replace(/\\/g, '/').replace(/\/$/, '') ||
               !again.isFile() ||
               idKey(again) !== idKey(preOpen) ||
               JSON.stringify(parentIdentities(rootPath)) !== JSON.stringify(preParents)
             ) {
               return `unstable:${rel}`;
+            }
+            for (const entry of parentFds) {
+              const held = fs.fstatSync(entry.fd);
+              if (!held.isDirectory() || `${String(held.dev)}:${String(held.ino)}` !== entry.key) {
+                return `unstable:${rel}`;
+              }
             }
             const fd2 = fs.openSync(real, 'r');
             try {
@@ -903,9 +934,9 @@ export function serviceEvidenceFor(
   const contentOk =
     inspectedPaths.length > 0 &&
     contentDigests.every((digest) => /^[0-9a-f]{64}$/.test(digest) || /^dir:\d+:\d+$/.test(digest));
-  const fileContentDigests = contentDigests.filter((digest) => /^[0-9a-f]{64}$/.test(digest));
-  // Pair each content digest with its inspected path (digest
-  // order matches inspectedPaths order by construction).
+  // contentDigests stays PARALLEL to inspectedPaths (directory
+  // identity markers included), so consumers index by path
+  // position without a compaction shift.
   const findings: { path: string; digest: string }[] = [];
   for (let i = 0; i < inspectedPaths.length; i += 1) {
     const digest = contentDigests[i];
@@ -917,7 +948,7 @@ export function serviceEvidenceFor(
     source: 'service-owned',
     inspectedPaths,
     stepDigests: [...stepDigests, ...contentDigests],
-    contentDigests: fileContentDigests,
+    contentDigests,
     findings,
     contentOk,
     planRevision: rev.revision,

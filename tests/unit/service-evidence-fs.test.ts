@@ -77,13 +77,16 @@ function fakeFs(state: {
   swapMidRead?: boolean;
   swapEveryRead?: boolean;
   fileOpenThrows?: boolean;
-  counter?: { opens: number; reads: number };
+  counter?: { opens: number; reads: number; foreignOpens?: number };
   eof?: boolean;
   parentLstatThrowsAfter?: number;
   parentOpenThrows?: boolean;
   parentFstatThrows?: boolean;
   restoreBetweenReads?: boolean;
   secondReadForeign?: boolean;
+  restoreForeignBetweenReads?: boolean;
+  parentSnapMismatch?: boolean;
+  realpathDrift?: boolean;
 }): InspectFs {
   let readCalls = 0;
   let closes = 0;
@@ -126,6 +129,9 @@ function fakeFs(state: {
       return stat(c.rootIno, 0, false);
     }
     if (p === '/root/sub') {
+      if (state.parentSnapMismatch && parentLstats === 0) {
+        return stat(state.subIno + 1000, 0, false);
+      }
       parentLstats += 1;
       if (
         state.parentLstatThrowsAfter !== undefined &&
@@ -149,6 +155,9 @@ function fakeFs(state: {
       if (state.swapOnRealpath) {
         swappedOnRealpath = true;
       }
+      if (state.realpathDrift) {
+        return `${p}.drifted`;
+      }
       return p;
     }) as unknown as InspectFs['realpathSync'],
     openSync: ((raw: string) => {
@@ -167,6 +176,9 @@ function fakeFs(state: {
       }
       if (!isDir) {
         fileOpens += 1;
+        if (state.restoreForeignBetweenReads && swappedMidRead && state.counter) {
+          state.counter.foreignOpens = (state.counter.foreignOpens ?? 0) + 1;
+        }
       }
       if (state.swapOnOpen && !isRoot && fileOpens === 1) {
         // Late replacement: the descriptor captures the
@@ -239,6 +251,18 @@ function fakeFs(state: {
       }
       if (state.swapMidRead && !swappedMidRead) {
         swappedMidRead = true;
+      }
+      if (state.restoreForeignBetweenReads && !swappedMidRead) {
+        // First read: approved bytes, then the whole subtree
+        // (file AND parent) is replaced by a consistent foreign
+        // object that stays in place for the second pass.
+        swappedMidRead = true;
+        Buffer.from('hello').copy(buffer, offset);
+        return Math.min(length, 5);
+      }
+      if (state.restoreForeignBetweenReads && swappedMidRead) {
+        Buffer.from('FOREIGN!').copy(buffer, offset);
+        return Math.min(length, 8);
       }
       Buffer.from('hello').copy(buffer, offset);
       return Math.min(length, 5);
@@ -532,9 +556,12 @@ describe('serviceEvidenceFor fs injection', () => {
     const ev = serviceEvidenceFor(app, 1);
     expect(ev?.inspectedPaths).toEqual(['src/']);
     expect(ev?.contentOk).toBe(true);
-    // Directory identity is not file content: no content digests,
-    // only a non-hex identity marker in stepDigests.
-    expect(ev?.contentDigests).toEqual([]);
+    // Directory identity is not file content: contentDigests stays
+    // parallel to inspectedPaths with a non-hex identity marker,
+    // and stepDigests carries the same marker.
+    expect(ev?.contentDigests).toHaveLength(1);
+    expect(ev?.contentDigests[0]).toMatch(/^dir:\d+:\d+$/);
+    expect(ev?.findings).toEqual([]);
     expect(ev?.stepDigests).toHaveLength(1);
     expect(ev?.stepDigests[0]).toMatch(/^dir:\d+:\d+$/);
     app.close();
@@ -686,6 +713,87 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(ev?.findings).toEqual([]);
   });
 
+  it('refuses repeated restoration: foreign file and parent between reads never open or read', () => {
+    const counter = { opens: 0, reads: 0, foreignOpens: 0 };
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({
+        rootIno: 1,
+        subIno: 2,
+        fileIno: 3,
+        postOpen: { subIno: 99, fileIno: 88 },
+        restoreForeignBetweenReads: true,
+        counter,
+      }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+    expect(ev?.findings).toEqual([]);
+    expect(counter.foreignOpens).toBe(0);
+    expect(ev?.contentDigests).not.toContain(createHash('sha256').update('FOREIGN!').digest('hex'));
+  });
+
+  it('keeps contentDigests parallel to inspectedPaths for dir-first, file-first, and interleaved scopes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-parallel-'));
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src', 'a.txt'), 'aaa');
+    writeFileSync(join(dir, 'src', 'b.txt'), 'bbb');
+    const scopes: [string[], string[]][] = [
+      [
+        ['src/', 'src/a.txt', 'src/b.txt'],
+        ['dir', 'hex', 'hex'],
+      ],
+      [
+        ['src/a.txt', 'src/', 'src/b.txt'],
+        ['hex', 'dir', 'hex'],
+      ],
+      [
+        ['src/a.txt', 'src/b.txt', 'src/'],
+        ['hex', 'hex', 'dir'],
+      ],
+    ];
+    for (const [scope, kinds] of scopes) {
+      const app = seed();
+      app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+      app
+        .statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1')
+        .run(JSON.stringify(scope));
+      const ev = serviceEvidenceFor(app, 1);
+      expect(ev?.inspectedPaths).toEqual(scope);
+      expect(ev?.contentOk).toBe(true);
+      expect(ev?.contentDigests.map((d) => (/^dir:\d+:\d+$/.test(d) ? 'dir' : 'hex'))).toEqual(
+        kinds,
+      );
+      expect(ev?.findings.map((f) => f.path)).toEqual(scope.filter((s) => !s.endsWith('/')));
+      app.close();
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a parent re-bound between lstat snapshot and descriptor open', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, parentSnapMismatch: true }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
+  it('refuses canonical-path drift (symlinked traversal) before opening', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, realpathDrift: true }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
   it('refuses when the second independent read disagrees with the first', () => {
     const ev = serviceEvidenceFor(
       seed(),
@@ -731,7 +839,7 @@ describe('serviceEvidenceFor fs injection', () => {
     ['parent open failure', { parentOpenThrows: true }],
     ['parent fstat failure', { parentFstatThrows: true }],
   ])('closes every descriptor exactly once on %s', (_name, extra) => {
-    const counter = { opens: 0, reads: 0 };
+    const counter = { opens: 0, reads: 0, foreignOpens: 0 };
     const closes: number[] = [];
     const fs = fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, counter, ...extra });
     const wrapped = {

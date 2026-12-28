@@ -54,6 +54,13 @@ export interface LitellmFakeOptions {
   latencyMs?: number;
   /** Assistant content for completions (deterministic default). */
   responseText?: string;
+  /**
+   * Route a completion by a substring of its serialized request
+   * body (first match wins), falling back to responseText. Lets a
+   * test answer one role (e.g. the reviewer) differently from the
+   * planner on a single fake instance.
+   */
+  responsesBySubstring?: { substring: string; responseText: string }[];
 }
 
 export interface LitellmFakeRequestRecord {
@@ -225,8 +232,12 @@ export async function startLitellmFake(options: LitellmFakeOptions = {}): Promis
         // behave like a JSON-mode-capable model here: use the configured
         // responseText when it is already a JSON object, otherwise a
         // minimal JSON object.
+        const routed = options.responsesBySubstring?.find((entry) =>
+          JSON.stringify(body).includes(entry.substring),
+        );
+        const effectiveText = routed?.responseText ?? responseText;
         const content =
-          wantsJsonMode && !isJsonObjectText(responseText) ? '{"probe":"ok"}' : responseText;
+          wantsJsonMode && !isJsonObjectText(effectiveText) ? '{"probe":"ok"}' : effectiveText;
         send(200, {
           id: 'chatcmpl-fake',
           object: 'chat.completion',
