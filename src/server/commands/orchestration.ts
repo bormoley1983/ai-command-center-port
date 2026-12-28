@@ -87,6 +87,9 @@ export interface CommandOrchestrationDeps {
   containmentAdapter?: ContainmentAdapter;
   /** Injected suspended-start adapter (tests); default getSuspendedStartAdapter(). */
   suspendedStartAdapter?: SuspendedStartAdapter;
+  /** Re-checked inside the approval write transaction, after async
+   *  discovery: throws to refuse persisting a stale prompt. */
+  validateAuthority?: () => void;
 }
 
 export interface RunWorkspace {
@@ -289,6 +292,7 @@ export async function requestCommandApproval(
   // UI needs (Gap 2), and a stale/illegal transition leaves no record
   // behind (all-or-nothing).
   const run = withWriteTransaction(app, () => {
+    deps.validateAuthority?.();
     const transitioned = transitionRun(
       app,
       runId,

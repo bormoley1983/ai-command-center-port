@@ -2504,10 +2504,29 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 `worker resume for run ${String(runId)} has no matching live reservation after discovery`,
               );
             }
+            const revalidateAuthority = (): void => {
+              const live = validateWorkerStepReservation(db, runId);
+              const proj = db
+                .statement<{ launch_mode_revision: number }>(
+                  'SELECT p.launch_mode_revision AS launch_mode_revision FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?',
+                )
+                .get(runId);
+              if (
+                live?.releaseId !== reservation.releaseId ||
+                live.modeRevision !== reservation.modeRevision ||
+                proj?.launch_mode_revision !== reservation.modeRevision
+              ) {
+                throw new RunError(
+                  409,
+                  `worker resume for run ${String(runId)} has no matching live reservation after discovery`,
+                );
+              }
+            };
             const next = await requestNextCommandApproval(db, runId, {
               workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
               actor,
               now: opts.now,
+              validateAuthority: revalidateAuthority,
               resumeStepKey: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
             });
             if (next.requested) {
