@@ -151,7 +151,7 @@ it.skipIf(process.platform !== 'darwin')(
     try {
       mkdirSync(join(dir, 'sub'));
       writeFileSync(join(dir, 'sub', 'data.txt'), 'hello');
-      const open = inspectionOpener({ openSync });
+      const open = inspectionOpener({ openSync, constants });
       const rootFd = open(undefined, dir, true);
       expect(() => fstatSync(rootFd).isDirectory()).not.toThrow();
       const subFd = open(rootFd, 'sub', true);
