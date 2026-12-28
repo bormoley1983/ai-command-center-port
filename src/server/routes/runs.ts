@@ -597,7 +597,10 @@ export function serviceEvidenceFor(
     if (normalized.endsWith('/')) {
       try {
         const real = fs.realpathSync(join(rootPath, normalized));
-        const rootNorm = rootPath.replace(/\\/g, '/').replace(/\/$/, '');
+        // Canonicalize the root too: realpath resolves symlinked
+        // ancestors (macOS /var -> /private/var), so comparing
+        // against the non-canonical root always mismatches there.
+        const rootNorm = fs.realpathSync(rootPath).replace(/\\/g, '/').replace(/\/$/, '');
         const realNorm = real.replace(/\\/g, '/');
         if (
           realNorm !== rootNorm &&
@@ -634,7 +637,9 @@ export function serviceEvidenceFor(
     // Unsupported traversal: a symlinked intermediate component
     // resolves the file under a different canonical path than
     // the authorized tree. Refuse before opening anything.
-    const expectedReal = join(rootPath, normalized).replace(/\\/g, '/').replace(/\/$/, '');
+    const expectedReal = join(fs.realpathSync(rootPath), normalized)
+      .replace(/\\/g, '/')
+      .replace(/\/$/, '');
     if (real.replace(/\\/g, '/').replace(/\/$/, '') !== expectedReal) {
       return `unstable:${rel}`;
     }
