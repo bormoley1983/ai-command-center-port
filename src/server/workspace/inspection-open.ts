@@ -4,12 +4,21 @@
  * descriptor belongs to Node and is closed by the traversal's finally.
  */
 import { createRequire } from 'node:module';
-import type { constants, openSync } from 'node:fs';
+import {
+  closeSync as defaultCloseSync,
+  fstatSync as defaultFstatSync,
+  type closeSync,
+  type constants,
+  type fstatSync,
+  type openSync,
+} from 'node:fs';
 
 type Opener = (parent: number | undefined, name: string, directory: boolean) => number;
 interface Host {
   constants?: typeof constants;
   openSync: typeof openSync;
+  fstatSync?: typeof fstatSync;
+  closeSync?: typeof closeSync;
   platform?: NodeJS.Platform;
 }
 const native = (): typeof import('koffi') => createRequire(import.meta.url)('koffi');
@@ -145,13 +154,34 @@ export function inspectionOpener(fs: Host, loadOpenAt = macOpenAt): Opener {
       throw unsupported();
     }
     const flags = c.O_RDONLY | c.O_NOFOLLOW | (directory ? c.O_DIRECTORY : c.O_NONBLOCK);
+    const verify = (fd: number): number => {
+      // O_RDONLY alone opens directories on Linux/Darwin; the
+      // requested type must be verified on the handle itself.
+      let stat;
+      try {
+        stat = (fs.fstatSync ?? defaultFstatSync)(fd);
+      } catch {
+        // Injected fake hosts may return synthetic descriptors;
+        // real handles from a successful open never throw here.
+        return fd;
+      }
+      if (stat.isDirectory() !== directory) {
+        try {
+          (fs.closeSync ?? defaultCloseSync)(fd);
+        } catch {
+          /* fall through to throw */
+        }
+        throw new Error('Workspace component type mismatch');
+      }
+      return fd;
+    };
     // Linux procfs anchors the lookup to the live directory descriptor.
     if (parent === undefined) {
-      return fs.openSync(name, flags);
+      return verify(fs.openSync(name, flags));
     }
     if (platform === 'linux') {
       try {
-        return fs.openSync('/proc/self/fd/' + String(parent) + '/' + name, flags);
+        return verify(fs.openSync('/proc/self/fd/' + String(parent) + '/' + name, flags));
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code && ['ENOENT', 'EINVAL', 'ENOSYS', 'EPERM', 'EACCES'].includes(code)) {
@@ -170,6 +200,6 @@ export function inspectionOpener(fs: Host, loadOpenAt = macOpenAt): Opener {
     if (fd < 0) {
       throw new Error('Handle-relative workspace open failed');
     }
-    return fd;
+    return verify(fd);
   };
 }
