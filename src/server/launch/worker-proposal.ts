@@ -55,6 +55,10 @@ export interface WorkerProposalInput {
     findings?: { path: string; digest: string }[];
     /** Frozen plan revision the evidence was gathered against. */
     planRevision?: number;
+    /** Release the evidence was gathered for. */
+    releaseId?: number;
+    /** Worker step the evidence was gathered for. */
+    stepId?: string;
     /** True when at least one inspected path was actually read
      *  and hashed (not a missing/oversize/escape marker). */
     contentOk?: boolean;
@@ -99,11 +103,21 @@ export function materializeWorkerProposal(
   }
   if (
     evidence !== undefined &&
-    (evidence.findings ?? []).some(
-      (f) =>
-        !(evidence.inspectedPaths ?? []).includes(f.path) ||
-        !(evidence.contentDigests ?? []).includes(f.digest),
-    )
+    ((evidence.releaseId !== undefined && evidence.releaseId !== input.releaseId) ||
+      (evidence.stepId !== undefined && evidence.stepId !== input.stepId))
+  ) {
+    throw new RunError(
+      409,
+      `service-owned evidence for run ${String(input.runId)} is not bound to release ${String(input.releaseId)} step ${input.stepId}`,
+    );
+  }
+  if (
+    evidence !== undefined &&
+    (evidence.findings ?? []).some((f) => {
+      const idx = (evidence.inspectedPaths ?? []).indexOf(f.path);
+      const duplicate = (evidence.inspectedPaths ?? []).indexOf(f.path, idx + 1) !== -1;
+      return idx === -1 || duplicate || (evidence.contentDigests ?? [])[idx] !== f.digest;
+    })
   ) {
     throw new RunError(
       409,
@@ -131,7 +145,10 @@ export function materializeWorkerProposal(
       input.serviceEvidence.inspectedPaths.length === 0 ||
       input.serviceEvidence.contentOk !== true ||
       (input.serviceEvidence.contentDigests?.length ?? 0) === 0 ||
-      (input.serviceEvidence.findings?.length ?? 0) === 0
+      (input.serviceEvidence.findings?.length ?? 0) === 0 ||
+      !input.serviceEvidence.findings!.every(
+        (f) => Array.isArray(current.readScope) && current.readScope.includes(f.path),
+      )
     ) {
       throw new RunError(
         409,
@@ -164,7 +181,11 @@ export function materializeWorkerProposal(
   if (
     input.serviceEvidence?.contentOk !== true ||
     (input.serviceEvidence.contentDigests?.length ?? 0) === 0 ||
-    (input.serviceEvidence.inspectedPaths?.length ?? 0) === 0
+    (input.serviceEvidence.inspectedPaths?.length ?? 0) === 0 ||
+    (input.serviceEvidence.findings?.length ?? 0) === 0 ||
+    !input.serviceEvidence.findings?.every(
+      (f) => Array.isArray(current.readScope) && current.readScope.includes(f.path),
+    )
   ) {
     throw new RunError(
       409,

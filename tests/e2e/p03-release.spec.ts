@@ -369,8 +369,18 @@ test('read-only plan proposes from service-owned evidence and reaches Reviewing'
     headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
   });
   expect(reviewRes.ok(), await reviewRes.text()).toBeTruthy();
-  const reviewBody = (await reviewRes.json()) as { invocation?: { state?: string } };
-  expect(reviewBody.invocation?.state).not.toBe('completed');
+  const reviewBody = (await reviewRes.json()) as {
+    status?: string;
+    applied?: boolean;
+    failureCode?: string;
+    invocation?: { status?: string; applied?: boolean };
+  };
+  expect(reviewBody.status).toBe('failed');
+  expect(reviewBody.applied).toBe(false);
+  expect(reviewBody.failureCode).toBeDefined();
+  expect(reviewBody.invocation?.status).toBe('failed');
+  // No verified review was recorded: the run never advanced past
+  // Reviewing (asserted below) and the dispatch was not applied.
   await page.reload();
   await selectRunById(page, alias, runId);
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {

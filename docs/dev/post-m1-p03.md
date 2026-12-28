@@ -521,6 +521,23 @@ resume_step_key` is written atomically with the prompt;
   returns non-review output. A verified review with a provider
   returning a valid review response remains the F5/P04 path, not
   P03 evidence.
+  CORRECTION (attempt 30, review 7f9b7c30): the attempt-29
+  fail-closed e2e asserted only `invocation.state`, which does not
+  exist on the response — undefined passed vacuously. The e2e now
+  asserts `status: 'failed'`, `applied: false`, a defined
+  `failureCode`, and `invocation.status: 'failed'`. The valid
+  reviewer path (completed + applied, verified review bound to the
+  proposal digest) is demonstrated at the dispatch level in
+  tests/integration/review-dispatch.test.ts; P03's ordinary-control
+  e2e demonstrates fail-closed dispatch only.
+- Evidence binding (attempt 30): evidence is bound to the
+  reservation's frozen revision, release, and step end-to-end
+  (fresh + historical intents carry releaseId/stepId;
+  `materializeWorkerProposal` refuses mismatches and findings
+  outside the frozen read scope or paired with a different
+  inspected path's digest). FS inspection now double-reads each
+  file and refuses on disagreement; parent/root descriptor
+  acquisition and the read share one cleanup scope.
 - Evidence binding (attempt 29): `serviceEvidenceFor` inspects the
   frozen revision named by the reservation, not the latest frozen
   revision; `materializeWorkerProposal` refuses evidence whose

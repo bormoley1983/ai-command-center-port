@@ -54,7 +54,7 @@ function seedPlan(steps: unknown[]): void {
     .statement(
       'INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at) VALUES (1,1,1,?,?,?,?,?,?)',
     )
-    .run('g', JSON.stringify(steps), '{}', '{}', '[]', now);
+    .run('g', JSON.stringify(steps), '{}', '["src/index.ts"]', '[]', now);
 }
 
 function freezeAndExecute(): void {
@@ -456,6 +456,95 @@ describe('materializeWorkerProposal', () => {
         { actor: 'test' },
       ),
     ).toThrow(/read no inspected files|findings outside the inspected content/);
+  });
+
+  it('refuses a swapped digest association across two findings', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 'resume-step-1-1-1-0',
+          serviceEvidence: {
+            ...SERVICE_EVIDENCE,
+            inspectedPaths: ['src/index.ts', 'src/other.ts'],
+            contentDigests: ['b'.repeat(64), 'd'.repeat(64)],
+            findings: [
+              { path: 'src/index.ts', digest: 'd'.repeat(64) },
+              { path: 'src/other.ts', digest: 'b'.repeat(64) },
+            ],
+          },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/findings outside the inspected content/);
+  });
+
+  it('refuses evidence bound to a different release or step', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 'resume-step-1-1-1-0',
+          serviceEvidence: { ...SERVICE_EVIDENCE, releaseId: 2 },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/not bound to release/);
+  });
+
+  it('refuses hashes alone without findings, and without any output evidence', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    const { findings: _f, ...noFindings } = SERVICE_EVIDENCE;
+    void _f;
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0', serviceEvidence: noFindings },
+        { actor: 'test' },
+      ),
+    ).toThrow(/read no inspected files/);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
+    ).toBe(0);
   });
 
   it('persists service-owned evidence for write-free plans', () => {

@@ -79,8 +79,15 @@ function fakeFs(state: {
   fileOpenThrows?: boolean;
   counter?: { opens: number; reads: number };
   eof?: boolean;
+  parentLstatThrowsAfter?: number;
+  parentOpenThrows?: boolean;
+  parentFstatThrows?: boolean;
+  restoreBetweenReads?: boolean;
+  secondReadForeign?: boolean;
 }): InspectFs {
+  let readCalls = 0;
   let closes = 0;
+  let parentLstats = 0;
   let lstats = 0;
   let rootLstats = 0;
   let fileOpens = 0;
@@ -119,6 +126,13 @@ function fakeFs(state: {
       return stat(c.rootIno, 0, false);
     }
     if (p === '/root/sub') {
+      parentLstats += 1;
+      if (
+        state.parentLstatThrowsAfter !== undefined &&
+        parentLstats > state.parentLstatThrowsAfter
+      ) {
+        throw new Error('parent lstat failure');
+      }
       return stat(c.subIno, 0, false);
     }
     if (p === '/root/sub/data.txt' || p === '/root/top.txt') {
@@ -142,8 +156,14 @@ function fakeFs(state: {
       const isRoot = p === '/root';
       const isSub = p === '/root/sub';
       const isDir = isRoot || isSub;
+      if (state.parentOpenThrows && isSub) {
+        throw new Error('parent open failure');
+      }
       if (state.fileOpenThrows && !isDir) {
         throw new Error('file open failure');
+      }
+      if (state.restoreBetweenReads && !isDir && fileOpens >= 2) {
+        swappedMidRead = false;
       }
       if (!isDir) {
         fileOpens += 1;
@@ -176,14 +196,27 @@ function fakeFs(state: {
     }) as unknown as InspectFs['openSync'],
     fstatSync: ((fd: number) => {
       const captured = fdStats.get(fd);
+      if (
+        state.parentFstatThrows &&
+        captured !== undefined &&
+        captured.isDirectory() &&
+        captured.ino !== state.rootIno
+      ) {
+        throw new Error('parent fstat failure');
+      }
       if (state.rootFstatThrows && captured && !captured.isFile()) {
         throw new Error('root fstat failure');
       }
       return captured ?? stat(current().fileIno, 5);
     }) as unknown as InspectFs['fstatSync'],
     readSync: ((_fd: number, buffer: Buffer, offset: number, length: number) => {
+      readCalls += 1;
       if (state.counter) {
         state.counter.reads += 1;
+      }
+      if (state.secondReadForeign && readCalls > 1) {
+        Buffer.from('FOREIGN!').copy(buffer, offset);
+        return Math.min(length, 8);
       }
       if (state.eof) {
         return 0;
@@ -199,6 +232,11 @@ function fakeFs(state: {
       // Mid-read swap: after this first read returns approved
       // bytes, pathname lookups see the foreign replacement, so
       // the after-read re-verification must refuse the digest.
+      if (state.restoreBetweenReads && !swappedMidRead) {
+        swappedMidRead = true;
+        Buffer.from('FOREIGN!').copy(buffer, offset);
+        return Math.min(length, 8);
+      }
       if (state.swapMidRead && !swappedMidRead) {
         swappedMidRead = true;
       }
@@ -648,6 +686,17 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(ev?.findings).toEqual([]);
   });
 
+  it('refuses when the second independent read disagrees with the first', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, secondReadForeign: true }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
   it('fails closed on premature EOF', () => {
     const ev = serviceEvidenceFor(
       seed(),
@@ -656,5 +705,51 @@ describe('serviceEvidenceFor fs injection', () => {
     );
     expect(ev?.contentOk).toBe(false);
     expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
+  it('refuses when the tree is restored between individual observations of one file', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({
+        rootIno: 1,
+        subIno: 2,
+        fileIno: 3,
+        postOpen: { fileIno: 88 },
+        restoreBetweenReads: true,
+      }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+    expect(ev?.stepDigests).not.toContain(createHash('sha256').update('FOREIGN!').digest('hex'));
+    expect(ev?.findings).toEqual([]);
+  });
+
+  it.each([
+    ['parent lstat failure', { parentLstatThrowsAfter: 0 }],
+    ['parent open failure', { parentOpenThrows: true }],
+    ['parent fstat failure', { parentFstatThrows: true }],
+  ])('closes every descriptor exactly once on %s', (_name, extra) => {
+    const counter = { opens: 0, reads: 0 };
+    const closes: number[] = [];
+    const fs = fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, counter, ...extra });
+    const wrapped = {
+      ...fs,
+      closeSync: ((fd: number) => {
+        closes.push(fd);
+        return fs.closeSync(fd);
+      }) as typeof fs.closeSync,
+    };
+    const ev = serviceEvidenceFor(seed(), 1, wrapped, '1:1');
+    expect(ev?.contentOk).toBe(false);
+    expect(
+      ev?.stepDigests.some(
+        (d) => d.startsWith('unstable:sub/data.txt') || d.startsWith('unreadable:sub/data.txt'),
+      ),
+    ).toBe(true);
+    expect(counter.reads).toBe(0);
+    expect(new Set(closes).size).toBe(closes.length);
+    expect(closes.length).toBe(counter.opens);
   });
 });
