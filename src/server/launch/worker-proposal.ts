@@ -23,6 +23,7 @@
  * settles the release's worker-step reservation.
  */
 import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
 import { listPlanRevisions, type RunDeps } from '../runs/store.js';
 import { RunError } from '../runs/errors.js';
 import { WRITE_KINDS, type WriteChange, type WriteChangeOperation } from '../runs/plan-schema.js';
@@ -154,15 +155,24 @@ export function materializeWorkerProposal(
     (frozenChanges.length === 0 &&
       (typeof workerOutput.analysis !== 'string' || workerOutput.analysis.trim() === '')) ||
     (frozenChanges.length > 0 && (workerOutput.changes?.length ?? 0) === 0) ||
-    (workerOutput.changes ?? []).some(
-      (change) =>
-        !frozenChanges.some(
-          (frozen) =>
-            frozen.operation === change.operation &&
-            frozen.path === change.path &&
-            (frozen.destination ?? undefined) === (change.destination ?? undefined),
-        ),
-    ) ||
+    // Complete canonical change-set equality (multiset): omitted or
+    // duplicate-masked changes are refused; reordered complete sets pass.
+    (() => {
+      const key = (c: { operation: string; path: string; destination?: string | null }): string =>
+        JSON.stringify([c.operation, c.path, c.destination ?? null]);
+      const remaining = new Map<string, number>();
+      for (const frozen of frozenChanges) {
+        remaining.set(key(frozen), (remaining.get(key(frozen)) ?? 0) + 1);
+      }
+      for (const change of workerOutput.changes ?? []) {
+        const left = remaining.get(key(change)) ?? 0;
+        if (left === 0) {
+          return true;
+        }
+        remaining.set(key(change), left - 1);
+      }
+      return [...remaining.values()].some((n) => n !== 0);
+    })() ||
     (workerOutput.findings ?? []).some((f) => {
       const idx = (evidence?.inspectedPaths ?? []).indexOf(f.path);
       return idx === -1 || (evidence?.contentDigests ?? [])[idx] !== f.digest;
@@ -277,42 +287,49 @@ export function materializeWorkerProposal(
     destinationOwners.set(destKey, fingerprint);
     uniqueChanges.push(change);
   }
-  const operationIds: string[] = [];
-  for (const change of uniqueChanges) {
-    const kind = KIND_BY_OPERATION[change.operation];
-    const intent = recordOperationIntent(
-      app,
-      {
-        kind,
-        runId: input.runId,
-        projectId: app
-          .statement<{ project_id: number }>('SELECT project_id FROM runs WHERE id = ?')
-          .get(input.runId)!.project_id,
-        planRevisionId: current.id,
-        authorizedInputIdentity: {
-          kind: 'p03-release',
-          flow: 'p03-release',
-          releaseId: input.releaseId,
-          stepId: input.stepId,
-          planRevision: current.revision,
-          change,
-          workerSummary: workerOutput.summary,
+  // Atomic submission: intents, paths, proposal assembly, and
+  // settlement commit or roll back together (submitRunProposal
+  // nests inside this transaction and rechecks command
+  // completion). A failure after the first intent leaves no
+  // orphan intents blocking the reservation.
+  return withWriteTransaction(app, () => {
+    const operationIds: string[] = [];
+    for (const change of uniqueChanges) {
+      const kind = KIND_BY_OPERATION[change.operation];
+      const intent = recordOperationIntent(
+        app,
+        {
+          kind,
+          runId: input.runId,
+          projectId: app
+            .statement<{ project_id: number }>('SELECT project_id FROM runs WHERE id = ?')
+            .get(input.runId)!.project_id,
+          planRevisionId: current.id,
+          authorizedInputIdentity: {
+            kind: 'p03-release',
+            flow: 'p03-release',
+            releaseId: input.releaseId,
+            stepId: input.stepId,
+            planRevision: current.revision,
+            change,
+            workerSummary: workerOutput.summary,
+          },
         },
-      },
-      { now: deps.now },
-    );
-    const paths = [{ relPath: change.path }];
-    if (
-      change.destination !== undefined &&
-      change.destination !== null &&
-      change.destination !== change.path
-    ) {
-      paths.push({ relPath: change.destination });
+        { now: deps.now },
+      );
+      const paths = [{ relPath: change.path }];
+      if (
+        change.destination !== undefined &&
+        change.destination !== null &&
+        change.destination !== change.path
+      ) {
+        paths.push({ relPath: change.destination });
+      }
+      recordOperationPaths(app, intent.id, paths);
+      operationIds.push(intent.id);
     }
-    recordOperationPaths(app, intent.id, paths);
-    operationIds.push(intent.id);
-  }
-  const result = submitRunProposal(app, input.runId, { operationIds }, deps);
-  settle();
-  return result;
+    const result = submitRunProposal(app, input.runId, { operationIds }, deps);
+    settle();
+    return result;
+  });
 }

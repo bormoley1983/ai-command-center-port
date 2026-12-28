@@ -24,6 +24,7 @@
  * them.
  */
 import { loadProviderSettings } from '../provider/settings.js';
+import { getFrozenRequest } from './store.js';
 import { callRole, type RoleCallDeps } from '../provider/client.js';
 import { RunError } from '../runs/errors.js';
 import { listPlanRevisions, type RunDeps } from '../runs/store.js';
@@ -59,14 +60,6 @@ function isWriteChange(value: unknown): value is WriteChange {
     return false;
   }
   return value.destination === undefined || typeof value.destination === 'string';
-}
-
-function sameChange(a: WriteChange, b: WriteChange): boolean {
-  return (
-    a.operation === b.operation &&
-    a.path === b.path &&
-    (a.destination ?? undefined) === (b.destination ?? undefined)
-  );
 }
 
 export function parseWorkerOutput(
@@ -123,13 +116,31 @@ export function parseWorkerOutput(
       throw new RunError(409, `worker output for run ${String(runId)} has malformed changes`);
     }
     output.changes = parsed.changes;
+    // Complete canonical change-set equality (multiset): an omitted
+    // change or a duplicate masking the omission must not advance a
+    // partial result to Reviewing. Reordered complete output is fine.
+    const key = (c: WriteChange): string =>
+      JSON.stringify([c.operation, c.path, c.destination ?? null]);
+    const remaining = new Map<string, number>();
+    for (const frozen of frozenChanges) {
+      remaining.set(key(frozen), (remaining.get(key(frozen)) ?? 0) + 1);
+    }
     for (const change of output.changes) {
-      if (!frozenChanges.some((frozen) => sameChange(frozen, change))) {
+      const k = key(change);
+      const left = remaining.get(k) ?? 0;
+      if (left === 0) {
         throw new RunError(
           409,
-          `worker output for run ${String(runId)} produced a change outside the frozen plan`,
+          `worker output for run ${String(runId)} does not exactly match the frozen plan change set`,
         );
       }
+      remaining.set(k, left - 1);
+    }
+    if ([...remaining.values()].some((n) => n !== 0)) {
+      throw new RunError(
+        409,
+        `worker output for run ${String(runId)} does not exactly match the frozen plan change set`,
+      );
     }
   }
   if (frozenChanges.length > 0) {
@@ -184,6 +195,33 @@ export async function executeWorkerStep(
   if (settings === null) {
     throw new RunError(409, `worker execution for run ${String(runId)} has no configured provider`);
   }
+  let authorizedLocalOnly = false;
+  // Authorized-route enforcement (docs/specification.md:64): the
+  // worker must run on the route frozen at launch. A settings
+  // change after approval (revision drift) or a local-only task
+  // whose current worker route is remote must hold — no dispatch,
+  // no disclosure. The frozen request is the latest task launch
+  // for this run.
+  const launchRow = app
+    .statement<{ id: number }>(
+      'SELECT id FROM task_launches WHERE run_id = ? ORDER BY id DESC LIMIT 1',
+    )
+    .get(runId);
+  if (launchRow !== undefined) {
+    const frozen = getFrozenRequest(app, launchRow.id);
+    if (frozen !== null) {
+      authorizedLocalOnly = frozen.localOnly === true;
+      if (
+        typeof frozen.settingsRevision === 'number' &&
+        frozen.settingsRevision !== settings.revision
+      ) {
+        throw new RunError(
+          409,
+          `worker execution for run ${String(runId)} is held: provider settings changed after launch (frozen revision ${String(frozen.settingsRevision)}, current ${String(settings.revision)})`,
+        );
+      }
+    }
+  }
   const context = JSON.stringify({
     goal: current.goal,
     planRevision: current.revision,
@@ -208,6 +246,7 @@ export async function executeWorkerStep(
           { role: 'user', content: context },
         ],
         jsonMode: true,
+        localOnly: authorizedLocalOnly,
       },
       deps.providerDeps ?? {},
     );

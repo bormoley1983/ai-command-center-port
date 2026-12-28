@@ -46,6 +46,7 @@ import {
   getRun,
   getRunFailureReason,
   listDecisions,
+  listIncompleteRevisionCommands,
   listPendingExecutionCommands,
   listPlanRevisions,
   listQuestions,
@@ -359,6 +360,18 @@ export interface InspectFs {
   fstatSync: typeof import('node:fs').fstatSync;
   readSync: typeof import('node:fs').readSync;
   closeSync: typeof import('node:fs').closeSync;
+}
+
+// Test seam: force fd-relative leaf opens on platforms that
+// would otherwise use pathname opens (unit tests for the POSIX
+// containment-at-open path run on Windows CI).
+let fdRelativeForced = false;
+export function setFdRelativeForcedForTests(value: boolean): void {
+  fdRelativeForced = value;
+}
+
+function useFdRelativeOpen(): boolean {
+  return process.platform !== 'win32' || fdRelativeForced;
 }
 
 export function serviceEvidenceFor(
@@ -713,6 +726,20 @@ export function serviceEvidenceFor(
           }
         }
       }
+      // Containment at open (POSIX): open the leaf THROUGH the
+      // deepest held parent descriptor (/proc/self/fd/<fd>/<base>)
+      // so a parent re-bound after the snapshot cannot redirect
+      // the open to a foreign file. Windows has no handle-relative
+      // open; there the pathname open is bracketed by parent
+      // re-verification before and after (documented residual).
+      const openLeaf = (): number => {
+        const anchor = parentFds.at(-1)?.fd ?? rootFd;
+        if (anchor !== undefined && useFdRelativeOpen()) {
+          const base = normalized.split('/').filter(Boolean).at(-1) ?? '';
+          return fs.openSync(`/proc/self/fd/${String(anchor)}/${base}`, 'r');
+        }
+        return fs.openSync(real, 'r');
+      };
       // Verified-handle read: open once, verify the handle's
       // identity (dev/ino) against the resolved path, then read
       // exclusively through the descriptor — the pathname is never
@@ -722,7 +749,22 @@ export function serviceEvidenceFor(
       // released in the outer finally on EVERY path, including
       // a throwing file open or root fstat.
       try {
-        const fd = fs.openSync(real, 'r');
+        let fd: number;
+        try {
+          fd = openLeaf();
+        } catch (error) {
+          if (
+            (parentFds.at(-1)?.fd ?? rootFd) !== undefined &&
+            useFdRelativeOpen() &&
+            (error as NodeJS.ErrnoException).code !== undefined &&
+            ['ENOENT', 'EINVAL', 'ENOSYS', 'EPERM', 'EACCES'].includes(
+              (error as NodeJS.ErrnoException).code!,
+            )
+          ) {
+            return `unsupported:${rel}`;
+          }
+          throw error;
+        }
         try {
           if (rootFd !== undefined) {
             // Verify the held root handle before reading, but KEEP
@@ -866,7 +908,7 @@ export function serviceEvidenceFor(
                 return `unstable:${rel}`;
               }
             }
-            const fd2 = fs.openSync(real, 'r');
+            const fd2 = openLeaf();
             try {
               const st2 = fs.fstatSync(fd2);
               if (idKey(st2) !== idKey(preOpen)) {
@@ -2846,6 +2888,31 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                       generation,
                     ),
                   };
+                  // Pre-worker command completion check: a granted
+                  // but unexecuted command blocks worker I/O entirely
+                  // (no provider spend, no intents) — the atomic
+                  // materialization rechecks this inside the write
+                  // transaction. The provider await stays outside
+                  // any database transaction.
+                  {
+                    const frozenNow = listPlanRevisions(db, runId)
+                      .filter((r) => r.frozen)
+                      .at(-1);
+                    if (frozenNow !== undefined && frozenNow.commands.length > 0) {
+                      const incomplete = listIncompleteRevisionCommands(
+                        db,
+                        runId,
+                        frozenNow.revision,
+                        frozenNow.commands.map((c) => c.id),
+                      );
+                      if (incomplete.length > 0) {
+                        throw new RunError(
+                          409,
+                          `run ${String(runId)} cannot resume: ${String(incomplete.length)} planned command(s) are not denied or executed with a recorded outcome (${incomplete.join(', ')})`,
+                        );
+                      }
+                    }
+                  }
                   // Goal-specific worker work: the authorized worker
                   // role produces analysis/changes against the frozen
                   // plan. Auto-gathered hashes alone never mint a

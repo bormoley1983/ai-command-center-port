@@ -13,7 +13,13 @@ import { describe, expect, it } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
-import { serviceEvidenceFor, type InspectFs } from '../../src/server/routes/runs.js';
+import {
+  serviceEvidenceFor,
+  setFdRelativeForcedForTests,
+  type InspectFs,
+} from '../../src/server/routes/runs.js';
+import { afterEach } from 'vitest';
+afterEach(() => setFdRelativeForcedForTests(false));
 
 function seed(): AppDatabase {
   const app = openDatabase({ path: ':memory:' });
@@ -86,6 +92,8 @@ function fakeFs(state: {
   secondReadForeign?: boolean;
   restoreForeignBetweenReads?: boolean;
   foreignParentOpen?: boolean;
+  foreignLeafStable?: boolean;
+  fdRelativeThrows?: boolean;
   parentSnapMismatch?: boolean;
   realpathDrift?: boolean;
 }): InspectFs {
@@ -100,6 +108,7 @@ function fakeFs(state: {
   let swappedMidRead = false;
   let foreignParentOpened = false;
   const fdStats = new Map<number, FakeStat>();
+  const foreignLeafFds = new Set<number>();
   let nextFd = 42;
   const current = (): { rootIno: number; subIno: number; fileIno: number } => {
     const swapped = state.swapEveryRead
@@ -147,6 +156,9 @@ function fakeFs(state: {
       return stat(c.subIno, 0, false);
     }
     if (p === '/root/sub/data.txt' || p === '/root/top.txt') {
+      if (state.foreignLeafStable) {
+        return stat(88, 8);
+      }
       if (state.foreignParentOpen && foreignParentOpened) {
         return stat(88, 8);
       }
@@ -170,6 +182,30 @@ function fakeFs(state: {
     }) as unknown as InspectFs['realpathSync'],
     openSync: ((raw: string) => {
       const p = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+      if (p.startsWith('/proc/self/fd/')) {
+        if (state.fdRelativeThrows) {
+          const err = new Error('EINVAL fd-relative open') as NodeJS.ErrnoException;
+          err.code = 'EINVAL';
+          throw err;
+        }
+        const parts = p.slice('/proc/self/fd/'.length).split('/');
+        const anchorStat = fdStats.get(Number(parts[0]));
+        const fd = nextFd++;
+        if (
+          anchorStat !== undefined &&
+          anchorStat.isDirectory() &&
+          anchorStat.ino === state.subIno
+        ) {
+          fdStats.set(fd, stat(state.fileIno, 5));
+        } else {
+          fdStats.set(fd, stat(88, 8));
+          foreignLeafFds.add(fd);
+        }
+        if (state.counter) {
+          state.counter.opens += 1;
+        }
+        return fd;
+      }
       const isRoot = p === '/root';
       const isSub = p === '/root/sub';
       const isDir = isRoot || isSub;
@@ -184,6 +220,17 @@ function fakeFs(state: {
       }
       if (state.restoreBetweenReads && !isDir && fileOpens >= 2) {
         swappedMidRead = false;
+      }
+      if (!isDir && state.foreignLeafStable) {
+        fileOpens += 1;
+        const fd = nextFd++;
+        fdStats.set(fd, stat(88, 8));
+        foreignLeafFds.add(fd);
+        if (state.counter) {
+          state.counter.opens += 1;
+          state.counter.foreignOpens = (state.counter.foreignOpens ?? 0) + 1;
+        }
+        return fd;
       }
       if (!isDir) {
         fileOpens += 1;
@@ -236,6 +283,10 @@ function fakeFs(state: {
       return captured ?? stat(current().fileIno, 5);
     }) as unknown as InspectFs['fstatSync'],
     readSync: ((_fd: number, buffer: Buffer, offset: number, length: number) => {
+      if (foreignLeafFds.has(_fd)) {
+        Buffer.from('FOREIGN!').copy(buffer, offset);
+        return Math.min(length, 8);
+      }
       if (state.foreignParentOpen && foreignParentOpened) {
         Buffer.from('FOREIGN!').copy(buffer, offset);
         return Math.min(length, 8);
@@ -892,5 +943,34 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(counter.reads).toBe(0);
     expect(new Set(closes).size).toBe(closes.length);
     expect(closes.length).toBe(counter.opens);
+  });
+});
+
+describe('fd-relative containment at open (review c4d8f1a2 finding 3)', () => {
+  it('opens through the held parent descriptor when the pathname leaf is stably foreign', () => {
+    setFdRelativeForcedForTests(true);
+    const counter = { opens: 0, reads: 0, foreignOpens: 0 };
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, foreignLeafStable: true, counter }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+    expect(counter.foreignOpens).toBe(0);
+    expect(JSON.stringify(ev?.findings ?? [])).not.toContain('FOREIGN');
+  });
+
+  it('refuses unsupported fd-relative opens instead of falling back to pathname', () => {
+    setFdRelativeForcedForTests(true);
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, fdRelativeThrows: true }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unsupported:sub/data.txt');
   });
 });

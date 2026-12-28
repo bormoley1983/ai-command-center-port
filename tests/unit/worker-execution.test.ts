@@ -78,7 +78,7 @@ describe('parseWorkerOutput', () => {
         EVIDENCE,
         1,
       ),
-    ).toThrow(/produced no changes/);
+    ).toThrow(/does not exactly match the frozen plan change set/);
     expect(() =>
       parseWorkerOutput(
         JSON.stringify({
@@ -86,6 +86,86 @@ describe('parseWorkerOutput', () => {
           summary: 'x',
           analysis: 'a',
           changes: [{ operation: 'edit', path: 'src/a.ts', destination: 42 }],
+        }),
+        FROZEN,
+        EVIDENCE,
+        1,
+      ),
+    ).toThrow(/malformed changes/);
+  });
+
+  it('requires the complete frozen change set: omitted or duplicate-masked changes refused, reordered accepted', () => {
+    const two = [FROZEN[0]!, { operation: 'create' as const, path: 'src/b.ts' }];
+    expect(() =>
+      parseWorkerOutput(
+        JSON.stringify({ schemaVersion: 1, summary: 'x', changes: [FROZEN[0]] }),
+        two,
+        EVIDENCE,
+        1,
+      ),
+    ).toThrow(/does not exactly match/);
+    expect(() =>
+      parseWorkerOutput(
+        JSON.stringify({ schemaVersion: 1, summary: 'x', changes: [FROZEN[0], FROZEN[0]] }),
+        two,
+        EVIDENCE,
+        1,
+      ),
+    ).toThrow(/does not exactly match/);
+    expect(
+      parseWorkerOutput(
+        JSON.stringify({ schemaVersion: 1, summary: 'x', changes: [two[1], two[0]] }),
+        two,
+        EVIDENCE,
+        1,
+      ),
+    ).toEqual({ summary: 'x', changes: [two[1], two[0]] });
+  });
+
+  it('accepts move changes with a destination and rejects non-string destinations', () => {
+    const move = [{ operation: 'move' as const, path: 'src/a.ts', destination: 'src/b.ts' }];
+    expect(
+      parseWorkerOutput(
+        JSON.stringify({ schemaVersion: 1, summary: 'x', changes: move }),
+        move,
+        EVIDENCE,
+        1,
+      ).changes,
+    ).toEqual(move);
+    expect(() =>
+      parseWorkerOutput(
+        JSON.stringify({
+          schemaVersion: 1,
+          summary: 'x',
+          changes: [{ operation: 'move', path: 'src/a.ts', destination: 7 }],
+        }),
+        move,
+        EVIDENCE,
+        1,
+      ),
+    ).toThrow(/malformed changes/);
+    expect(() =>
+      parseWorkerOutput(
+        JSON.stringify({
+          schemaVersion: 1,
+          summary: 'x',
+          analysis: 'a',
+          findings: [{ path: 'src/nope.ts', digest: 'b'.repeat(64) }],
+        }),
+        [],
+        EVIDENCE,
+        1,
+      ),
+    ).toThrow(/outside the inspected evidence/);
+  });
+
+  it('rejects unknown change operations', () => {
+    expect(() =>
+      parseWorkerOutput(
+        JSON.stringify({
+          schemaVersion: 1,
+          summary: 'x',
+          changes: [{ operation: 'rename', path: 'src/a.ts' }],
         }),
         FROZEN,
         EVIDENCE,
@@ -106,7 +186,7 @@ describe('parseWorkerOutput', () => {
         EVIDENCE,
         1,
       ),
-    ).toThrow(/outside the frozen plan/);
+    ).toThrow(/does not exactly match the frozen plan change set/);
     expect(() =>
       parseWorkerOutput(
         JSON.stringify({
@@ -290,6 +370,47 @@ describe('executeWorkerStep', () => {
         ),
       ).rejects.toThrow(/worker execution for run 1 failed/);
     });
+    it('proceeds when the frozen request carries no settingsRevision and stringifies non-Error provider failures', async () => {
+      seedFrozen(READ_STEP);
+      seedSettings();
+      seedFrozenLaunch({ localOnly: false, workerModel: 'fake-local' });
+      const out = await executeWorkerStep(
+        app,
+        1,
+        { releaseId: 1, stepId: 's', serviceEvidence: EVIDENCE },
+        {
+          actor: 't',
+          providerDeps: {
+            fetchImpl: workerFetch({ schemaVersion: 1, summary: 'done', analysis: 'ok' }),
+          },
+        },
+      );
+      expect(out.analysis).toBe('ok');
+      await expect(
+        executeWorkerStep(
+          app,
+          1,
+          { releaseId: 1, stepId: 's' },
+          {
+            actor: 't',
+            providerDeps: {
+              fetchImpl: (async () => {
+                throw 'plain string failure';
+              }) as never,
+            },
+          },
+        ),
+      ).rejects.toThrow(/plain string failure/);
+    });
+
+    it('fails closed without providerDeps (default fetch to unconfigured endpoint)', async () => {
+      seedFrozen(READ_STEP);
+      seedSettings();
+      await expect(
+        executeWorkerStep(app, 1, { releaseId: 1, stepId: 's' }, { actor: 't' }),
+      ).rejects.toThrow(/worker execution for run 1 failed/);
+    });
+
     it('refuses malformed worker output end to end', async () => {
       seedFrozen(READ_STEP);
       seedSettings();
@@ -301,6 +422,82 @@ describe('executeWorkerStep', () => {
           { actor: 't', providerDeps: { fetchImpl: workerFetch('not json') } },
         ),
       ).rejects.toThrow(/not valid JSON/);
+    });
+  });
+
+  function seedFrozenLaunch(frozen: Record<string, unknown>): void {
+    app
+      .statement(
+        "INSERT INTO task_launches (id, receipt_id, idempotency_key, project_id, card_id, run_id, goal, mode, mode_revision, settings_summary_json, frozen_request_json, placement_only, created_at) VALUES (1,'r1','k1',1,1,1,'g','manual',1,'{}',?,0,'2026-12-26T00:00:00.000Z')",
+      )
+      .run(JSON.stringify(frozen));
+  }
+
+  describe('executeWorkerStep authorized route (review c4d8f1a2 finding 1)', () => {
+    it('holds with zero fetches when provider settings changed after launch', async () => {
+      seedFrozen(READ_STEP);
+      seedSettings();
+      seedFrozenLaunch({ settingsRevision: 1, localOnly: false, workerModel: 'fake-local' });
+      let fetches = 0;
+      const fetchImpl = (async () => {
+        fetches += 1;
+        return new Response('{}', { status: 200 });
+      }) as never;
+      // Bump settings revision (a post-approval settings change).
+      saveProviderSettings(
+        app,
+        {
+          endpoint: 'http://127.0.0.1:1',
+          defaultModel: 'fake-local',
+          models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+          roleOverrides: {},
+          reviewerAlternatives: [],
+        },
+        1,
+      );
+      await expect(
+        executeWorkerStep(
+          app,
+          1,
+          { releaseId: 1, stepId: 's' },
+          { actor: 't', providerDeps: { fetchImpl } },
+        ),
+      ).rejects.toThrow(/provider settings changed after launch/);
+      expect(fetches).toBe(0);
+    });
+
+    it('refuses a local-only launch whose worker route is remote, before any fetch', async () => {
+      seedFrozen(READ_STEP);
+      // Settings at revision 1 matching the frozen request, but the
+      // worker route is an unconfirmed remote model.
+      saveProviderSettings(
+        app,
+        {
+          endpoint: 'https://remote.example/v1',
+          defaultModel: 'remote-worker',
+          models: [
+            { alias: 'remote-worker', classification: 'cloud', operatorConfirmedLocal: false },
+          ],
+          roleOverrides: { worker: 'remote-worker' },
+          reviewerAlternatives: [],
+        },
+        0,
+      );
+      seedFrozenLaunch({ settingsRevision: 1, localOnly: true, workerModel: 'fake-local' });
+      let fetches = 0;
+      const fetchImpl = (async () => {
+        fetches += 1;
+        return new Response('{}', { status: 200 });
+      }) as never;
+      await expect(
+        executeWorkerStep(
+          app,
+          1,
+          { releaseId: 1, stepId: 's' },
+          { actor: 't', providerDeps: { fetchImpl } },
+        ),
+      ).rejects.toThrow(/worker execution for run 1 failed|local-only/);
+      expect(fetches).toBe(0);
     });
   });
 });

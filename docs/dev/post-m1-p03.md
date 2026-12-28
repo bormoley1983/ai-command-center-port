@@ -548,6 +548,29 @@ resume_step_key` is written atomically with the prompt;
   malformed/invented output and provider failures return 409 with
   zero proposals/intents. Auto-gathered hashes alone never mint a
   proposal, including for create-only and empty-checkFiles plans.
+- Worker execution (attempt 33, review c4d8f1a2): `executeWorkerStep`
+  enforces the frozen launch route — settings-revision drift after
+  approval holds with zero fetches, and local-only launches dispatch
+  with `localOnly` so the provider client denies a remote worker
+  before any request leaves the process. Resume checks command
+  completion before any worker I/O; intents, paths, proposal, and
+  settlement now commit in one write transaction (nested
+  `submitRunProposal`), so a failure after the first intent rolls
+  back cleanly. Worker output must equal the complete frozen
+  change set as a multiset (reordered complete output accepted;
+  omissions and duplicate masking refused).
+- Evidence binding (attempt 33, review c4d8f1a2 finding 3): on
+  POSIX the leaf is opened through the deepest held parent
+  descriptor (`/proc/self/fd/<fd>/<base>`), so a parent re-bound
+  after the snapshot cannot redirect the open; an unsupported
+  fd-relative open refuses with `unsupported:` rather than falling
+  back to a pathname open. Windows has no handle-relative open, so
+  there the pathname open remains bracketed by parent/file
+  re-verification before and after — the residual below applies
+  only to Windows: a foreign object installed before the first
+  observation and never reverted, with identical dev/ino/size at
+  every sample, is indistinguishable by any pathname API; every
+  between-sample swap (parent or leaf, either read) is refused.
 - Evidence binding (attempt 32, review 8f3c2a91 finding 1): a new
   fakeFs case holds a foreign parent (stable outside inode 99) whose
   leaf observations see a distinct stable outside file (inode 88,

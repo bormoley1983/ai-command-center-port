@@ -137,6 +137,7 @@ function merge(jar: Jar, res: { headers: Record<string, unknown> }) {
   }
 }
 
+let workerFetchCalls = 0;
 async function authedServer(
   app: AppDatabase,
   workspaceRoot?: string,
@@ -161,6 +162,7 @@ async function authedServer(
   // Tests that need a non-compliant worker override this via
   // WORKER_FETCH_OVERRIDE.
   const workerFetch = (async (_input: unknown, init?: { body?: unknown }) => {
+    workerFetchCalls += 1;
     const body =
       typeof init?.body === 'string'
         ? (JSON.parse(init.body) as { messages?: { content?: string }[] })
@@ -294,6 +296,53 @@ describe('P03 next-action / proceed / release-claim routes', () => {
           { n: number } | undefined
       )?.n,
     ).toBe(proposalsBefore);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('granted-but-unexecuted command blocks resume before any worker fetch (review c4d8f1a2 finding 2)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-granted-'));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    // Grant the command (approval recorded) without executing it.
+    app
+      .statement(
+        "INSERT INTO command_approvals (id, run_id, command_id, target_plan_revision, status, display_json, requested_at) VALUES (1, 1, 'cmd-a', 1, 'granted', '{}', ?)",
+      )
+      .run('2026-12-26T00:00:00.000Z');
+    workerFetchCalls = 0;
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(409);
+    expect(workerFetchCalls).toBe(0);
+    expect(app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()).toEqual({
+      n: 0,
+    });
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
