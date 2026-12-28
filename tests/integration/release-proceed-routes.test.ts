@@ -38,6 +38,7 @@ import {
 } from '../../src/server/auth/credentials.js';
 import { authRoutes } from '../../src/server/routes/auth.js';
 import { runRoutes, type InspectFs } from '../../src/server/routes/runs.js';
+import { saveProviderSettings } from '../../src/server/provider/settings.js';
 
 /** InspectFs wrapper counting file opens/reads (spy on inspection). */
 function countingFs(counter: { opens: number; reads: number }): InspectFs {
@@ -155,9 +156,65 @@ async function authedServer(
     rateLimiter: new LoginRateLimiter(),
     cookieSecure: false,
   });
+  // Worker-execution fake: echo the frozen plan's changes (write
+  // plans) or produce goal-specific analysis (analysis plans).
+  // Tests that need a non-compliant worker override this via
+  // WORKER_FETCH_OVERRIDE.
+  const workerFetch = (async (_input: unknown, init?: { body?: unknown }) => {
+    const body =
+      typeof init?.body === 'string'
+        ? (JSON.parse(init.body) as { messages?: { content?: string }[] })
+        : undefined;
+    const userContent = body?.messages?.at(-1)?.content ?? '';
+    let changes: unknown[] = [];
+    try {
+      changes =
+        (JSON.parse(userContent) as { steps?: { changes?: unknown[] }[] }).steps?.flatMap(
+          (s) => s.changes ?? [],
+        ) ?? [];
+    } catch {
+      /* fall through to analysis */
+    }
+    const payload =
+      changes.length > 0
+        ? { schemaVersion: 1, summary: 'worker performed the planned changes', changes }
+        : {
+            schemaVersion: 1,
+            summary: 'worker inspected the goal',
+            analysis: 'analysis: goal inspected against the read scope',
+          };
+    return new Response(
+      JSON.stringify({
+        id: 'chatcmpl-test',
+        object: 'chat.completion',
+        created: 0,
+        model: 'fake-local',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: JSON.stringify(payload) },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as never;
+  saveProviderSettings(
+    app,
+    {
+      endpoint: 'http://127.0.0.1:1',
+      defaultModel: 'fake-local',
+      models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+      roleOverrides: {},
+      reviewerAlternatives: [],
+    },
+    0,
+  );
   await server.register(runRoutes, {
     db: app,
-    providerDeps: { fetchImpl: (async () => new Response('{}', { status: 200 })) as never },
+    providerDeps: { fetchImpl: workerFetch },
     ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
     ...(inspectFs !== undefined ? { inspectFs } : {}),
     ...(onBeforeRepairTransaction !== undefined ? { onBeforeRepairTransaction } : {}),

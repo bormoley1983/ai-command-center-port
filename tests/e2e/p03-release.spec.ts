@@ -72,7 +72,19 @@ async function configureProvider(page: Page): Promise<void> {
 
 test.beforeEach(async () => {
   sandbox = createSandbox('e2e-p03-');
-  fake = await startLitellmFake({ responseText: planJson('P03 browser plan') });
+  fake = await startLitellmFake({
+    responseText: planJson('P03 browser plan'),
+    responsesBySubstring: [
+      {
+        substring: 'WORKER for an approved plan',
+        responseText: JSON.stringify({
+          schemaVersion: 1,
+          summary: 'worker performed the planned changes',
+          changes: [{ operation: 'create', path: 'src/x.ts' }],
+        }),
+      },
+    ],
+  });
 });
 
 // The fake's response is fixed at startup (beforeEach runs before
@@ -82,7 +94,18 @@ async function replaceFake(
   extra: Parameters<typeof startLitellmFake>[0] = {},
 ): Promise<void> {
   await fake.close();
-  fake = await startLitellmFake({ responseText, ...extra });
+  const routes = [
+    {
+      substring: 'WORKER for an approved plan',
+      responseText: JSON.stringify({
+        schemaVersion: 1,
+        summary: 'worker inspected the goal',
+        analysis: 'analysis: the goal was inspected against the read scope',
+      }),
+    },
+    ...(extra.responsesBySubstring ?? []),
+  ];
+  fake = await startLitellmFake({ responseText, ...extra, responsesBySubstring: routes });
 }
 
 function readOnlyPlanJson(goal: string): string {
@@ -328,7 +351,8 @@ test('Overlapping Proceed Starts settle to a single release', async ({ page }) =
   expect(proposalsRes.ok(), await proposalsRes.text()).toBeTruthy();
   const proposalsBody = (await proposalsRes.json()) as { proposals: { id: string }[] };
   expect(proposalsBody.proposals).toHaveLength(1);
-  expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(1);
+  // Exactly two provider calls: one plan + one worker execution.
+  expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(2);
 });
 
 test('read-only plan proposes from service-owned evidence and reaches Reviewing', async ({
@@ -398,6 +422,14 @@ test('valid independent reviewer approves a P03-produced proposal through /revie
   await replaceFake(readOnlyPlanJson('P03 valid review plan'), {
     responsesBySubstring: [
       {
+        substring: 'WORKER for an approved plan',
+        responseText: JSON.stringify({
+          schemaVersion: 1,
+          summary: 'worker inspected the goal',
+          analysis: 'analysis: the goal was inspected against the read scope',
+        }),
+      },
+      {
         substring: 'READ-ONLY reviewer',
         responseText: JSON.stringify({
           schemaVersion: 1,
@@ -418,9 +450,11 @@ test('valid independent reviewer approves a P03-produced proposal through /revie
     await page.request.get(`/api/v1/runs/${String(runId)}/proposals`, {
       headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
     })
-  ).json()) as { proposals: { id: string; digest?: string }[] };
+  ).json()) as { proposals: { id: string; proposalDigest: string }[] };
   expect(proposalsBody.proposals).toHaveLength(1);
-  const proposalDigest = proposalsBody.proposals[0]!.digest;
+  const proposalId = proposalsBody.proposals[0]!.id;
+  const proposalDigest = proposalsBody.proposals[0]!.proposalDigest;
+  expect(proposalDigest).toBeTruthy();
   const reviewRes = await page.request.post(`/api/v1/runs/${String(runId)}/review`, {
     data: {},
     headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
@@ -430,19 +464,36 @@ test('valid independent reviewer approves a P03-produced proposal through /revie
     status?: string;
     applied?: boolean;
     invocation?: {
+      id?: string;
       status?: string;
       proposalId?: string;
       proposalDigest?: string;
-      verified?: boolean;
     };
   };
   expect(reviewBody.status).toBe('completed');
   expect(reviewBody.applied).toBe(true);
   expect(reviewBody.invocation?.status).toBe('completed');
-  expect(reviewBody.invocation?.proposalId).toBe(proposalsBody.proposals[0]!.id);
-  if (proposalDigest !== undefined) {
-    expect(reviewBody.invocation?.proposalDigest).toBe(proposalDigest);
-  }
+  expect(reviewBody.invocation?.proposalId).toBe(proposalId);
+  expect(reviewBody.invocation?.proposalDigest).toBe(proposalDigest);
+  const detailRes = await page.request.get(
+    `/api/v1/runs/${String(runId)}/proposals/${proposalId}`,
+    { headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) } },
+  );
+  expect(detailRes.ok(), await detailRes.text()).toBeTruthy();
+  const detail = (await detailRes.json()) as {
+    proposal: { proposalDigest: string };
+    reviews: {
+      verified?: boolean;
+      proposalDigest?: string;
+      verifiedInvocationId?: string | null;
+    }[];
+    invocationId?: string;
+  };
+  expect(detail.proposal.proposalDigest).toBe(proposalDigest);
+  const verifiedReview = detail.reviews.find((r) => r.verified === true);
+  expect(verifiedReview).toBeDefined();
+  expect(verifiedReview?.proposalDigest).toBe(proposalDigest);
+  expect(verifiedReview?.verifiedInvocationId).toBe(reviewBody.invocation?.id);
   await page.reload();
   await selectRunById(page, alias, runId);
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Awaiting acceptance/i, {

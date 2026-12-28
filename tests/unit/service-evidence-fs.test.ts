@@ -85,6 +85,7 @@ function fakeFs(state: {
   restoreBetweenReads?: boolean;
   secondReadForeign?: boolean;
   restoreForeignBetweenReads?: boolean;
+  foreignParentOpen?: boolean;
   parentSnapMismatch?: boolean;
   realpathDrift?: boolean;
 }): InspectFs {
@@ -97,6 +98,7 @@ function fakeFs(state: {
   let swappedOnRealpath = false;
   let swappedOnOpen = false;
   let swappedMidRead = false;
+  let foreignParentOpened = false;
   const fdStats = new Map<number, FakeStat>();
   let nextFd = 42;
   const current = (): { rootIno: number; subIno: number; fileIno: number } => {
@@ -129,6 +131,9 @@ function fakeFs(state: {
       return stat(c.rootIno, 0, false);
     }
     if (p === '/root/sub') {
+      if (state.foreignParentOpen && foreignParentOpened) {
+        return stat(99, 0, false);
+      }
       if (state.parentSnapMismatch && parentLstats === 0) {
         return stat(state.subIno + 1000, 0, false);
       }
@@ -142,6 +147,9 @@ function fakeFs(state: {
       return stat(c.subIno, 0, false);
     }
     if (p === '/root/sub/data.txt' || p === '/root/top.txt') {
+      if (state.foreignParentOpen && foreignParentOpened) {
+        return stat(88, 8);
+      }
       if (state.firstFileMissing && lstats <= 3) {
         throw new Error(`ENOENT ${p}`);
       }
@@ -171,11 +179,17 @@ function fakeFs(state: {
       if (state.fileOpenThrows && !isDir) {
         throw new Error('file open failure');
       }
+      if (state.foreignParentOpen && isSub && !foreignParentOpened) {
+        foreignParentOpened = true;
+      }
       if (state.restoreBetweenReads && !isDir && fileOpens >= 2) {
         swappedMidRead = false;
       }
       if (!isDir) {
         fileOpens += 1;
+        if (state.foreignParentOpen && foreignParentOpened && state.counter) {
+          state.counter.foreignOpens = (state.counter.foreignOpens ?? 0) + 1;
+        }
         if (state.restoreForeignBetweenReads && swappedMidRead && state.counter) {
           state.counter.foreignOpens = (state.counter.foreignOpens ?? 0) + 1;
         }
@@ -201,7 +215,7 @@ function fakeFs(state: {
         isRoot
           ? stat(state.rootFdBad ? 99 : c.rootIno, 0, false)
           : isSub
-            ? stat(c.subIno, 0, false)
+            ? stat(state.foreignParentOpen && foreignParentOpened ? 99 : c.subIno, 0, false)
             : stat(c.fileIno, 5),
       );
       return fd;
@@ -222,6 +236,10 @@ function fakeFs(state: {
       return captured ?? stat(current().fileIno, 5);
     }) as unknown as InspectFs['fstatSync'],
     readSync: ((_fd: number, buffer: Buffer, offset: number, length: number) => {
+      if (state.foreignParentOpen && foreignParentOpened) {
+        Buffer.from('FOREIGN!').copy(buffer, offset);
+        return Math.min(length, 8);
+      }
       readCalls += 1;
       if (state.counter) {
         state.counter.reads += 1;
@@ -726,6 +744,21 @@ describe('serviceEvidenceFor fs injection', () => {
         restoreForeignBetweenReads: true,
         counter,
       }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+    expect(ev?.findings).toEqual([]);
+    expect(counter.foreignOpens).toBe(0);
+    expect(ev?.contentDigests).not.toContain(createHash('sha256').update('FOREIGN!').digest('hex'));
+  });
+
+  it('refuses when the parent descriptor captures a foreign parent while leaf observations see a stable outside file', () => {
+    const counter = { opens: 0, reads: 0, foreignOpens: 0 };
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, foreignParentOpen: true, counter }),
       '1:1',
     );
     expect(ev?.contentOk).toBe(false);

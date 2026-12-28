@@ -110,6 +110,7 @@ import {
   workerResumeStepId,
 } from '../launch/release.js';
 import { materializeWorkerProposal } from '../launch/worker-proposal.js';
+import { executeWorkerStep } from '../launch/worker-execution.js';
 import { buildProposalDiff } from '../workspace/fix-diff.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import {
@@ -2820,13 +2821,51 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               );
               return result;
             }
-            const proposal = runIdempotent(
+            const proposal = await runIdempotentAsync(
               db,
               {
                 key: `worker-resume-proposal-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
                 resourceType: 'run.worker.proposal',
                 intent: resumeIntent,
-                apply: () => {
+                apply: async () => {
+                  assertLiveReservation();
+                  const serviceEvidenceForProposal = {
+                    source: 'service-owned' as const,
+                    observedAt: serviceEvidence!.observedAt!,
+                    inspectedPaths: serviceEvidence!.inspectedPaths!,
+                    stepDigests: serviceEvidence!.stepDigests!,
+                    contentDigests: serviceEvidence!.contentDigests,
+                    findings: serviceEvidence!.findings,
+                    planRevision: serviceEvidence!.planRevision,
+                    contentOk: serviceEvidence!.contentOk,
+                    releaseId: reservation.releaseId,
+                    stepId: workerResumeStepId(
+                      runId,
+                      reservation.releaseId,
+                      approvalCount,
+                      generation,
+                    ),
+                  };
+                  // Goal-specific worker work: the authorized worker
+                  // role produces analysis/changes against the frozen
+                  // plan. Auto-gathered hashes alone never mint a
+                  // proposal (review 8f3c2a91 finding 2).
+                  const workerOutput = await executeWorkerStep(
+                    db,
+                    runId,
+                    {
+                      releaseId: reservation.releaseId,
+                      stepId: serviceEvidenceForProposal.stepId,
+                      serviceEvidence: serviceEvidenceForProposal,
+                    },
+                    {
+                      actor,
+                      now: opts.now,
+                      ...(opts.providerDeps === undefined
+                        ? {}
+                        : { providerDeps: opts.providerDeps }),
+                    },
+                  );
                   assertLiveReservation();
                   return {
                     ...materializeWorkerProposal(
@@ -2840,6 +2879,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                           approvalCount,
                           generation,
                         ),
+                        workerOutput,
                         serviceEvidence: {
                           source: 'service-owned' as const,
                           observedAt: serviceEvidence!.observedAt!,

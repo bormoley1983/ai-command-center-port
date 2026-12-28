@@ -538,6 +538,28 @@ resume_step_key` is written atomically with the prompt;
   proposal digest) is demonstrated at the dispatch level in
   tests/integration/review-dispatch.test.ts; P03's ordinary-control
   e2e demonstrates fail-closed dispatch only.
+- Worker execution (attempt 32, review 8f3c2a91 finding 2): Resume
+  now invokes the authorized worker role (`launch/worker-execution.ts`)
+  with the frozen plan, read scope, and service-owned evidence. The
+  worker must return goal-specific output — a non-empty `analysis`
+  for analysis plans, or `changes` exactly matching frozen plan
+  changes for write plans (findings must cite inspected digests).
+  `materializeWorkerProposal` re-validates and refuses without it;
+  malformed/invented output and provider failures return 409 with
+  zero proposals/intents. Auto-gathered hashes alone never mint a
+  proposal, including for create-only and empty-checkFiles plans.
+- Evidence binding (attempt 32, review 8f3c2a91 finding 1): a new
+  fakeFs case holds a foreign parent (stable outside inode 99) whose
+  leaf observations see a distinct stable outside file (inode 88,
+  FOREIGN bytes) from the first leaf observation onward; the held
+  parent descriptor's fstat disagrees with its pre-open snapshot,
+  so inspection refuses before any file open (zero foreign opens).
+  The residual statement below is unchanged in substance: Node
+  exposes no handle-relative open on Windows, so a foreign object
+  installed before the first observation and never reverted, with
+  identical dev/ino/size at every sample, is indistinguishable by
+  any pathname API; every between-sample swap (parent or leaf,
+  either read) is refused.
 - Evidence binding (attempt 31): `contentDigests` stays parallel
   to `inspectedPaths` (directory identity markers included) so
   findings pair by position without compaction shifts. Evidence

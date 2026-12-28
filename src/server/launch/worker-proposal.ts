@@ -29,6 +29,7 @@ import { WRITE_KINDS, type WriteChange, type WriteChangeOperation } from '../run
 import { recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
 import { submitRunProposal } from '../commands/orchestration.js';
 import { getRelease } from './release.js';
+import type { WorkerOutput } from './worker-execution.js';
 
 const KIND_BY_OPERATION: Record<WriteChangeOperation, string> = {
   edit: 'file_edit',
@@ -63,6 +64,8 @@ export interface WorkerProposalInput {
      *  and hashed (not a missing/oversize/escape marker). */
     contentOk?: boolean;
   };
+  /** Goal-specific output produced by the worker role. Required. */
+  workerOutput?: WorkerOutput;
 }
 
 export function materializeWorkerProposal(
@@ -140,6 +143,36 @@ export function materializeWorkerProposal(
     }
     return frozenChanges.every((change) => change.operation === 'create' || found.has(change.path));
   };
+  // Worker output is required for every proposal: service-owned
+  // evidence alone (auto-gathered hashes) is not work performed.
+  // Re-validate here so a direct caller cannot bypass executeWorkerStep.
+  const workerOutput = input.workerOutput;
+  if (
+    workerOutput === undefined ||
+    typeof workerOutput.summary !== 'string' ||
+    workerOutput.summary.trim() === '' ||
+    (frozenChanges.length === 0 &&
+      (typeof workerOutput.analysis !== 'string' || workerOutput.analysis.trim() === '')) ||
+    (frozenChanges.length > 0 && (workerOutput.changes?.length ?? 0) === 0) ||
+    (workerOutput.changes ?? []).some(
+      (change) =>
+        !frozenChanges.some(
+          (frozen) =>
+            frozen.operation === change.operation &&
+            frozen.path === change.path &&
+            (frozen.destination ?? undefined) === (change.destination ?? undefined),
+        ),
+    ) ||
+    (workerOutput.findings ?? []).some((f) => {
+      const idx = (evidence?.inspectedPaths ?? []).indexOf(f.path);
+      return idx === -1 || (evidence?.contentDigests ?? [])[idx] !== f.digest;
+    })
+  ) {
+    throw new RunError(
+      409,
+      `worker proposal for run ${String(input.runId)} requires goal-specific worker output validated against the frozen plan`,
+    );
+  }
   if (frozenChanges.length === 0) {
     // Analysis-only work requires service-owned evidence gathered
     // by the server at resume time; absent evidence holds the step
@@ -176,7 +209,8 @@ export function materializeWorkerProposal(
         analysisResult: {
           source: 'service-owned',
           evidence: input.serviceEvidence,
-          findings: input.serviceEvidence.findings ?? [],
+          findings: workerOutput.findings ?? input.serviceEvidence.findings ?? [],
+          workerOutput,
           goal: current.goal,
           planRevision: current.revision,
           releaseId: input.releaseId,
@@ -222,7 +256,7 @@ export function materializeWorkerProposal(
     }
     return canonical;
   };
-  const supplied = frozenChanges.map(canonicalize);
+  const supplied = workerOutput.changes!.map(canonicalize);
   const uniqueChanges: WriteChange[] = [];
   const seen = new Set<string>();
   const destinationOwners = new Map<string, string>();
@@ -262,6 +296,7 @@ export function materializeWorkerProposal(
           stepId: input.stepId,
           planRevision: current.revision,
           change,
+          workerSummary: workerOutput.summary,
         },
       },
       { now: deps.now },
