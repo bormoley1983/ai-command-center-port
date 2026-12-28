@@ -39,7 +39,9 @@ function planJson(goal: string): string {
       },
     ],
     roleAssignments: { coordinator: 'fake-local', worker: 'fake-local', reviewer: 'fake-local' },
-    readScope: ['src/'],
+    // A real inspected file: directory identity alone is not
+    // content evidence for a write plan.
+    readScope: ['src/main.txt'],
     commands: [],
   });
 }
@@ -72,6 +74,53 @@ test.beforeEach(async () => {
   sandbox = createSandbox('e2e-p03-');
   fake = await startLitellmFake({ responseText: planJson('P03 browser plan') });
 });
+
+// The fake's response is fixed at startup (beforeEach runs before
+// the test body), so plan-variant tests replace it before launch.
+async function replaceFake(responseText: string): Promise<void> {
+  await fake.close();
+  fake = await startLitellmFake({ responseText });
+}
+
+function readOnlyPlanJson(goal: string): string {
+  return JSON.stringify({
+    goal,
+    steps: [
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'inspect only',
+      },
+    ],
+    roleAssignments: { coordinator: 'fake-local', worker: 'fake-local', reviewer: 'fake-local' },
+    readScope: ['src/main.txt'],
+    commands: [],
+  });
+}
+
+function questionPlanJson(goal: string): string {
+  return JSON.stringify({
+    goal,
+    steps: [
+      {
+        kind: 'question',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'need clarification',
+      },
+    ],
+    roleAssignments: { coordinator: 'fake-local', worker: 'fake-local', reviewer: 'fake-local' },
+    readScope: ['src/main.txt'],
+    commands: [],
+  });
+}
 
 test.afterEach(async () => {
   await fake.close();
@@ -277,4 +326,128 @@ test('Overlapping Proceed Starts settle to a single release', async ({ page }) =
   const proposalsBody = (await proposalsRes.json()) as { proposals: { id: string }[] };
   expect(proposalsBody.proposals).toHaveLength(1);
   expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(1);
+});
+
+test('read-only plan proposes from service-owned evidence and reaches Reviewing', async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await replaceFake(readOnlyPlanJson('P03 read-only plan'));
+  await signIn(page);
+  const { runId } = await launchAndApprove(page);
+  await page.getByTestId('proceed-approved-plan').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
+    timeout: 15_000,
+  });
+  await page.getByTestId('resume-worker-step').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+    timeout: 15_000,
+  });
+  // Independent of worker output: the persisted proposal carries
+  // service-owned evidence for the inspected file.
+  const proposalsRes = await page.request.get(`/api/v1/runs/${String(runId)}/proposals`, {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  expect(proposalsRes.ok(), await proposalsRes.text()).toBeTruthy();
+  const proposalsBody = (await proposalsRes.json()) as {
+    proposals: { id: string; analysisResult?: string }[];
+  };
+  expect(proposalsBody.proposals).toHaveLength(1);
+  const analysis = JSON.parse(proposalsBody.proposals[0]!.analysisResult ?? 'null') as {
+    source: string;
+    evidence: { inspectedPaths: string[]; contentOk: boolean };
+  };
+  expect(analysis.source).toBe('service-owned');
+  expect(analysis.evidence.inspectedPaths).toEqual(['src/main.txt']);
+  expect(analysis.evidence.contentOk).toBe(true);
+});
+
+test('question plan is presented as an ordinary plan step, not auto-executed', async ({ page }) => {
+  test.setTimeout(90_000);
+  await replaceFake(questionPlanJson('P03 question plan'));
+  await signIn(page);
+  const alias = await ensureProjectWithPrefix(
+    page,
+    `e2e-p03-${randomUUID().slice(0, 6)}-`,
+    createNonGitProject(sandbox, 1).path,
+  );
+  await configureProvider(page);
+  const projectIdResponse = await page.request.get('/api/v1/projects', {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  const projects = (await projectIdResponse.json()) as {
+    projects: { id: number; alias: string }[];
+  };
+  const project = projects.projects.find((p) => p.alias === alias)!;
+  const settingsRes = await page.request.get('/api/v1/provider/settings', {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  const settingsBody = (await settingsRes.json()) as { settings: { revision: number } | null };
+  const launch = await page.request.post(`/api/v1/projects/${String(project.id)}/task-launches`, {
+    data: {
+      title: 'P03 browser run',
+      goal: 'P03 question plan',
+      inQueue: true,
+      startPlanning: true,
+      expectedModeRevision: 1,
+      expectedSettingsRevision: settingsBody.settings?.revision ?? 1,
+    },
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+  });
+  expect(launch.ok(), await launch.text()).toBeTruthy();
+  const dispatch = (await launch.json()) as { data: { runId?: number } };
+  await selectRunById(page, alias, dispatch.data.runId!);
+  // The question step is presented read-only for operator
+  // decision; it does not auto-ask or auto-execute.
+  await expect(page.getByTestId('plan-step-0')).toContainText(/question/i, {
+    timeout: 15_000,
+  });
+  await expect(page.getByTestId('question-controls')).toHaveCount(0);
+  await expect(page.getByTestId('approve-plan')).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('approve-plan').click();
+  await expect(page.getByTestId('proceed-approved-plan')).toBeVisible({ timeout: 15_000 });
+});
+
+test('denial through reject-plan holds the release until a later approval', async ({ page }) => {
+  test.setTimeout(90_000);
+  await signIn(page);
+  const alias = await ensureProjectWithPrefix(
+    page,
+    `e2e-p03-${randomUUID().slice(0, 6)}-`,
+    createNonGitProject(sandbox, 1).path,
+  );
+  await configureProvider(page);
+  const projectIdResponse = await page.request.get('/api/v1/projects', {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  const projects = (await projectIdResponse.json()) as {
+    projects: { id: number; alias: string }[];
+  };
+  const project = projects.projects.find((p) => p.alias === alias)!;
+  const settingsRes = await page.request.get('/api/v1/provider/settings', {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  const settingsBody = (await settingsRes.json()) as { settings: { revision: number } | null };
+  const launch = await page.request.post(`/api/v1/projects/${String(project.id)}/task-launches`, {
+    data: {
+      title: 'P03 browser run',
+      goal: 'P03 denial plan',
+      inQueue: true,
+      startPlanning: true,
+      expectedModeRevision: 1,
+      expectedSettingsRevision: settingsBody.settings?.revision ?? 1,
+    },
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+  });
+  expect(launch.ok(), await launch.text()).toBeTruthy();
+  const dispatch = (await launch.json()) as { data: { runId?: number } };
+  await selectRunById(page, alias, dispatch.data.runId!);
+  await expect(page.getByTestId('reject-plan')).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('reject-plan').click();
+  await expect(page.getByTestId('proceed-approved-plan')).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByTestId('run-detail-state')).not.toHaveText(/Executing/i);
+  // A later approval through the ordinary control offers Proceed again.
+  await expect(page.getByTestId('approve-plan')).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('approve-plan').click();
+  await expect(page.getByTestId('proceed-approved-plan')).toBeVisible({ timeout: 15_000 });
 });

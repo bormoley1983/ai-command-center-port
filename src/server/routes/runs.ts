@@ -369,6 +369,8 @@ export function serviceEvidenceFor(
   source: 'service-owned';
   inspectedPaths: string[];
   stepDigests: string[];
+  /** Hashes of file contents actually read through a descriptor. */
+  contentDigests: string[];
   contentOk: boolean;
 } | null {
   const fs = fsx ?? { lstatSync, realpathSync, openSync, fstatSync, readSync, closeSync };
@@ -409,6 +411,7 @@ export function serviceEvidenceFor(
           source: 'service-owned' as const,
           inspectedPaths,
           stepDigests: inspectedPaths.map((rel) => `root-unstable:${rel}`),
+          contentDigests: [],
           contentOk: false,
         };
       }
@@ -417,6 +420,7 @@ export function serviceEvidenceFor(
         source: 'service-owned' as const,
         inspectedPaths,
         stepDigests: inspectedPaths.map((rel) => `root-unstable:${rel}`),
+        contentDigests: [],
         contentOk: false,
       };
     }
@@ -428,6 +432,7 @@ export function serviceEvidenceFor(
       source: 'service-owned',
       inspectedPaths,
       stepDigests,
+      contentDigests: [],
       contentOk: false,
     };
   }
@@ -543,13 +548,40 @@ export function serviceEvidenceFor(
       return `missing:${rel}`;
     }
     // Directory scope entries (trailing slash) are inspected by
-    // identity, not by content read: a stable, non-symlink
-    // directory yields a hex identity digest so contentOk can
-    // hold without opening a directory descriptor.
+    // identity, not by content read. Canonical containment is
+    // checked here (before the identity is trusted): the
+    // canonical path must stay under the authorized root, and
+    // the root identity is re-verified after resolution.
     if (normalized.endsWith('/')) {
-      return createHash('sha256')
-        .update(`dir:${String(firstFile.dev)}:${String(firstFile.ino)}`)
-        .digest('hex');
+      try {
+        const real = fs.realpathSync(join(rootPath, normalized));
+        const rootNorm = rootPath.replace(/\\/g, '/').replace(/\/$/, '');
+        const realNorm = real.replace(/\\/g, '/');
+        if (
+          realNorm !== rootNorm &&
+          !realNorm.toLowerCase().startsWith(`${rootNorm.toLowerCase()}/`)
+        ) {
+          return `escape:${rel}`;
+        }
+      } catch {
+        return `missing:${rel}`;
+      }
+      if (expectedRootIdentity !== undefined) {
+        try {
+          const rootNow = fs.lstatSync(rootPath);
+          if (
+            rootNow.isSymbolicLink() ||
+            !rootNow.isDirectory() ||
+            `${String(rootNow.dev)}:${String(rootNow.ino)}` !== expectedRootIdentity
+          ) {
+            return `root-unstable:${rel}`;
+          }
+        } catch {
+          return `root-unstable:${rel}`;
+        }
+      }
+      // Non-hex marker: a directory identity is not file content.
+      return `dir:${String(firstFile.dev)}:${String(firstFile.ino)}`;
     }
     let real: string;
     try {
@@ -730,13 +762,17 @@ export function serviceEvidenceFor(
   });
   // Content is verified only when EVERY inspected path was
   // actually read: one readable file never masks a failed
-  // required check.
+  // required check. Directory entries count via their identity
+  // marker; file entries must be content hashes.
   const contentOk =
-    inspectedPaths.length > 0 && contentDigests.every((digest) => /^[0-9a-f]{64}$/.test(digest));
+    inspectedPaths.length > 0 &&
+    contentDigests.every((digest) => /^[0-9a-f]{64}$/.test(digest) || /^dir:\d+:\d+$/.test(digest));
+  const fileContentDigests = contentDigests.filter((digest) => /^[0-9a-f]{64}$/.test(digest));
   return {
     source: 'service-owned',
     inspectedPaths,
     stepDigests: [...stepDigests, ...contentDigests],
+    contentDigests: fileContentDigests,
     contentOk,
   };
 }

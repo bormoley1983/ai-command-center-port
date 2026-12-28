@@ -6,7 +6,7 @@
  * @vitest-environment node
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -72,12 +72,14 @@ function fakeFs(state: {
   swapOnOpen?: boolean;
   rootFdBad?: boolean;
   rootFstatThrows?: boolean;
+  rootLstatThrowsAfter?: number;
   firstFileMissing?: boolean;
   counter?: { opens: number; reads: number };
   eof?: boolean;
 }): InspectFs {
   let closes = 0;
   let lstats = 0;
+  let rootLstats = 0;
   let fileOpens = 0;
   let swappedOnRealpath = false;
   let swappedOnOpen = false;
@@ -99,9 +101,13 @@ function fakeFs(state: {
   };
   const lstatSync = ((raw: string): FakeStat => {
     lstats += 1;
-    const p = raw.replace(/\\/g, '/');
+    const p = raw.replace(/\\/g, '/').replace(/\/+$/, '');
     const c = current();
     if (p === '/root') {
+      rootLstats += 1;
+      if (state.rootLstatThrowsAfter !== undefined && rootLstats > state.rootLstatThrowsAfter) {
+        throw new Error('root lstat failure');
+      }
       return stat(c.rootIno, 0, false);
     }
     if (p === '/root/sub') {
@@ -354,6 +360,53 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(reads).toBe(0);
   });
 
+  it('fails closed across a swap/restore within one traversal (foreign bytes never trusted)', () => {
+    const counter = { opens: 0, reads: 0 };
+    // First file opens on the foreign replacement; the original
+    // is restored before the second file, which is then read.
+    // The traversal must still fail closed overall.
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({
+        rootIno: 1,
+        subIno: 2,
+        fileIno: 3,
+        postOpen: { fileIno: 88 },
+        swapOnOpen: true,
+        counter,
+      }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+    // No file contributed a trusted content hash: the second
+    // file's pre-open walk still saw the swapped state.
+    expect(ev?.stepDigests.filter((d) => /^[0-9a-f]{64}$/.test(d))).toHaveLength(0);
+    expect(ev?.inspectedPaths).toEqual(['sub/data.txt', 'top.txt']);
+  });
+
+  it('closes every descriptor it opens on the success path', () => {
+    const base = fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 });
+    let opens = 0;
+    let closes = 0;
+    const counting: InspectFs = {
+      ...base,
+      openSync: ((...args: Parameters<typeof base.openSync>) => {
+        opens += 1;
+        return base.openSync(...args);
+      }) as InspectFs['openSync'],
+      closeSync: ((fd: number) => {
+        closes += 1;
+        base.closeSync(fd);
+      }) as InspectFs['closeSync'],
+    };
+    const ev = serviceEvidenceFor(seed(), 1, counting, '1:1');
+    expect(ev?.contentOk).toBe(true);
+    expect(opens).toBeGreaterThanOrEqual(3);
+    expect(closes).toBe(opens);
+  });
+
   it('inspects a trailing-slash directory scope by identity (real fs)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'p03-dir-scope-'));
     mkdirSync(join(dir, 'src'));
@@ -364,8 +417,73 @@ describe('serviceEvidenceFor fs injection', () => {
     const ev = serviceEvidenceFor(app, 1);
     expect(ev?.inspectedPaths).toEqual(['src/']);
     expect(ev?.contentOk).toBe(true);
-    expect(ev?.stepDigests.some((d) => /^[0-9a-f]{64}$/.test(d))).toBe(true);
+    // Directory identity is not file content: no content digests,
+    // only a non-hex identity marker in stepDigests.
+    expect(ev?.contentDigests).toEqual([]);
+    expect(ev?.stepDigests).toHaveLength(1);
+    expect(ev?.stepDigests[0]).toMatch(/^dir:\d+:\d+$/);
     app.close();
+  });
+
+  it('refuses a directory scope whose canonical path escapes the root', () => {
+    const app = seed();
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["sub/"]');
+    const base = fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 });
+    const escaping: InspectFs = {
+      ...base,
+      realpathSync: ((p: string) =>
+        p.replace(/\\/g, '/').replace(/\/+$/, '').endsWith('/sub')
+          ? '/outside/sub'
+          : p) as InspectFs['realpathSync'],
+    };
+    const ev = serviceEvidenceFor(app, 1, escaping, '1:1');
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('escape:sub/');
+    app.close();
+  });
+
+  it('accepts a directory scope resolving to the root itself', () => {
+    const app = seed();
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["sub/"]');
+    const base = fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 });
+    const atRoot: InspectFs = {
+      ...base,
+      realpathSync: (() => '/root') as unknown as InspectFs['realpathSync'],
+    };
+    const ev = serviceEvidenceFor(app, 1, atRoot);
+    expect(ev?.contentOk).toBe(true);
+    expect(ev?.stepDigests[0]).toMatch(/^dir:\d+:\d+$/);
+    app.close();
+  });
+
+  it('refuses a directory scope when the post-resolution root re-check throws', () => {
+    const app = seed();
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["sub/"]');
+    // The first three root samples succeed (bound sample,
+    // parent-walk root sample, pre-open re-sample); the
+    // post-resolution re-check (3rd root sample) fails.
+    const ev = serviceEvidenceFor(
+      app,
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, rootLstatThrowsAfter: 3 }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('root-unstable:sub/');
+    app.close();
+  });
+
+  it('refuses a directory scope when the authorized root identity changed (real fs)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-dir-root-'));
+    mkdirSync(join(dir, 'src'));
+    const app = seed();
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["src/"]');
+    const ev = serviceEvidenceFor(app, 1, undefined, '99:99');
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('root-unstable:src/');
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('fails closed for a missing directory scope (real fs)', () => {

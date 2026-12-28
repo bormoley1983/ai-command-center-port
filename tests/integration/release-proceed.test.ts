@@ -662,6 +662,14 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
         )
         .get(runId)!.n,
     ).toBe(0);
+    // The slot is freed: a second run can reserve its own slot.
+    expect(
+      app
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM worker_step_reservations WHERE state = 'reserved'",
+        )
+        .get()!.n,
+    ).toBe(0);
     app.close();
   });
 

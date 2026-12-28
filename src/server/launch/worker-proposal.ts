@@ -48,6 +48,8 @@ export interface WorkerProposalInput {
     observedAt: string;
     inspectedPaths: string[];
     stepDigests: string[];
+    /** File-content hashes actually read through a descriptor. */
+    contentDigests?: string[];
     /** True when at least one inspected path was actually read
      *  and hashed (not a missing/oversize/escape marker). */
     contentOk?: boolean;
@@ -91,7 +93,7 @@ export function materializeWorkerProposal(
     if (
       input.serviceEvidence.inspectedPaths.length === 0 ||
       input.serviceEvidence.contentOk !== true ||
-      !input.serviceEvidence.stepDigests.some((d) => /^[0-9a-f]{64}$/.test(d))
+      (input.serviceEvidence.contentDigests?.length ?? 0) === 0
     ) {
       throw new RunError(
         409,
@@ -121,10 +123,14 @@ export function materializeWorkerProposal(
   // paths were declared); plan digests alone must not mint intents.
   const declaredFiles = input.serviceEvidence?.inspectedPaths ?? [];
   if (
-    declaredFiles.length > 0 &&
     (input.serviceEvidence?.contentOk !== true ||
-      !input.serviceEvidence.stepDigests.some((d) => /^[0-9a-f]{64}$/.test(d)))
+      (input.serviceEvidence.contentDigests?.length ?? 0) === 0 ||
+      declaredFiles.length === 0) &&
+    input.serviceEvidence !== undefined
   ) {
+    // Supplied evidence that is empty, content-free (including a
+    // directory-identity-only scope), or not contentOk must not
+    // mint intents.
     throw new RunError(
       409,
       `service-owned evidence for run ${String(input.runId)} read no inspected files`,

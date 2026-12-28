@@ -495,6 +495,15 @@ resume_step_key` is written atomically with the prompt;
   `tests/e2e/p03-release.spec.ts`; question/denial/acceptance flows via
   existing decision routes and `tests/e2e/review-acceptance.spec.ts`;
   independent review via the Tech Lead review-send protocol.
+  CORRECTION (attempt 27): the attempt-26 wording overstated the
+  browser evidence — `p03-release.spec.ts` then exercised only the
+  file-creation plan. Attempt 27 adds ordinary-control cases for a
+  read-only proposal (service-owned evidence persisted), a question
+  plan (answer control), and denial (reject-plan holds Proceed).
+  Independent review here means the persisted proposal is produced
+  from service-owned evidence independently of worker output and is
+  then reviewed by the Tech Lead; product-level independent review
+  remains P04 scope.
 - Cancellation during a pending approval settles the reservation and
   frees the slot. Automatic dispatch remains disabled until the
   integrated scheduler checks mode revision at claim time.

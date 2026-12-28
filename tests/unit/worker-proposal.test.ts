@@ -18,12 +18,14 @@ const SERVICE_EVIDENCE: {
   observedAt: string;
   inspectedPaths: string[];
   stepDigests: string[];
+  contentDigests: string[];
   contentOk: boolean;
 } = {
   source: 'service-owned' as const,
   observedAt: '2026-12-26T00:00:00.000Z',
   inspectedPaths: ['src/index.ts'],
   stepDigests: ['a'.repeat(64)],
+  contentDigests: ['b'.repeat(64)],
   contentOk: true,
 };
 
@@ -183,6 +185,65 @@ describe('materializeWorkerProposal', () => {
         { actor: 'test' },
       ),
     ).toThrow(/read no inspected files/);
+  });
+
+  it('refuses analysis evidence backed only by a directory identity', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 'resume-step-1-1-1-0',
+          serviceEvidence: {
+            ...SERVICE_EVIDENCE,
+            inspectedPaths: ['src/'],
+            stepDigests: ['dir:1:2'],
+            contentDigests: [],
+            contentOk: true,
+          },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/read no inspected files/);
+    expect(app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals').get()!.n).toBe(0);
+  });
+
+  it('refuses a write plan whose supplied evidence inspected no paths', () => {
+    seedPlan([filesStep([{ operation: 'create', path: 'src/x.ts' }])]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 'resume-step-1-1-1-0',
+          serviceEvidence: {
+            ...SERVICE_EVIDENCE,
+            inspectedPaths: [],
+            contentDigests: [],
+            contentOk: false,
+          },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/read no inspected files/);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposal_operations').get()!.n,
+    ).toBe(0);
   });
 
   it('persists service-owned evidence for write-free plans', () => {

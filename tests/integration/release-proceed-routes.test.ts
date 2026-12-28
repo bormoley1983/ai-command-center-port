@@ -766,6 +766,73 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('direct worker/commands/approval refuses a mode flip during discovery (write-time recheck)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-caps-flip-discovery-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    let probed = false;
+    const baseCaps = {
+      platform: process.platform,
+      arch: process.arch,
+      probedAt: '2026-12-07T12:00:00.000Z',
+      results: [],
+      isSupported: () => true,
+    };
+    // The command gate reads capabilities.results during discovery;
+    // flip the mode revision on that first access, after the
+    // route's initial authority gate has passed.
+    const caps = new Proxy(baseCaps, {
+      get(target, prop, receiver) {
+        if (!probed) {
+          probed = true;
+          app.statement('UPDATE projects SET launch_mode_revision = 2 WHERE id = 1').run();
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    }) as unknown as import('../../src/server/capabilities/index.js').CapabilityReport;
+    const { server, headers } = await authedServer(app, undefined, undefined, undefined, caps);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/commands/approval',
+      headers: { ...headers(), 'idempotency-key': 'cmd-flip-discovery-1' },
+      payload: {},
+    });
+    expect(probed).toBe(true);
+    expect(res.statusCode).toBe(409);
+    expect(
+      app
+        .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1')
+        .get()!.n,
+    ).toBe(0);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('worker/commands/approval honors injected capabilities', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'p03-caps-'));
     writeFileSync(join(dir, 'data.txt'), 'v1');
