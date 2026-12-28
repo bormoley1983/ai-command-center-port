@@ -103,15 +103,39 @@ export interface RunsPanelProps {
   refreshTick: number;
   /** Run to open on arrival (recovery deep-link). */
   focusedRunId?: number | null;
+  /** Attention actionRef the run was opened for (`question-<id>` for answers). */
+  focusedActionRef?: string | null;
+  /** Run state version the attention item was resolved at. */
+  focusedRevision?: number | null;
+  /** Draft text restored when returning to this card (P07). */
+  initialDraft?: { newGoal: string; answers: Record<string, string> };
+  /** Reports the live manual selection so the board can return to it. */
+  onSelectedRunChange?: (runId: number | null) => void;
+  /** Reports draft edits so the board can preserve them across navigation. */
+  onDraftChange?: (draft: { newGoal: string; answers: Record<string, string> }) => void;
 }
 
 export function RunsPanel(props: RunsPanelProps): JSX.Element {
-  const { cardId, projectId, busy, onSubmit, refreshTick, focusedRunId = null } = props;
+  const {
+    cardId,
+    projectId,
+    busy,
+    onSubmit,
+    refreshTick,
+    focusedRunId = null,
+    focusedActionRef = null,
+    focusedRevision = null,
+    onSelectedRunChange,
+    initialDraft,
+    onDraftChange,
+  } = props;
   const [runs, setRuns] = useState<RunRecord[] | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+  const onSelectedRunChangeRef = useRef(onSelectedRunChange);
+  onSelectedRunChangeRef.current = onSelectedRunChange;
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [newGoal, setNewGoal] = useState('');
+  const [newGoal, setNewGoal] = useState(initialDraft?.newGoal ?? '');
   const [localOnly, setLocalOnly] = useState(false);
   const [answerText, setAnswerText] = useState('');
   // F5-2: the cycle-cap confirmation content (loaded while the selected
@@ -122,6 +146,37 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // (run id + the confirmation's own run version + proposal digest) — a
   // refreshed confirmation for a different pause invalidates an older
   // consent, so a stale checkmark can never authorize a new revision.
+  const draftRef = useRef(initialDraft);
+  const reportDraft = useCallback(
+    (goal: string, answerKey: string | null, answer: string): void => {
+      const next = {
+        newGoal: goal,
+        answers: {
+          ...(draftRef.current?.answers ?? {}),
+          ...(answerKey ? { [answerKey]: answer } : {}),
+        },
+      };
+      draftRef.current = next;
+      onDraftChange?.(next);
+    },
+    [onDraftChange],
+  );
+  const clearSubmittedDraft = useCallback(
+    (submittedGoal: string | null, answerKey: string | null, answer: string): void => {
+      const current = draftRef.current ?? { newGoal: '', answers: {} };
+      const answers = { ...current.answers };
+      if (answerKey && answers[answerKey] === answer) {
+        delete answers[answerKey];
+      }
+      const next = {
+        newGoal: submittedGoal !== null && current.newGoal === submittedGoal ? '' : current.newGoal,
+        answers,
+      };
+      draftRef.current = next;
+      onDraftChange?.(next);
+    },
+    [onDraftChange],
+  );
   const [cycleCap, setCycleCap] = useState<CycleCapOptions | null>(null);
   const [cycleConsentKey, setCycleConsentKey] = useState<string | null>(null);
   const cycleCapGenRef = useRef(0);
@@ -141,20 +196,23 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
         return;
       }
       setRuns(list);
-      // Auto-select the latest run once (retry history: newest last).
-      setSelectedRunId((current) => {
-        if (current !== null && list.some((run) => run.id === current)) {
-          return current;
-        }
-        return list.length > 0 ? list[list.length - 1]!.id : null;
-      });
+      // Auto-select the latest run once (retry history: newest last),
+      // and report it so the parent origin keeps the live selection.
+      const nextSelection =
+        selectedRunId !== null && list.some((run) => run.id === selectedRunId)
+          ? selectedRunId
+          : list.length > 0
+            ? list[list.length - 1]!.id
+            : null;
+      setSelectedRunId(nextSelection);
+      onSelectedRunChangeRef.current?.(nextSelection);
       setLoadError(null);
     } catch (error) {
       if (runsGenRef.current === gen) {
         setLoadError(error instanceof Error ? error.message : 'Failed to load runs');
       }
     }
-  }, [cardId]);
+  }, [cardId, selectedRunId]);
 
   // Load runs on card mount + every event-driven refresh tick (the
   // loadRuns identity changes with cardId, so a card switch refetches).
@@ -244,14 +302,17 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // --- mutations -----------------------------------------------------------
 
   const handleCreateRun = async (): Promise<void> => {
-    const goal = newGoal.trim();
+    const rawGoal = newGoal;
+    const goal = rawGoal.trim();
     if (goal === '') {
       return;
     }
     await onSubmit('create run', (key) =>
       createRun(key, { cardId, projectId, goal }).then(async (result) => {
-        setNewGoal('');
+        setNewGoal((current) => (current === rawGoal ? '' : current));
+        clearSubmittedDraft(rawGoal, null, '');
         setSelectedRunId(result.run.id);
+        onSelectedRunChangeRef.current?.(result.run.id);
         await loadRuns();
       }),
     );
@@ -290,7 +351,8 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   };
 
   const handleAnswer = async (run: RunRecord, questionId: number): Promise<void> => {
-    const answer = answerText.trim();
+    const rawAnswer = answerText;
+    const answer = rawAnswer.trim();
     if (answer === '') {
       return;
     }
@@ -299,7 +361,8 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
         answer,
         expectedStateVersion: run.stateVersion,
       }).then(async () => {
-        setAnswerText('');
+        setAnswerText((current) => (current === rawAnswer ? '' : current));
+        clearSubmittedDraft(null, `${run.id}:${questionId}`, rawAnswer);
         await loadDetail(run.id);
       }),
     );
@@ -437,10 +500,43 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // detail matches the current selection.
   const detailMatches = run !== null && selectedRunId !== null && run.id === selectedRunId;
   const revision = detailMatches && detail !== null ? latestRevision(detail) : null;
+  const preferredQuestionId =
+    focusedActionRef?.startsWith('question-') === true
+      ? Number(focusedActionRef.slice('question-'.length))
+      : null;
+  const focusedQuestion =
+    preferredQuestionId !== null && detailMatches && detail !== null
+      ? (detail.questions.find((question) => question.id === preferredQuestionId) ?? null)
+      : null;
+  // A still-open question survives a state-version change and must
+  // stay visible; only an answered/absent exact question is stale.
+  const focusedQuestionAnswered = focusedQuestion !== null && focusedQuestion.state !== 'open';
+  const focusedQuestionSuperseded =
+    preferredQuestionId !== null &&
+    focusedQuestion === null &&
+    detailMatches &&
+    detail !== null &&
+    focusedRevision !== null &&
+    focusedRevision !== run?.stateVersion;
   const openQuestion =
     detailMatches && detail !== null
-      ? (detail.questions.find((question) => question.state === 'open') ?? null)
+      ? preferredQuestionId !== null
+        ? focusedQuestion?.state === 'open'
+          ? focusedQuestion
+          : null
+        : (detail.questions.find((question) => question.state === 'open') ?? null)
       : null;
+  const activeAnswerKey = openQuestion !== null ? `${run!.id}:${openQuestion.id}` : null;
+  useEffect(() => {
+    if (activeAnswerKey === null) {
+      return;
+    }
+    const saved = initialDraft?.answers?.[activeAnswerKey];
+    setAnswerText(saved ?? '');
+    // Restore once per detail/question load; typing reports through reportDraft.
+    // initialDraft is intentionally read at load time (the parent draft map
+    // is the source of truth and is updated on every keystroke).
+  }, [activeAnswerKey]);
   // F3 review P3 (gap 12): the failed-run reason comes from the SERVER
   // detail (persisted on the failed-transition event), not component
   // state — so reopening a failed run recovers the actionable reason.
@@ -448,6 +544,18 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
 
   return (
     <section className="runs-panel" aria-label="Runs" data-testid="runs-panel">
+      {focusedQuestionAnswered && focusedQuestion !== null && (
+        <p data-testid="attention-link-resolved" role="status">
+          The question you opened was answered: {focusedQuestion.answer ?? 'resolved'}. Showing the
+          current run state.
+        </p>
+      )}
+      {focusedQuestionSuperseded && (
+        <p data-testid="attention-link-superseded" role="status">
+          The question you opened is no longer present at this run version; pick a current question
+          explicitly before answering.
+        </p>
+      )}
       <h4>Runs</h4>
 
       {loadError !== null && (
@@ -477,6 +585,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                 className={item.id === selectedRunId ? 'run-button run-selected' : 'run-button'}
                 onClick={() => {
                   setSelectedRunId(item.id);
+                  onSelectedRunChangeRef.current?.(item.id);
                   setAnswerText('');
                 }}
                 data-testid={`run-${item.id}`}
@@ -502,7 +611,10 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
           id="new-run-goal"
           type="text"
           value={newGoal}
-          onChange={(event) => setNewGoal(event.target.value)}
+          onChange={(event) => {
+            setNewGoal(event.target.value);
+            reportDraft(event.target.value, null, '');
+          }}
           data-testid="new-run-goal"
           placeholder="What should this run achieve?"
         />
@@ -794,6 +906,14 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
               </div>
             )}
 
+            {openQuestion !== null && run.state !== 'awaiting_answer' && (
+              <div data-testid="open-question-readonly">
+                <p className="open-question" data-testid="open-question">
+                  {openQuestion.question}
+                </p>
+              </div>
+            )}
+
             {run.state === 'awaiting_answer' && openQuestion !== null && (
               <div className="question-controls" data-testid="question-controls">
                 <p className="open-question" data-testid="open-question">
@@ -804,7 +924,10 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                   id="run-answer"
                   type="text"
                   value={answerText}
-                  onChange={(event) => setAnswerText(event.target.value)}
+                  onChange={(event) => {
+                    setAnswerText(event.target.value);
+                    reportDraft(newGoal, `${run.id}:${openQuestion.id}`, event.target.value);
+                  }}
                   data-testid="run-answer"
                 />
                 <button

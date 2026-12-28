@@ -53,7 +53,7 @@ test('creates a run, surfaces the unconfigured-provider precondition, and cancel
   const title = `Run card ${randomUUID().slice(0, 8)}`;
   await page.getByTestId('new-title').fill(title);
   await page.getByTestId('create-card-button').click();
-  const card = page.getByRole('button', { name: new RegExp(title) });
+  const card = page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) });
   await expect(card).toBeVisible({ timeout: 15_000 });
   await card.click();
   await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });

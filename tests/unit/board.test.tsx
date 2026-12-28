@@ -102,6 +102,27 @@ interface RouterState {
 }
 
 let state: RouterState;
+let attentionArmed = false;
+let runDetailFixture: { run: unknown; questions: unknown[] } | null = null;
+let deskWrongProject = false;
+let deskRestart = false;
+let deferDeskPage2 = false;
+const pendingDeskResolvers: Array<(resp: unknown) => void> = [];
+let deskSeqOverride: number | null = null;
+// Keyed `${projectId}|${pageToken ?? ''}` -> DeskResult, checked first in
+// the desk branch so tests can script multi-page, multi-project chains.
+let deskPlan: Record<string, unknown> | null = null;
+const deskDeferred: Array<{
+  key: string;
+  resolve: (resp: unknown) => void;
+  reject: (err: unknown) => void;
+  live: boolean;
+}> = [];
+const deskFailKeys = new Set<string>();
+const deskDeferOnce = new Map<string, number>(); // key -> fetches to skip before deferring once
+// FIFO of responses per planKey, checked before deskPlan.
+let deskPlanQueue = new Map<string, unknown[]>();
+let deskViewedRevOverride: number | null = null;
 let calls: Array<{ url: string; init: RequestInit | undefined }>;
 let pendingCardResolvers: Array<(cards: CardWithLatest[]) => void> = [];
 let pendingCardDetailResolvers: Array<
@@ -209,6 +230,114 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       return ok({ attempt: { ...runningAttempt, id: 60, status: 'succeeded' }, duplicate: false });
     }
 
+    if (url.startsWith('/api/v1/desk')) {
+      const pid = new URLSearchParams(url.split('?')[1] ?? '').get('projectId') ?? '1';
+      const tok = new URLSearchParams(url.split('?')[1] ?? '').get('pageToken') ?? '';
+      const planKey = `${pid}|${tok}`;
+      const queued = deskPlanQueue.get(planKey);
+      if (queued !== undefined && queued.length > 0) {
+        const next = queued.shift();
+        if (next !== undefined) {
+          return ok(next);
+        }
+      }
+      if (deskPlan !== null && planKey in deskPlan) {
+        if (deskFailKeys.has(planKey)) {
+          return Promise.reject(new Error('desk fetch failed'));
+        }
+        if (deskDeferOnce.has(planKey)) {
+          const skip = deskDeferOnce.get(planKey)!;
+          if (skip > 0) {
+            deskDeferOnce.set(planKey, skip - 1);
+          } else {
+            deskDeferOnce.delete(planKey);
+            return new Promise<Response>((resolve, reject) => {
+              deskDeferred.push({
+                key: planKey,
+                resolve: (resp) => resolve(ok(resp)),
+                reject: (err) => reject(err),
+                live: true,
+              });
+            });
+          }
+        }
+        const deferredIdx = deskDeferred.findIndex((d) => d.key === planKey && !d.live);
+        if (deferredIdx !== -1) {
+          // Single-use intercept marker: consume it, then park this
+          // fetch as a live deferred promise the test resolves/rejects.
+          deskDeferred.splice(deferredIdx, 1);
+          return new Promise<Response>((resolve, reject) => {
+            deskDeferred.push({
+              key: planKey,
+              resolve: (resp) => resolve(ok(resp)),
+              reject: (err) => reject(err),
+              live: true,
+            });
+          });
+        }
+        return ok(deskPlan[planKey]);
+      }
+      const page2 = url.includes('pageToken=t2');
+      if (page2 && deferDeskPage2) {
+        return new Promise<Response>((resolve) => {
+          pendingDeskResolvers.push((resp) => resolve(ok(resp)));
+        });
+      }
+      return ok({
+        asOfSeq: deskSeqOverride ?? (page2 ? 2 : 1),
+        viewedRev: deskViewedRevOverride ?? 0,
+        projectId: deskWrongProject ? 999 : 1,
+        scope: 'desk',
+        counts: { cards: 1, pending: 2, unread: 0 },
+        next: page2 ? null : 't2',
+        items: [
+          {
+            cardId: page2 && !deskRestart ? 12 : 11,
+            revision: 1,
+            projectId: 1,
+            area: 'default',
+            title: page2 ? 'Second desk card' : 'Desk card',
+            lane: 'waiting',
+            status: 'open',
+            assignee: null,
+            runId: 7,
+            stateVersion: 2,
+            reason: page2 ? null : 'answer',
+            actionRef: 'question-3',
+            resultRef: null,
+            allowedActions: ['open', 'answer'],
+            blockedReason: 'awaiting_answer',
+            queueOrder: null,
+            updatedAt: '2026-06-01T12:00:00.000Z',
+            pendingCount: page2 ? undefined : 2,
+            badges: [],
+          },
+        ],
+      });
+    }
+    if (url.startsWith('/api/v1/attention')) {
+      return ok({
+        asOfSeq: 1,
+        scope: 'attention',
+        counts: { pending: attentionArmed ? 1 : 0, unread: 0, cards: attentionArmed ? 1 : 0 },
+        items: attentionArmed
+          ? [
+              {
+                requestId: 'question-3',
+                reason: 'answer',
+                summary: 'Need answer?',
+                cardId: 11,
+                runId: 7,
+                projectId: 1,
+                revision: 2,
+                actionRef: 'question-3',
+                resultRef: null,
+              },
+            ]
+          : [],
+        next: null,
+      });
+    }
     if (url.startsWith('/api/v1/events')) {
       const pages = state.eventPages;
       if (pages === undefined || pages.length === 0) {
@@ -233,9 +362,18 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       });
     }
     if (url.startsWith('/api/v1/runs?')) {
-      return ok({ runs: [] });
+      return ok({ runs: runDetailFixture ? [runDetailFixture.run] : [] });
     }
     if (url.match(/^\/api\/v1\/runs\/\d+$/)) {
+      if (runDetailFixture) {
+        return ok({
+          ...runDetailFixture,
+          planRevisions: [],
+          decisions: [],
+          failureReason: null,
+          cycleCapPause: false,
+        });
+      }
       return envelope(404, { code: 'not_found', message: 'Run not found' });
     }
 
@@ -251,6 +389,18 @@ function resetState(): void {
     cardById: {},
   };
   calls = [];
+  deskWrongProject = false;
+  deskViewedRevOverride = null;
+  deskSeqOverride = null;
+  deskRestart = false;
+  deskPlan = null;
+  deskDeferred.length = 0;
+  deskFailKeys.clear();
+  deskDeferOnce.clear();
+  deskPlanQueue = new Map();
+  deferDeskPage2 = false;
+  pendingDeskResolvers.length = 0;
+  runDetailFixture = null;
   pendingCardResolvers = [];
   pendingCardDetailResolvers = [];
   vi.stubGlobal('fetch', routeFetch());
@@ -452,6 +602,1548 @@ describe('Add project action (F2 review finding 1)', () => {
     click('cancel-register-button');
     expect(byTestId('registration-panel')).toBeNull();
     expect(byTestId('add-project-button')).not.toBeNull();
+  });
+});
+
+describe('P07 desk projection', () => {
+  it('attention navigate captures origin and return restores the card view', async () => {
+    resetState();
+    attentionArmed = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: card({ id: 11, title: 'Desk card' }), attempts: [] } },
+    };
+    renderBoard();
+    await settle(30);
+    const deskBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Desk card — waiting'),
+    )!;
+    act(() => {
+      deskBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const attnBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Need answer?'),
+    )!;
+    act(() => {
+      attnBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.querySelector('[data-testid="attention-return"]')).not.toBeNull();
+    const ret = container.querySelector('[data-testid="attention-return"]') as HTMLElement;
+    act(() => {
+      ret.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.querySelector('[data-testid="attention-return"]')).toBeNull();
+  });
+
+  it('attention question link resolves the exact question by ID across versions', async () => {
+    resetState();
+    attentionArmed = true;
+    const runBase = {
+      id: 7,
+      cardId: 11,
+      projectId: 1,
+      goal: 'g',
+      state: 'awaiting_answer',
+      stateVersion: 3,
+      resumeState: null,
+      resumeReason: null,
+      createdAt: '2026-06-01T12:00:00.000Z',
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      cycleExtension: 0,
+    };
+    runDetailFixture = {
+      run: runBase,
+      questions: [
+        {
+          id: 3,
+          runId: 7,
+          planRevisionId: 1,
+          question: 'Need answer?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: null,
+          answer: null,
+          state: 'open',
+        },
+      ],
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: card({ id: 11, title: 'Desk card' }), attempts: [] } },
+    };
+    renderBoard();
+    await settle(30);
+    const attn = byTestId('attention-question-3') as HTMLElement;
+    act(() => {
+      attn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle(10);
+    // Link revision 2 vs run version 3: the still-open question stays visible.
+    expect(text('open-question')).toBe('Need answer?');
+    expect(byTestId('attention-link-resolved')).toBeNull();
+    // Answer it in another tab: version advances, exact question answered.
+    runDetailFixture = {
+      run: { ...runBase, stateVersion: 4, state: 'executing' },
+      questions: [
+        {
+          id: 3,
+          runId: 7,
+          planRevisionId: 1,
+          question: 'Need answer?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: '2026-06-01T13:00:00.000Z',
+          answer: 'Use label X',
+          state: 'answered',
+        },
+      ],
+    };
+    const ret = container.querySelector('[data-testid="attention-return"]') as HTMLElement;
+    act(() => {
+      ret.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const attn2 = byTestId('attention-question-3') as HTMLElement;
+    act(() => {
+      attn2.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle(10);
+    expect(byTestId('attention-link-resolved')).not.toBeNull();
+    expect(text('attention-link-resolved')).toContain('Use label X');
+    expect(byTestId('question-controls')).toBeNull();
+    // Superseded: the question is gone entirely at a newer version.
+    runDetailFixture = { run: { ...runBase, stateVersion: 5, state: 'executing' }, questions: [] };
+    const ret2 = container.querySelector('[data-testid="attention-return"]') as HTMLElement;
+    act(() => {
+      ret2.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const attn3 = byTestId('attention-question-3') as HTMLElement;
+    act(() => {
+      attn3.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle(10);
+    expect(byTestId('attention-link-superseded')).not.toBeNull();
+    expect(byTestId('question-controls')).toBeNull();
+  });
+
+  it('ignores a desk response scoped to another project', async () => {
+    resetState();
+    deskWrongProject = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(container.textContent).not.toContain('Desk card — waiting');
+    expect(container.querySelector('[aria-label="Desk projection"]')).toBeNull();
+  });
+
+  it('desk load-more replaces on a restarted first page', async () => {
+    resetState();
+    deskRestart = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const desk = container.querySelector('[aria-label="Desk projection"]')!;
+    expect(
+      [...desk.querySelectorAll('button')].filter((b) =>
+        b.textContent?.includes('Second desk card'),
+      ).length,
+    ).toBe(1);
+  });
+
+  it('desk refresh preserves the loaded range on a newer watermark', async () => {
+    resetState();
+    const deskItem = (cardId: number, title: string): Record<string, unknown> => ({
+      cardId,
+      revision: 1,
+      projectId: 1,
+      area: 'default',
+      title,
+      lane: 'waiting',
+      status: 'open',
+      assignee: null,
+      runId: 7,
+      stateVersion: 2,
+      reason: null,
+      actionRef: 'question-3',
+      resultRef: null,
+      allowedActions: ['open'],
+      blockedReason: 'awaiting_answer',
+      queueOrder: null,
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      badges: [],
+    });
+    const page = (
+      seq: number,
+      next: string | null,
+      items: Record<string, unknown>[],
+    ): Record<string, unknown> => ({
+      asOfSeq: seq,
+      viewedRev: 0,
+      projectId: 1,
+      scope: 'desk',
+      counts: { cards: 1, pending: 2, unread: 0 },
+      next,
+      items,
+    });
+    deskPlan = {
+      '1|': page(1, 't2', [deskItem(11, 'Desk card')]),
+      '1|t2': page(1, null, [deskItem(12, 'Second desk card')]),
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.textContent).toContain('Second desk card');
+    // Newer watermark: pending holds rows and marks stale.
+    deskPlan = {
+      '1|': page(3, 't2', [deskItem(11, 'Desk card')]),
+      '1|t2': page(3, null, [deskItem(12, 'Second desk card')]),
+    };
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    expect(container.textContent).toContain('Second desk card');
+    // Second sighting confirms and rebuilds the two-page range.
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).not.toContain('(stale)');
+    expect(container.textContent).toContain('Desk card — waiting');
+    expect(container.textContent).toContain('Second desk card');
+    expect(
+      [...container.querySelectorAll('button')].some((b) =>
+        b.textContent?.includes('Load more desk'),
+      ),
+    ).toBe(false);
+  });
+
+  it('desk pending revision is ordered by (seq, viewedRev): older receipt does not confirm', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    deskSeqOverride = 2;
+    deskViewedRevOverride = 8;
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    // Older receipt at the same seq must not confirm the pending (2,8).
+    deskViewedRevOverride = 7;
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    // Re-sighting the pending tuple confirms it.
+    deskViewedRevOverride = 8;
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).not.toContain('(stale)');
+    expect(container.textContent).toContain('Desk card — waiting');
+  });
+
+  it('desk refresh ignores a lower watermark and clears stale on equal reconnect', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    state.failures = { '/api/v1/desk': 500 };
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('Desk (stale)');
+    delete state.failures['/api/v1/desk'];
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).not.toContain('(stale)');
+    expect(container.textContent).toContain('Desk card — waiting');
+  });
+
+  it('desk failure keeps confirmed desk and marks it stale', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting');
+    state.failures = { '/api/v1/desk': 500 };
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.textContent).toContain('Desk (stale)');
+    expect(container.textContent).toContain('Desk card — waiting');
+  });
+
+  it('attention return from board origin restores board view', async () => {
+    resetState();
+    attentionArmed = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const attnBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Need answer?'),
+    )!;
+    act(() => {
+      attnBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const ret = container.querySelector('[data-testid="attention-return"]') as HTMLElement;
+    expect(ret).not.toBeNull();
+    act(() => {
+      ret.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.querySelector('[data-testid="attention-return"]')).toBeNull();
+    expect(container.textContent).toContain('Desk card — waiting');
+  });
+
+  it('restores focus to the last non-attention control on return', async () => {
+    resetState();
+    attentionArmed = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const deskBtn = byTestId('desk-card-11') as HTMLElement;
+    act(() => {
+      // A focusin from an untagged control must not overwrite the
+      // last tracked focus.
+      container.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      deskBtn.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      deskBtn.focus();
+    });
+    const attnBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Need answer?'),
+    )!;
+    act(() => {
+      attnBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    act(() => {
+      (container.querySelector('[data-testid="attention-return"]') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('desk-card-11');
+  });
+
+  it('desk refresh ignores a lower (seq, viewedRev) snapshot', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting');
+    deskSeqOverride = 0;
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting');
+    expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('Load more desk is held while a newer first page is pending', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    deskSeqOverride = 3;
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    const deskFetches = (): number => calls.filter((c) => c.url.includes('pageToken=t2')).length;
+    const before = deskFetches();
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    // Held pending: the continuation was not fetched at all.
+    expect(deskFetches()).toBe(before);
+    expect(container.textContent).not.toContain('Second desk card');
+  });
+
+  it('Load more desk replaces on a viewedRev mismatch', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    deskViewedRevOverride = 9;
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    // Receipt moved: the continuation is replaced, not appended, so the
+    // desk shows exactly one entry (the returned page), not both pages.
+    const desk = container.querySelector('[aria-label="Desk projection"]')!;
+    expect(desk.querySelectorAll('ul li button').length).toBe(1);
+    expect(desk.textContent).toContain('Second desk card');
+  });
+
+  it('Load more desk marks stale on failure and keeps confirmed rows', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    state.failures = { '/api/v1/desk': 500 };
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.textContent).toContain('Desk (stale)');
+    expect(container.textContent).toContain('Desk card — waiting');
+    expect(container.textContent).not.toContain('Second desk card');
+  });
+
+  it('keeps the pending focus target until the detail mounts', async () => {
+    resetState();
+    attentionArmed = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: card({ id: 11, title: 'Desk card' }), attempts: [] } },
+      deferCardDetailsFor: 11,
+    };
+    renderBoard();
+    await settle();
+    const deskBtn = byTestId('desk-card-11') as HTMLElement;
+    act(() => {
+      deskBtn.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      deskBtn.focus();
+    });
+    const attnBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Need answer?'),
+    )!;
+    act(() => {
+      attnBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    act(() => {
+      (container.querySelector('[data-testid="attention-return"]') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    // Detail still pending: the card view is not mounted yet.
+    expect(container.querySelector('[data-testid="card-detail"]')).toBeNull();
+    const resolvers = pendingCardDetailResolvers;
+    pendingCardDetailResolvers = [];
+    for (const resolve of resolvers) {
+      resolve({ card: card({ id: 11, title: 'Desk card' }), attempts: [] });
+    }
+    await settle(10);
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('desk-card-11');
+  });
+
+  it('discards a delayed desk continuation superseded by a refresh', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    deferDeskPage2 = true;
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    // Refresh moves the confirmed watermark; the delayed continuation
+    // must then be discarded instead of appended.
+    deskSeqOverride = 5;
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    const resolvers = pendingDeskResolvers.splice(0);
+    for (const resolve of resolvers) {
+      resolve({
+        asOfSeq: 2,
+        viewedRev: 0,
+        projectId: 1,
+        scope: 'desk',
+        counts: { cards: 1, pending: 2, unread: 0 },
+        next: null,
+        items: [
+          {
+            cardId: 12,
+            revision: 1,
+            projectId: 1,
+            area: 'default',
+            title: 'Second desk card',
+            lane: 'waiting',
+            status: 'open',
+            assignee: null,
+            runId: 7,
+            stateVersion: 2,
+            reason: null,
+            actionRef: null,
+            resultRef: null,
+            allowedActions: ['open'],
+            blockedReason: null,
+            queueOrder: null,
+            updatedAt: '2026-06-01T12:00:00.000Z',
+            badges: [],
+          },
+        ],
+      });
+    }
+    await settle();
+    expect(container.textContent).not.toContain('Second desk card');
+  });
+
+  it('desk confirm at a newer viewedRev then ignores an older receipt', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    deskSeqOverride = 1;
+    deskViewedRevOverride = 5;
+    const refresh = (): void => {
+      act(() => {
+        (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    refresh();
+    await settle();
+    expect(container.textContent).not.toContain('(stale)');
+    // Older receipt at the same seq is now tuple-less and ignored.
+    deskViewedRevOverride = 0;
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting');
+    expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('desk confirm discards a continuation with a mismatched viewedRev', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    deskSeqOverride = 3;
+    deskViewedRevOverride = 8;
+    const refresh = (): void => {
+      act(() => {
+        (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    deferDeskPage2 = true;
+    refresh();
+    await settle();
+    const resolvers = pendingDeskResolvers.splice(0);
+    for (const resolve of resolvers) {
+      resolve({
+        asOfSeq: 3,
+        viewedRev: 99,
+        projectId: 1,
+        scope: 'desk',
+        counts: { cards: 1, pending: 2, unread: 0 },
+        next: null,
+        items: [],
+      });
+    }
+    await settle();
+    expect(container.textContent).not.toContain('Second desk card');
+    expect(container.textContent).toContain('Desk card — waiting');
+  });
+
+  it('desk pending regression keeps the highest pending tuple and blocks Load more', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const refresh = (): void => {
+      act(() => {
+        (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    deskSeqOverride = 2;
+    deskViewedRevOverride = 8;
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    // A regression to (2,7) must not replace the pending (2,8).
+    deskViewedRevOverride = 7;
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    expect((byTestId('desk-card-11') as HTMLElement).hasAttribute('disabled')).toBe(true);
+    // An equal confirmed (1,0) must not clear the stale label either.
+    deskSeqOverride = 1;
+    deskViewedRevOverride = 0;
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    // Re-sighting (2,8) confirms and re-enables paging.
+    deskSeqOverride = 2;
+    deskViewedRevOverride = 8;
+    refresh();
+    await settle();
+    expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('focus waits for the restored input when the detail loads late', async () => {
+    resetState();
+    attentionArmed = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: card({ id: 11, title: 'Desk card' }), attempts: [] } },
+      deferCardDetailsFor: 11,
+    };
+    renderBoard();
+    await settle();
+    const deskBtn = byTestId('desk-card-11') as HTMLElement;
+    act(() => {
+      deskBtn.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      deskBtn.focus();
+    });
+    const attnBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Need answer?'),
+    )!;
+    act(() => {
+      attnBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    act(() => {
+      (container.querySelector('[data-testid="attention-return"]') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    // Detail still pending: focus must not be stolen by board-heading.
+    expect(document.activeElement?.getAttribute('data-testid')).not.toBe('board-heading');
+    const resolvers = pendingCardDetailResolvers;
+    pendingCardDetailResolvers = [];
+    for (const resolve of resolvers) {
+      resolve({ card: card({ id: 11, title: 'Desk card' }), attempts: [] });
+    }
+    await settle(10);
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('desk-card-11');
+  });
+
+  it('pages the desk projection with Load more desk', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.textContent).toContain('Second desk card');
+  });
+
+  it('discards a delayed rebuild continuation after switching projects', async () => {
+    resetState();
+    const item = (projectId: number, cardId: number, title: string): Record<string, unknown> => ({
+      cardId,
+      revision: 1,
+      projectId,
+      area: 'default',
+      title,
+      lane: 'waiting',
+      status: 'open',
+      assignee: null,
+      runId: 7,
+      stateVersion: 2,
+      reason: null,
+      actionRef: 'question-3',
+      resultRef: null,
+      allowedActions: ['open'],
+      blockedReason: 'awaiting_answer',
+      queueOrder: null,
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      badges: [],
+    });
+    const page = (
+      projectId: number,
+      seq: number,
+      next: string | null,
+      items: Record<string, unknown>[],
+    ): Record<string, unknown> => ({
+      asOfSeq: seq,
+      viewedRev: 0,
+      projectId,
+      scope: 'desk',
+      counts: { cards: 1, pending: 1, unread: 0 },
+      next,
+      items,
+    });
+    deskPlan = {
+      '1|': page(1, 1, 't2', [item(1, 11, 'Desk card')]),
+      '1|t2': page(1, 1, null, [item(1, 12, 'Second desk card')]),
+      '2|': page(2, 1, null, [item(2, 21, 'Beta desk card')]),
+    };
+    state = {
+      ...state,
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 11, title: 'Desk card' })],
+        2: [card({ id: 21, title: 'Beta desk card' })],
+      },
+      detailByProject: { 1: detailA, 2: { ...detailA, project: projectB } },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.textContent).toContain('Second desk card');
+    // Move to seq 4 and confirm, deferring the rebuild continuation.
+    deskPlan = {
+      ...deskPlan,
+      '1|': page(1, 4, 't2', [item(1, 11, 'Desk card')]),
+      '1|t2': page(1, 4, null, [item(1, 12, 'Second desk card')]),
+    };
+    deskDeferred.push({
+      key: '1|t2',
+      resolve: () => undefined,
+      reject: () => undefined,
+      live: false,
+    });
+    const refresh = (): void => {
+      act(() => {
+        (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    refresh();
+    await settle(); // confirm: rebuild continuation deferred
+    // Switch to B while the A continuation is still in flight.
+    setSelect('project-select', '2');
+    await settle();
+    expect(container.textContent).toContain('Beta desk card');
+    // Resolve A's delayed matching page: must not leak into B.
+    const deferred = deskDeferred.splice(0).filter((d) => d.key === '1|t2');
+    for (const d of deferred) {
+      d.resolve(page(1, 4, null, [item(1, 12, 'Second desk card')]));
+    }
+    await settle(10);
+    expect(container.textContent).toContain('Beta desk card');
+    expect(container.textContent).not.toContain('Second desk card');
+    expect(container.textContent).not.toContain('Desk card — waiting');
+  });
+
+  it('rebuilds a fully loaded three-page desk once when the revision advances and stabilizes', async () => {
+    resetState();
+    const item = (cardId: number, title: string): Record<string, unknown> => ({
+      cardId,
+      revision: 1,
+      projectId: 1,
+      area: 'default',
+      title,
+      lane: 'waiting',
+      status: 'open',
+      assignee: null,
+      runId: 7,
+      stateVersion: 2,
+      reason: null,
+      actionRef: 'question-3',
+      resultRef: null,
+      allowedActions: ['open'],
+      blockedReason: 'awaiting_answer',
+      queueOrder: null,
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      badges: [],
+    });
+    const page = (
+      seq: number,
+      next: string | null,
+      items: Record<string, unknown>[],
+    ): Record<string, unknown> => ({
+      asOfSeq: seq,
+      viewedRev: 0,
+      projectId: 1,
+      scope: 'desk',
+      counts: { cards: 3, pending: 3, unread: 0 },
+      next,
+      items,
+    });
+    const mkPlan = (seq: number): Record<string, unknown> => ({
+      '1|': page(seq, 't2', [item(11, 'First desk card')]),
+      '1|t2': page(seq, 't3', [item(12, 'Second desk card')]),
+      '1|t3': page(seq, null, [item(13, 'Third desk card')]),
+    });
+    deskPlan = mkPlan(3);
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const clickMore = (): void => {
+      const b = [...container.querySelectorAll('button')].find((x) =>
+        x.textContent?.includes('Load more desk'),
+      )!;
+      act(() => {
+        b.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+    };
+    clickMore();
+    await settle();
+    clickMore();
+    await settle();
+    expect(container.textContent).toContain('Third desk card');
+    expect(calls.filter((c) => c.url.includes('/api/v1/desk')).length).toBe(3);
+    // Event on page two: seq 4, then stable. Confirm rebuilds exactly
+    // the three displayed pages (depth 3) and does not restart again.
+    deskPlan = mkPlan(4);
+    const refresh = (): void => {
+      act(() => {
+        (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    const before = calls.filter((c) => c.url.includes('/api/v1/desk')).length;
+    refresh();
+    await settle();
+    expect(container.textContent).not.toContain('(stale)');
+    expect(container.textContent).toContain('First desk card');
+    expect(container.textContent).toContain('Second desk card');
+    expect(container.textContent).toContain('Third desk card');
+    expect(calls.filter((c) => c.url.includes('/api/v1/desk')).length).toBe(before + 3);
+    expect(
+      [...container.querySelectorAll('button')].some((b) =>
+        b.textContent?.includes('Load more desk'),
+      ),
+    ).toBe(false);
+  });
+
+  it('first-page-only refresh on a large project fetches no continuation', async () => {
+    resetState();
+    const item = (cardId: number, title: string): Record<string, unknown> => ({
+      cardId,
+      revision: 1,
+      projectId: 1,
+      area: 'default',
+      title,
+      lane: 'waiting',
+      status: 'open',
+      assignee: null,
+      runId: 7,
+      stateVersion: 2,
+      reason: null,
+      actionRef: 'question-3',
+      resultRef: null,
+      allowedActions: ['open'],
+      blockedReason: 'awaiting_answer',
+      queueOrder: null,
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      badges: [],
+    });
+    const page = (
+      seq: number,
+      next: string | null,
+      items: Record<string, unknown>[],
+    ): Record<string, unknown> => ({
+      asOfSeq: seq,
+      viewedRev: 0,
+      projectId: 1,
+      scope: 'desk',
+      counts: { cards: 9, pending: 9, unread: 0 },
+      next,
+      items,
+    });
+    deskPlan = {
+      '1|': page(1, 't2', [item(11, 'Desk card')]),
+      '1|t2': page(1, 't3', [item(12, 'Second desk card')]),
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    deskPlan = {
+      '1|': page(2, 't2', [item(11, 'Desk card')]),
+      '1|t2': page(2, 't3', [item(12, 'Second desk card')]),
+    };
+    const refresh = (): void => {
+      act(() => {
+        (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    refresh();
+    await settle();
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting');
+    expect(container.textContent).not.toContain('Second desk card');
+    expect(calls.filter((c) => c.url.includes('pageToken')).length).toBe(0);
+  });
+
+  const deskItemOf = (
+    projectId: number,
+    cardId: number,
+    title: string,
+  ): Record<string, unknown> => ({
+    cardId,
+    revision: 1,
+    projectId,
+    area: 'default',
+    title,
+    lane: 'waiting',
+    status: 'open',
+    assignee: null,
+    runId: 7,
+    stateVersion: 2,
+    reason: null,
+    actionRef: 'question-3',
+    resultRef: null,
+    allowedActions: ['open'],
+    blockedReason: 'awaiting_answer',
+    queueOrder: null,
+    updatedAt: '2026-06-01T12:00:00.000Z',
+    badges: [],
+  });
+  const deskPageOf = (
+    projectId: number,
+    seq: number,
+    next: string | null,
+    items: Record<string, unknown>[],
+    viewedRev = 0,
+  ): Record<string, unknown> => ({
+    asOfSeq: seq,
+    viewedRev,
+    projectId,
+    scope: 'desk',
+    counts: { cards: items.length, pending: 1, unread: 0 },
+    next,
+    items,
+  });
+  const refreshDesk = (): void => {
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+  };
+  const clickDeskMore = (): void => {
+    const b = [...container.querySelectorAll('button')].find((x) =>
+      x.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      b.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+  };
+
+  it('rejects a delayed restart first page older than a manually installed revision', async () => {
+    resetState();
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')]),
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    expect(container.textContent).toContain('Second desk card');
+    // Confirm seq 4; continuation reports seq 5, so the rebuild restarts
+    // from a fresh first page. Defer exactly that fresh fetch.
+    deskPlan = {
+      '1|': deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, 5, null, [deskItemOf(1, 12, 'Second desk card')]),
+    };
+    refreshDesk();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    deskDeferOnce.set('1|', 1); // skip the confirm first-page fetch, defer the restart fresh fetch
+    refreshDesk();
+    await settle();
+    const deferred = deskDeferred.filter((d) => d.key === '1|');
+    expect(deferred.length).toBeGreaterThan(0); // the restart fresh fetch really was deferred
+    // Manual advance to seq 6 installs before the fresh seq-5 page lands.
+    deskPlan = {
+      ...deskPlan,
+      '1|': deskPageOf(1, 6, null, [deskItemOf(1, 11, 'Sixth desk card')]),
+    };
+    refreshDesk();
+    await settle();
+    refreshDesk();
+    await settle();
+    expect(container.textContent).toContain('Sixth desk card');
+    // Release the older seq-5 fresh page: it must not overwrite seq 6,
+    // without another refresh.
+    for (const d of deferred) {
+      d.resolve(deskPageOf(1, 5, null, [deskItemOf(1, 12, 'Fifth desk card')]));
+    }
+    await settle(10);
+    expect(container.textContent).toContain('Sixth desk card');
+    expect(container.textContent).not.toContain('Fifth desk card');
+  });
+
+  it('does not let a delayed A rebuild failure mark B stale after switching projects', async () => {
+    resetState();
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')]),
+      '2|': deskPageOf(2, 1, null, [deskItemOf(2, 21, 'Beta desk card')]),
+    };
+    state = {
+      ...state,
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 11, title: 'Desk card' })],
+        2: [card({ id: 21, title: 'Beta desk card' })],
+      },
+      detailByProject: { 1: detailA, 2: { ...detailA, project: projectB } },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    expect(container.textContent).toContain('Second desk card');
+    // Defer A's rebuild continuation, then confirm seq 4 so the rebuild
+    // is genuinely waiting on the deferred '1|t2' request.
+    deskPlan = {
+      ...deskPlan,
+      '1|': deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, 4, null, [deskItemOf(1, 12, 'Second desk card')]),
+    };
+    deskDeferred.push({
+      key: '1|t2',
+      resolve: () => undefined,
+      reject: () => undefined,
+      live: false,
+    });
+    refreshDesk();
+    await settle();
+    refreshDesk();
+    await settle();
+    expect(calls.some((c) => c.url.includes('projectId=1&pageToken=t2'))).toBe(true);
+    const pending = deskDeferred.filter((d) => d.key === '1|t2');
+    expect(pending.length).toBeGreaterThan(0);
+    setSelect('project-select', '2');
+    await settle();
+    expect(container.textContent).toContain('Beta desk card');
+    // Reject A's outstanding continuation after B mounts: B must stay
+    // unmarked and fully usable.
+    for (const d of pending) {
+      d.reject(new Error('A continuation failed'));
+    }
+    await settle(10);
+    expect(container.textContent).toContain('Beta desk card');
+    expect(container.textContent).not.toContain('(stale)');
+    expect(calls.some((c) => c.url === '/api/v1/desk?projectId=2')).toBe(true);
+  });
+
+  it('preserves the rebuild across an intervening equal refresh', async () => {
+    resetState();
+    const mk = (seq: number): Record<string, unknown> => ({
+      '1|': deskPageOf(1, seq, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, seq, 't3', [deskItemOf(1, 12, 'Second desk card')]),
+      '1|t3': deskPageOf(1, seq, null, [deskItemOf(1, 13, 'Third desk card')]),
+    });
+    deskPlan = mk(3);
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    clickDeskMore();
+    await settle();
+    expect(container.textContent).toContain('Third desk card');
+    deskPlan = mk(4);
+    deskDeferred.push({
+      key: '1|t2',
+      resolve: () => undefined,
+      reject: () => undefined,
+      live: false,
+    });
+    refreshDesk();
+    await settle();
+    refreshDesk();
+    await settle(); // confirm seq 4, page two deferred
+    // Equal refresh while page two is in flight must not truncate.
+    refreshDesk();
+    await settle();
+    const deferred = deskDeferred.splice(0).filter((d) => d.key === '1|t2');
+    for (const d of deferred) {
+      d.resolve(deskPageOf(1, 4, 't3', [deskItemOf(1, 12, 'Second desk card')]));
+    }
+    await settle(10);
+    expect(container.textContent).toContain('First desk card');
+    expect(container.textContent).toContain('Second desk card');
+    expect(container.textContent).toContain('Third desk card');
+    expect(
+      [...container.querySelectorAll('button')].some((b) =>
+        b.textContent?.includes('Load more desk'),
+      ),
+    ).toBe(false);
+  });
+
+  it('resumes a failed rebuild tail on an equal refresh', async () => {
+    resetState();
+    const mk = (seq: number): Record<string, unknown> => ({
+      '1|': deskPageOf(1, seq, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, seq, 't3', [deskItemOf(1, 12, 'Second desk card')]),
+      '1|t3': deskPageOf(1, seq, null, [deskItemOf(1, 13, 'Third desk card')]),
+    });
+    deskPlan = mk(3);
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    clickDeskMore();
+    await settle();
+    deskPlan = mk(4);
+    deskFailKeys.add('1|t2');
+    refreshDesk();
+    await settle();
+    refreshDesk();
+    await settle(); // confirm, tail fails
+    expect(container.textContent).toContain('(stale)');
+    expect(container.textContent).not.toContain('Second desk card');
+    deskFailKeys.delete('1|t2');
+    refreshDesk();
+    await settle(); // equal seq 4: resume from t2
+    expect(container.textContent).toContain('First desk card');
+    expect(container.textContent).toContain('Second desk card');
+    expect(container.textContent).toContain('Third desk card');
+    expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('restarts coherently when the sequence changes between pages one and two', async () => {
+    resetState();
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')]),
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    // Confirm seq 4; the continuation reports seq 5, so the rebuild
+    // restarts from a fresh first page. Defer that fresh fetch and
+    // release it at seq 5, then continue at seq 5.
+    deskPlan = {
+      '1|': deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, 5, 't3', [deskItemOf(1, 12, 'Second desk card')]),
+      '1|t3': deskPageOf(1, 5, null, [deskItemOf(1, 13, 'Third desk card')]),
+    };
+    refreshDesk();
+    await settle(); // pending hold at seq 4
+    deskDeferOnce.set('1|', 1); // skip the confirm fetch, defer the restart fresh fetch
+    refreshDesk();
+    await settle(); // confirm seq 4, rebuild hits seq-5 continuation
+    const deferred = deskDeferred.filter((d) => d.key === '1|' && d.live);
+    expect(deferred.length).toBe(1);
+    for (const d of deferred) {
+      d.resolve(deskPageOf(1, 5, 't2', [deskItemOf(1, 11, 'First desk card')]));
+    }
+    await settle(10);
+    expect(container.textContent).toContain('First desk card');
+    expect(container.textContent).toContain('Second desk card');
+    expect(container.textContent).not.toContain('Third desk card');
+    expect(container.textContent).not.toContain('(stale)');
+    // Manual paging still works on the rebuilt cursor.
+    clickDeskMore();
+    await settle();
+    expect(container.textContent).toContain('Third desk card');
+    expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('restarts coherently on a viewedRev-only change', async () => {
+    resetState();
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')], 0),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')], 0),
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    // Same asOfSeq 3, but viewedRev advances 0 -> 1 on the first page:
+    // confirmation rebuilds the range at the new viewedRev.
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')], 1),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')], 1),
+    };
+    refreshDesk();
+    await settle(); // pending hold at viewedRev 1
+    expect(container.textContent).toContain('(stale)');
+    refreshDesk();
+    await settle(); // confirm, rebuild at viewedRev 1
+    expect(container.textContent).toContain('First desk card');
+    expect(container.textContent).toContain('Second desk card');
+    expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('retains the requested range on restart exhaustion and recovers on an equal refresh', async () => {
+    resetState();
+    const mk = (seq: number): Record<string, unknown> => ({
+      '1|': deskPageOf(1, seq, 't2', [deskItemOf(1, 11, `Seq${seq} first desk card`)]),
+      '1|t2': deskPageOf(1, seq, 't3', [deskItemOf(1, 12, `Seq${seq} second desk card`)]),
+      '1|t3': deskPageOf(1, seq, null, [deskItemOf(1, 13, `Seq${seq} third desk card`)]),
+    });
+    deskPlan = mk(3);
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    clickDeskMore();
+    await settle();
+    expect(container.textContent).toContain('Seq3 third desk card');
+    // Three successive mismatches: confirm seq 4, then continuations
+    // report 5, 6 and 7, each followed by a fresh first page at the
+    // newer tuple. The retry bound exhausts with a cursor remaining.
+    deskPlanQueue.set('1|', [
+      deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'Seq4 first desk card')]),
+      deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'Seq4 first desk card')]),
+      deskPageOf(1, 5, 't2', [deskItemOf(1, 11, 'Seq5 first desk card')]),
+      deskPageOf(1, 6, 't2', [deskItemOf(1, 11, 'Seq6 first desk card')]),
+      deskPageOf(1, 7, 't2', [deskItemOf(1, 11, 'Seq7 first desk card')]),
+    ]);
+    deskPlanQueue.set('1|t2', [
+      deskPageOf(1, 5, 't3', [deskItemOf(1, 12, 'Seq5 second desk card')]),
+      deskPageOf(1, 6, 't3', [deskItemOf(1, 12, 'Seq6 second desk card')]),
+      deskPageOf(1, 7, 't3', [deskItemOf(1, 12, 'Seq7 second desk card')]),
+    ]);
+    deskPlan = {
+      '1|': deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'Seq4 first desk card')]),
+      '1|t3': deskPageOf(1, 7, null, [deskItemOf(1, 13, 'Seq7 third desk card')]),
+    };
+    refreshDesk();
+    await settle(); // pending hold at seq 4
+    refreshDesk();
+    await settle(10); // confirm seq 4; rebuild exhausts after three restarts
+    expect(container.textContent).toContain('(stale)');
+    expect(container.textContent).toContain('Seq7 first desk card');
+    // Stable equal refresh at seq 7: resume the retained three-page range.
+    deskPlan = mk(7);
+    refreshDesk();
+    await settle();
+    expect(container.textContent).toContain('Seq7 first desk card');
+    expect(container.textContent).toContain('Seq7 second desk card');
+    expect(container.textContent).toContain('Seq7 third desk card');
+    expect(container.textContent).not.toContain('(stale)');
+    expect(
+      [...container.querySelectorAll('button')].some((b) =>
+        b.textContent?.includes('Load more desk'),
+      ),
+    ).toBe(false);
+  });
+
+  it('restarts on a viewedRev-only continuation mismatch', async () => {
+    resetState();
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')], 0),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')], 0),
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    // Confirm viewedRev 1 with the rebuild continuation deferred.
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')], 1),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')], 1),
+    };
+    deskDeferred.push({
+      key: '1|t2',
+      resolve: () => undefined,
+      reject: () => undefined,
+      live: false,
+    });
+    refreshDesk();
+    await settle(); // pending hold at viewedRev 1
+    refreshDesk();
+    await settle(); // confirm, rebuild continuation deferred
+    const pending = deskDeferred.filter((d) => d.key === '1|t2' && d.live);
+    expect(pending.length).toBe(1);
+    const firstPageCallsBefore = calls.filter((c) => c.url === '/api/v1/desk?projectId=1').length;
+    // The continuation now reports viewedRev 2, so the rebuild must
+    // restart from a fresh first page at viewedRev 2.
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'Rev2 first desk card')], 2),
+      '1|t2': deskPageOf(1, 3, 't3', [deskItemOf(1, 12, 'Rev2 second desk card')], 2),
+      '1|t3': deskPageOf(1, 3, null, [deskItemOf(1, 13, 'Rev2 third desk card')], 2),
+    };
+    for (const d of pending) {
+      d.resolve(deskPageOf(1, 3, 't3', [deskItemOf(1, 12, 'Rev2 second desk card')], 2));
+    }
+    await settle(10);
+    expect(calls.filter((c) => c.url === '/api/v1/desk?projectId=1').length).toBeGreaterThan(
+      firstPageCallsBefore,
+    );
+    expect(container.textContent).toContain('Rev2 first desk card');
+    expect(container.textContent).toContain('Rev2 second desk card');
+    expect(container.textContent).not.toContain('First desk card');
+    expect(container.textContent).not.toContain('(stale)');
+    clickDeskMore();
+    await settle();
+    expect(container.textContent).toContain('Rev2 third desk card');
+  });
+
+  it('renders desk lane, reason and pending count for the selected project', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting (answer)');
+    expect(container.textContent).toContain('2 pending');
   });
 });
 

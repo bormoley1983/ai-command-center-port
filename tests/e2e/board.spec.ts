@@ -106,7 +106,7 @@ test('creates a card, opens it, runs an attempt, and returns to the board', asyn
   await page.getByTestId('create-card-button').click();
 
   // The card appears in the default-area grid (K5 marks, K6 button).
-  const card = page.getByRole('button', { name: new RegExp(title) });
+  const card = page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) });
   await expect(card).toBeVisible({ timeout: 15_000 });
 
   // Open the card screen (K11).
@@ -140,7 +140,7 @@ test('opens a card with the keyboard alone (K6)', async ({ page }) => {
   const title = `Kbd ${randomUUID().slice(0, 8)}`;
   await page.getByTestId('new-title').fill(title);
   await page.getByTestId('create-card-button').click();
-  const card = page.getByRole('button', { name: new RegExp(title) });
+  const card = page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) });
   await expect(card).toBeVisible({ timeout: 15_000 });
 
   // Focus the card button and activate with Enter — no mouse anywhere.
@@ -162,7 +162,7 @@ test('keeps actions available at a narrow viewport (single column)', async ({ pa
   const title = `Narrow ${randomUUID().slice(0, 8)}`;
   await page.getByTestId('new-title').fill(title);
   await page.getByTestId('create-card-button').click();
-  const card = page.getByRole('button', { name: new RegExp(title) });
+  const card = page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) });
   await expect(card).toBeVisible({ timeout: 15_000 });
 
   // Below the 40rem breakpoint the grid collapses to one column.
@@ -244,11 +244,15 @@ test('a mutation settling after a project switch keeps the new selection (F2 rev
   releaseCreate?.();
   await expect(page.getByTestId('project-loading')).toHaveCount(0, { timeout: 15_000 });
   await expect(page.getByTestId('default-area')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByRole('button', { name: new RegExp(title) })).toHaveCount(0);
+  await expect(
+    page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) }),
+  ).toHaveCount(0);
 
   // A carries the new card (the mutation targeted A).
   await page.getByTestId('project-select').selectOption({ label: aliasA });
-  await expect(page.getByRole('button', { name: new RegExp(title) })).toBeVisible({
+  await expect(
+    page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) }),
+  ).toBeVisible({
     timeout: 15_000,
   });
   await page.unroute('**/api/v1/projects/*/cards');

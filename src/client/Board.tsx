@@ -63,6 +63,8 @@ import { LaunchModePanel } from './LaunchModePanel.js';
 import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
+import { AttentionPanel, type AttentionOrigin } from './AttentionPanel.js';
+import { fetchDesk, type DeskItem, type DeskResult } from './projection-api.js';
 import './styles/board.css';
 
 /** The card lifecycle transitions mirrored from the server
@@ -127,14 +129,69 @@ export function Board(): JSX.Element {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [cards, setCards] = useState<CardWithLatest[] | null>(null);
   const [view, setView] = useState<View>({ name: 'board' });
+  const [attentionOrigin, setAttentionOrigin] = useState<AttentionOrigin | null>(null);
+  const [deskItems, setDeskItems] = useState<DeskItem[]>([]);
+  const [deskNext, setDeskNext] = useState<string | null>(null);
+  const [deskStale, setDeskStale] = useState(false);
   // Bumped on every event batch and on reconnect so the read-only
   // RecoveryPanel re-fetches evidence that may have changed.
   const [recoveryRefresh, setRecoveryRefresh] = useState(0);
   // Recovery deep-link target, SCOPED to its card: RunsPanel only
   // receives it while viewing that card, so a stale request can
   // never initialize an unrelated card's selection.
-  const [focusedRun, setFocusedRun] = useState<{ runId: number; cardId: number } | null>(null);
+  const [focusedRun, setFocusedRun] = useState<{
+    runId: number | null;
+    cardId: number;
+    actionRef?: string;
+    revision?: number;
+  } | null>(null);
   const openRunSeqRef = useRef(0);
+  const pendingFocusRef = useRef<string | null>(null);
+  const pendingFocusRunRef = useRef<number | null>(null);
+  const lastFocusRef = useRef<string>('board-heading');
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent): void => {
+      const el = event.target as HTMLElement | null;
+      const id = el?.dataset?.testid;
+      if (id !== undefined && !id.startsWith('attention-')) {
+        lastFocusRef.current = id;
+      }
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return (): void => document.removeEventListener('focusin', onFocusIn);
+  }, []);
+  useEffect(() => {
+    if (pendingFocusRef.current === null) {
+      return;
+    }
+    const candidates = [pendingFocusRef.current];
+    if (pendingFocusRunRef.current !== null) {
+      candidates.push(`run-${String(pendingFocusRunRef.current)}`);
+    }
+    candidates.push('run-answer');
+    // board-heading is always mounted, so it may only be used when the
+    // origin view is the board itself or it was the recorded target;
+    // otherwise the restored input must win once the detail mounts.
+    if (view.name === 'board' || pendingFocusRef.current === 'board-heading') {
+      candidates.push('board-heading');
+    }
+    for (const candidate of candidates) {
+      const el = document.querySelector(`[data-testid="${candidate}"]`);
+      if (el !== null) {
+        el.scrollIntoView?.();
+        (el as HTMLElement).focus?.();
+        // Only clear the pending target once focus actually landed;
+        // non-focusable elements (e.g. an h2) must not consume it.
+        if (document.activeElement === el) {
+          pendingFocusRef.current = null;
+          pendingFocusRunRef.current = null;
+          return;
+        }
+      }
+    }
+    // Target not mounted yet; keep it for the next render.
+  });
+  const draftsRef = useRef(new Map<number, { newGoal: string; answers: Record<string, string> }>());
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
@@ -165,6 +222,357 @@ export function Board(): JSX.Element {
   // runs + the selected run's detail (A7: the server stays the source
   // of truth; the panel never mutates state optimistically).
   const [runsTick, setRunsTick] = useState(0);
+  const [deskRefreshKey, setDeskRefreshKey] = useState(0);
+  const deskGenRef = useRef(0);
+  const deskConfirmTimerRef = useRef<number | null>(null);
+  const deskTokenRef = useRef<string | null>(null);
+  const deskSeqRef = useRef(-1);
+  const deskViewedRevRef = useRef(-1);
+  const deskProjectRef = useRef<number | null>(null);
+  const pendingDeskRef = useRef<DeskResult | null>(null);
+  // Number of pages currently displayed (first page + continuations).
+  // Tracked independently of deskNext so a fully loaded desk (next null)
+  // still rebuilds its range on confirmation.
+  const deskLoadedPagesRef = useRef(0);
+  // Requested depth (survives confirm/failure until a coherent rebuild
+  // commits), committed depth, and rebuild ownership. A rebuild is
+  // keyed by deskRebuildIdRef so an equal first-page refresh does not
+  // invalidate an in-flight continuation.
+  const deskTargetPagesRef = useRef(0);
+  const deskDisplayedPagesRef = useRef(0);
+  const deskRebuildIdRef = useRef(0);
+  const deskRebuildActiveRef = useRef(false);
+
+  const startDeskRebuild = (
+    projectId: number,
+    baseline: { asOfSeq: number; viewedRev: number },
+    token: string,
+    target: number,
+  ): void => {
+    const rebuildId = ++deskRebuildIdRef.current;
+    deskRebuildActiveRef.current = true;
+    deskTargetPagesRef.current = target;
+    void (async (): Promise<void> => {
+      let currentBase = baseline;
+      // Ownership is judged against the live baseline: after a restart
+      // accepts a newer first page, continuations must be checked
+      // against that newer tuple, not the original confirmation.
+      const isOwner = (activeToken: string | null = currentToken): boolean =>
+        deskRebuildIdRef.current === rebuildId &&
+        deskProjectRef.current === projectId &&
+        deskTokenRef.current === activeToken &&
+        deskSeqRef.current === currentBase.asOfSeq &&
+        deskViewedRevRef.current === currentBase.viewedRev;
+      const releaseOwned = (): void => {
+        if (deskRebuildIdRef.current === rebuildId) {
+          deskRebuildActiveRef.current = false;
+        }
+      };
+      let currentToken: string | null = token;
+      let fetched = deskDisplayedPagesRef.current; // pages already committed
+      let restarts = 0;
+      while (currentToken !== null && fetched < target && restarts < 3) {
+        let cont;
+        try {
+          cont = await fetchDesk(projectId, { pageToken: currentToken });
+        } catch {
+          const owned = isOwner(currentToken);
+          releaseOwned();
+          if (owned) {
+            setDeskStale(true); // keep committed pages; mark unconfirmed tail
+          }
+          return;
+        }
+        if (!isOwner(currentToken)) {
+          releaseOwned();
+          return; // superseded by a newer generation/project/install
+        }
+        if (
+          cont.projectId !== projectId ||
+          cont.asOfSeq !== currentBase.asOfSeq ||
+          cont.viewedRev !== currentBase.viewedRev
+        ) {
+          restarts += 1;
+          let fresh;
+          try {
+            fresh = await fetchDesk(projectId);
+          } catch {
+            const owned = isOwner(currentToken);
+            releaseOwned();
+            if (owned) {
+              setDeskStale(true);
+            }
+            return;
+          }
+          // Reject a fresh first page that is older than the watermark
+          // a concurrent Load more already installed, or that arrives
+          // after the restart token stopped being active.
+          if (
+            !isOwner(currentToken) ||
+            fresh.projectId !== projectId ||
+            fresh.asOfSeq < deskSeqRef.current ||
+            (fresh.asOfSeq === deskSeqRef.current && fresh.viewedRev < deskViewedRevRef.current)
+          ) {
+            releaseOwned();
+            return;
+          }
+          currentBase = { asOfSeq: fresh.asOfSeq, viewedRev: fresh.viewedRev };
+          deskSeqRef.current = fresh.asOfSeq;
+          deskViewedRevRef.current = fresh.viewedRev;
+          setDeskItems(fresh.items);
+          setDeskNext(fresh.next);
+          deskTokenRef.current = fresh.next;
+          deskDisplayedPagesRef.current = 1;
+          currentToken = fresh.next;
+          fetched = 1;
+          continue;
+        }
+        setDeskItems((prev) => {
+          const seen = new Set(prev.map((i) => i.cardId));
+          return [...prev, ...cont.items.filter((i) => !seen.has(i.cardId))];
+        });
+        setDeskNext(cont.next);
+        deskTokenRef.current = cont.next;
+        fetched += 1;
+        deskDisplayedPagesRef.current = fetched;
+        currentToken = cont.next;
+      }
+      if (deskRebuildIdRef.current === rebuildId) {
+        if (currentToken !== null && fetched < target) {
+          // Retry bound exhausted with a cursor still outstanding:
+          // retain the previous requested range (deskLoadedPagesRef
+          // still holds the target) and mark stale so an equal refresh
+          // can resume the tail instead of treating this as complete.
+          deskRebuildActiveRef.current = false;
+          setDeskStale(true);
+          return;
+        }
+        deskLoadedPagesRef.current = fetched;
+        deskDisplayedPagesRef.current = fetched;
+        deskRebuildActiveRef.current = false;
+        setDeskStale(false);
+      }
+    })();
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    const gen = ++deskGenRef.current;
+    if (selectedProjectId === null) {
+      deskProjectRef.current = null;
+      setDeskItems([]);
+      setDeskNext(null);
+      return;
+    }
+    if (deskProjectRef.current !== null && deskProjectRef.current !== selectedProjectId) {
+      // Genuine project change: clear other-project rows and watermarks.
+      // A transient null (projects still loading) must not reset the
+      // watermark, or a late first-page fetch can reinstall over paged rows.
+      deskProjectRef.current = selectedProjectId;
+      deskSeqRef.current = -1;
+      deskViewedRevRef.current = -1;
+      pendingDeskRef.current = null;
+      deskLoadedPagesRef.current = 0;
+      deskTargetPagesRef.current = 0;
+      deskDisplayedPagesRef.current = 0;
+      deskRebuildIdRef.current += 1;
+      deskRebuildActiveRef.current = false;
+      setDeskItems([]);
+      setDeskNext(null);
+      deskTokenRef.current = null;
+    } else {
+      deskProjectRef.current = selectedProjectId;
+    }
+    void fetchDesk(selectedProjectId)
+      .then((r: DeskResult): void => {
+        if (cancelled || gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
+          return; // stale response for a previous generation/project
+        }
+        const pending = pendingDeskRef.current;
+        if (
+          pending !== null &&
+          (r.asOfSeq < pending.asOfSeq ||
+            (r.asOfSeq === pending.asOfSeq && r.viewedRev < pending.viewedRev))
+        ) {
+          return; // regression against the highest pending tuple; never replace it
+        }
+        const tupleLess =
+          r.asOfSeq < deskSeqRef.current ||
+          (r.asOfSeq === deskSeqRef.current && r.viewedRev < deskViewedRevRef.current);
+        if (tupleLess) {
+          return; // older (seq, viewedRev) snapshot; keep last confirmed rows
+        }
+        if (r.asOfSeq === deskSeqRef.current && r.viewedRev <= deskViewedRevRef.current) {
+          // Resume a rebuild truncated by a failed tail: the requested
+          // depth is preserved until a coherent rebuild commits.
+          if (
+            pending === null &&
+            !deskRebuildActiveRef.current &&
+            deskLoadedPagesRef.current > deskDisplayedPagesRef.current &&
+            deskNext !== null &&
+            deskTokenRef.current !== null
+          ) {
+            startDeskRebuild(
+              selectedProjectId,
+              { asOfSeq: r.asOfSeq, viewedRev: r.viewedRev },
+              deskTokenRef.current,
+              deskLoadedPagesRef.current,
+            );
+            return;
+          }
+          if (pending === null) {
+            setDeskStale(false); // confirmed equality: reconnect cleared the stale label
+          }
+          // While a pending revision is held, an equal confirmed
+          // snapshot must not clear the stale label: Load more stays
+          // blocked until the pending revision is confirmed.
+          return;
+        }
+        if (deskItems.length > 0 && (deskNext !== null || deskLoadedPagesRef.current > 1)) {
+          if (
+            pending !== null &&
+            r.asOfSeq === pending.asOfSeq &&
+            r.viewedRev >= pending.viewedRev
+          ) {
+            // Second sighting of this revision (explicit refresh, poll,
+            // or the scheduled confirmation): rebuild the visible range
+            // from page one and advance rows and token together.
+            // Capture the displayed range before resetting the count:
+            // the rebuild below re-fetches exactly this many pages.
+            const targetPages = deskLoadedPagesRef.current;
+            pendingDeskRef.current = null;
+            deskSeqRef.current = r.asOfSeq;
+            deskViewedRevRef.current = r.viewedRev;
+            setDeskItems(r.items);
+            setDeskNext(r.next);
+            deskTokenRef.current = r.next;
+            deskDisplayedPagesRef.current = 1;
+            // Preserve the requested depth until a coherent rebuild
+            // commits; do not drop a multi-page desk to one page here.
+            setDeskStale(false);
+            if (r.next !== null && targetPages > 1) {
+              startDeskRebuild(
+                selectedProjectId,
+                { asOfSeq: r.asOfSeq, viewedRev: r.viewedRev },
+                r.next,
+                targetPages,
+              );
+            } else {
+              deskRebuildIdRef.current += 1;
+              deskRebuildActiveRef.current = false;
+              deskLoadedPagesRef.current = 1;
+            }
+            return;
+          }
+          deskRebuildIdRef.current += 1;
+          deskRebuildActiveRef.current = false;
+          // Hold the newer revision as pending without advancing the
+          // confirmed watermark; actions stay disabled until confirmed.
+          // Schedule an automatic confirmation fetch so a quiet event
+          // stream still converges without another manual refresh.
+          pendingDeskRef.current = r;
+          setDeskStale(true);
+          if (deskConfirmTimerRef.current !== null) {
+            window.clearTimeout(deskConfirmTimerRef.current);
+          }
+          deskConfirmTimerRef.current = window.setTimeout((): void => {
+            deskConfirmTimerRef.current = null;
+            if (!cancelled) {
+              setDeskRefreshKey((k) => k + 1);
+            }
+          }, 800);
+          return;
+        }
+        pendingDeskRef.current = null;
+        deskRebuildIdRef.current += 1;
+        deskRebuildActiveRef.current = false;
+        deskSeqRef.current = r.asOfSeq;
+        deskViewedRevRef.current = r.viewedRev;
+        setDeskItems(r.items);
+        setDeskNext(r.next);
+        deskTokenRef.current = r.next;
+        deskDisplayedPagesRef.current = 1;
+        deskLoadedPagesRef.current = 1;
+        setDeskStale(false);
+      })
+      .catch((): void => {
+        if (!cancelled && gen === deskGenRef.current) {
+          setDeskStale(true); // keep last confirmed desk, marked stale
+        }
+      });
+    return (): void => {
+      cancelled = true;
+      if (deskConfirmTimerRef.current !== null) {
+        window.clearTimeout(deskConfirmTimerRef.current);
+        deskConfirmTimerRef.current = null;
+      }
+    };
+  }, [selectedProjectId, runsTick, pollingStatus, deskRefreshKey]);
+
+  const loadMoreDesk = async (): Promise<void> => {
+    if (!deskNext) {
+      return;
+    }
+    const gen = deskGenRef.current;
+    const projectId = selectedProjectId;
+    const token = deskNext;
+    if (pendingDeskRef.current !== null) {
+      return; // a newer first page is held pending; explicit refresh confirms it
+    }
+    if (deskRebuildActiveRef.current) {
+      return; // a rebuild owns the cursor until it commits or is superseded
+    }
+    try {
+      const r = await fetchDesk(projectId ?? 0, { pageToken: token });
+      // A continuation is valid only while its token is the active one;
+      // a newer first page (refresh or selection change) supersedes it.
+      if (
+        deskTokenRef.current !== token ||
+        r.projectId !== projectId ||
+        r.asOfSeq < deskSeqRef.current ||
+        pendingDeskRef.current !== null
+      ) {
+        return;
+      }
+      if (
+        r.asOfSeq !== deskSeqRef.current ||
+        r.viewedRev !== deskViewedRevRef.current ||
+        r.items.length === 0
+      ) {
+        // Watermark/receipt moved or restarted first page: replace, do not append.
+        pendingDeskRef.current = null;
+        deskRebuildIdRef.current += 1;
+        deskRebuildActiveRef.current = false;
+        deskSeqRef.current = r.asOfSeq;
+        deskViewedRevRef.current = r.viewedRev;
+        setDeskItems(r.items);
+        setDeskNext(r.next);
+        deskTokenRef.current = r.next;
+        deskDisplayedPagesRef.current = 1;
+        deskLoadedPagesRef.current = 1;
+        return;
+      }
+      setDeskItems((prev) => {
+        const seen = new Set(prev.map((p) => p.cardId));
+        return [...prev, ...r.items.filter((i) => !seen.has(i.cardId))];
+      });
+      setDeskNext(r.next);
+      deskTokenRef.current = r.next;
+      deskDisplayedPagesRef.current += 1;
+      deskLoadedPagesRef.current = Math.max(
+        deskLoadedPagesRef.current,
+        deskDisplayedPagesRef.current,
+      );
+    } catch {
+      if (
+        gen === deskGenRef.current &&
+        deskProjectRef.current === projectId &&
+        deskTokenRef.current === token
+      ) {
+        setDeskStale(true);
+      }
+    }
+  };
 
   // Registration form state.
   const [regPath, setRegPath] = useState('');
@@ -491,12 +899,84 @@ export function Board(): JSX.Element {
   return (
     <section className="board" aria-label="Board" data-testid="board">
       <header className="board-header">
-        <h2>Board</h2>
+        <h2 data-testid="board-heading">Board</h2>
         <span className="polling-status" data-testid="polling-status" aria-live="polite">
           {pollingStatus === 'connected' ? 'Live' : 'Reconnecting…'}
         </span>
       </header>
 
+      <AttentionPanel
+        onViewed={() => setDeskRefreshKey((k) => k + 1)}
+        originProvider={() => ({
+          projectId: selectedProjectId,
+          view: view.name,
+          cardId: view.name === 'card' ? view.cardId : null,
+          runId: focusedRun?.runId ?? null,
+          focusTestId: lastFocusRef.current,
+        })}
+        onNavigate={(item, origin) => {
+          setAttentionOrigin(origin);
+          setSelectedProjectId(item.projectId);
+          setFocusedRun({
+            runId: item.runId,
+            cardId: item.cardId,
+            actionRef: item.actionRef,
+            revision: item.revision,
+          });
+          setView({ name: 'card', cardId: item.cardId });
+        }}
+      />
+      {attentionOrigin && (
+        <button
+          type="button"
+          data-testid="attention-return"
+          onClick={() => {
+            const o = attentionOrigin;
+            setSelectedProjectId(o.projectId);
+            setFocusedRun(o.cardId !== null ? { runId: o.runId, cardId: o.cardId } : null);
+            setView(o.cardId !== null ? { name: 'card', cardId: o.cardId } : { name: 'board' });
+            setAttentionOrigin(null);
+            pendingFocusRef.current = o.focusTestId;
+            pendingFocusRunRef.current = o.runId;
+          }}
+        >
+          Return to previous view
+        </button>
+      )}
+      {deskItems.length > 0 && (
+        <section aria-label="Desk projection">
+          <h2>Desk {deskStale ? '(stale)' : ''}</h2>
+          <button
+            type="button"
+            data-testid="desk-refresh"
+            onClick={() => setDeskRefreshKey((k) => k + 1)}
+          >
+            Refresh desk
+          </button>
+          <ul>
+            {deskItems.map((i) => (
+              <li key={i.cardId}>
+                <button
+                  type="button"
+                  data-testid={`desk-card-${i.cardId}`}
+                  disabled={deskStale}
+                  onClick={() => setView({ name: 'card', cardId: i.cardId })}
+                >
+                  {i.title} — {i.lane}
+                  {i.reason ? ` (${i.reason})` : ''}
+                  {i.cycleCap ? ' [cycle cap]' : ''}
+                  {(i.pendingCount ?? 0) > 1 ? ` — ${i.pendingCount} pending` : ''}
+                </button>
+              </li>
+            ))}
+          </ul>
+          {deskNext && (
+            <button type="button" onClick={() => void loadMoreDesk()}>
+              Load more desk
+            </button>
+          )}
+        </section>
+      )}
       {readiness?.litellm !== undefined && !readiness.litellm.available && (
         <p role="status" data-testid="board-provider-readiness">
           No provider configured — choose a model in Provider setup to start planning.
@@ -709,7 +1189,7 @@ export function Board(): JSX.Element {
                           // view.cardId) hides the previous card's controls
                           // while this one loads.
                           openRunSeqRef.current++;
-                          setFocusedRun(null);
+                          setFocusedRun({ cardId: card.id, runId: null });
                           setView({ name: 'card', cardId: card.id });
                         }}
                         data-testid={`card-${card.id}`}
@@ -894,14 +1374,39 @@ export function Board(): JSX.Element {
                   card screen — runs belong to their card (identities stay
                   separate; the panel owns its own load/generation state). */}
               <RunsPanel
+                key={cardDetail.card.id}
+                initialDraft={draftsRef.current.get(cardDetail.card.id)}
+                onDraftChange={(draft) => {
+                  draftsRef.current.set(cardDetail.card.id, draft);
+                }}
                 cardId={cardDetail.card.id}
                 projectId={cardDetail.card.projectId}
                 busy={mutation.busy}
                 onSubmit={submitMutation}
                 refreshTick={runsTick}
+                onSelectedRunChange={(runId) => {
+                  if (
+                    focusedRun !== null &&
+                    focusedRun.cardId === cardDetail.card.id &&
+                    runId === focusedRun.runId
+                  ) {
+                    return; // same run: keep any attention actionRef/revision
+                  }
+                  setFocusedRun({ cardId: cardDetail.card.id, runId });
+                }}
                 focusedRunId={
                   focusedRun !== null && focusedRun.cardId === cardDetail.card.id
                     ? focusedRun.runId
+                    : null
+                }
+                focusedActionRef={
+                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                    ? (focusedRun.actionRef ?? null)
+                    : null
+                }
+                focusedRevision={
+                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                    ? (focusedRun.revision ?? null)
                     : null
                 }
               />

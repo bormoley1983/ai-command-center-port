@@ -38,7 +38,9 @@ test('dashboard renders persisted project and card after a full reload', async (
   await page.getByTestId('new-title').fill(title);
   await page.getByTestId('new-details').fill('M0-10 restore drill dashboard card');
   await page.getByTestId('create-card-button').click();
-  await expect(page.getByRole('button', { name: new RegExp(title) })).toBeVisible({
+  await expect(
+    page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) }),
+  ).toBeVisible({
     timeout: 15_000,
   });
 
@@ -49,7 +51,9 @@ test('dashboard renders persisted project and card after a full reload', async (
   await expect(page.getByTestId('project-select')).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('project-select').selectOption({ label: alias });
   await expect(page.getByTestId('board')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByRole('button', { name: new RegExp(title) })).toBeVisible({
+  await expect(
+    page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) }),
+  ).toBeVisible({
     timeout: 15_000,
   });
   await expect(page.getByTestId('git-badge')).toHaveText('Not a Git repository', {
