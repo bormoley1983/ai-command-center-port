@@ -629,6 +629,42 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
     app.close();
   });
 
+  it('cancelling during a pending approval settles the reservation', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release action');
+    }
+    proceedRelease(app, runId, next.releaseId, 3, { actor: 'owner' });
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, target_plan_revision, requested_at) VALUES (?, 'cmd-a', 'pending', '{}', 1, ?)",
+      )
+      .run(runId, '2026-12-26T01:00:00.000Z');
+    expect(validateWorkerStepReservation(app, runId)).not.toBeNull();
+    const version = getRun(app, runId)!.stateVersion;
+    transitionRun(
+      app,
+      runId,
+      { to: 'cancelled', expectedStateVersion: version },
+      { actor: 'owner' },
+    );
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    expect(
+      app
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM worker_step_reservations WHERE run_id = ? AND state = 'reserved'",
+        )
+        .get(runId)!.n,
+    ).toBe(0);
+    app.close();
+  });
+
   it('proceed on an orphan release throws run-not-found; claim returns null', () => {
     const { app, runId } = seed('manual');
     recordApprovedRelease(app, runId, 1, 'd1', { actor: 'owner' });

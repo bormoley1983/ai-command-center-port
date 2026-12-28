@@ -66,11 +66,15 @@ function seed(mode: 'manual' | 'yolo'): { app: AppDatabase; runId: number } {
   const app = openDatabase({ path: ':memory:' });
   runMigrations(app, allMigrations);
   const now = '2026-12-26T00:00:00.000Z';
+  // Real workspace so declared read scopes resolve to content;
+  // tests that need their own workspace override root_path.
+  const seedDir = mkdtempSync(join(tmpdir(), 'p03-seed-'));
+  writeFileSync(join(seedDir, 'data.txt'), 'v1');
   app
     .statement(
       'INSERT INTO projects (alias, root_path, git_detected, registered_at, revision, launch_mode, launch_mode_revision) VALUES (?,?,?,?,1,?,1)',
     )
-    .run('P', '/tmp/p', 1, now, mode);
+    .run('P', seedDir, 1, now, mode);
   app
     .statement(
       "INSERT INTO cards (project_id, title, status, revision, created_at, updated_at) VALUES (1,'T','todo',1,?,?)",
@@ -83,7 +87,7 @@ function seed(mode: 'manual' | 'yolo'): { app: AppDatabase; runId: number } {
     .run(now, now);
   app
     .statement(
-      "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at) VALUES (1,1,1,'g','[]','{}','{}','[]',?)",
+      "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at) VALUES (1,1,1,'g','[]','{}','[\"data.txt\"]','[]',?)",
     )
     .run(now);
   app
@@ -810,6 +814,61 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('direct worker/commands/approval refuses a mode-revision flip during discovery', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-caps-flip-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const caps = {
+      platform: process.platform,
+      arch: process.arch,
+      probedAt: '2026-12-07T12:00:00.000Z',
+      results: [],
+      isSupported: () => true,
+    } as unknown as import('../../src/server/capabilities/index.js').CapabilityReport;
+    const { server, headers } = await authedServer(app, undefined, undefined, undefined, caps);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    // Authority flips after Proceed, before the approval write.
+    app.statement('UPDATE projects SET launch_mode_revision = 2 WHERE id = 1').run();
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/commands/approval',
+      headers: { ...headers(), 'idempotency-key': 'cmd-flip-1' },
+      payload: {},
+    });
+    expect(res.statusCode).toBe(409);
+    expect(
+      app
+        .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1')
+        .get()!.n,
+    ).toBe(0);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('legacy repair refuses a competing writer that adds an eligible approval before the write transaction', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'p03-legacy-competitor-'));
     writeFileSync(join(dir, 'data.txt'), 'v1');
@@ -832,11 +891,20 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     const { server, headers } = await authedServer(app, undefined, undefined, () => {
       if (!competitor) {
         competitor = true;
+        // Derive requested_at from the live claim, not a fixed date.
+        const latest = app
+          .statement<{ t: string }>(
+            'SELECT MAX(requested_at) AS t FROM command_approvals WHERE run_id = 1',
+          )
+          .get()?.t;
+        const competitorAt = new Date(
+          new Date(latest ?? '2026-12-26T00:00:00.000Z').getTime() + 1000,
+        ).toISOString();
         app
           .statement(
-            "INSERT INTO command_approvals (run_id, command_id, status, display_json, target_plan_revision, requested_at, resume_step_key) VALUES (1, 'cmd-b', 'pending', '{}', 1, '2027-01-01T00:00:00.000Z', NULL)",
+            "INSERT INTO command_approvals (run_id, command_id, status, display_json, target_plan_revision, requested_at, resume_step_key) VALUES (1, 'cmd-b', 'pending', '{}', 1, ?, NULL)",
           )
-          .run();
+          .run(competitorAt);
       }
     });
     expect(
@@ -875,6 +943,18 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: body,
     });
     expect(refused.statusCode).toBe(409);
+    expect(competitor).toBe(true);
+    const keys = app
+      .statement<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1 AND resume_step_key IS NOT NULL',
+      )
+      .get()!.n;
+    expect(keys).toBe(0);
+    expect(
+      app
+        .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+        .get(`worker-resume-1-${releaseId}-1-0`)!.result,
+    ).toBe('__idempotency_pending__');
   });
 
   it('legacy repair refuses a changed claim resource or changed candidate status inside the transaction', async () => {
@@ -1420,6 +1500,9 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
     });
     expect(nextAction.json().nextAction.kind).toBe('release-approved-step');
+    const movedDir = mkdtempSync(join(tmpdir(), 'p03-moved-'));
+    writeFileSync(join(movedDir, 'data.txt'), 'v1');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(movedDir);
     const reProceed = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/proceed',
@@ -1523,6 +1606,9 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       url: '/api/v1/runs/1/next-action',
       headers: headers(),
     });
+    const movedDir = mkdtempSync(join(tmpdir(), 'p03-moved-'));
+    writeFileSync(join(movedDir, 'data.txt'), 'v1');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(movedDir);
     const reProceed = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/proceed',
@@ -1674,13 +1760,11 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
-    expect(malformed.statusCode).toBe(200);
-    const proposal = app
-      .statement<{ analysis_result: string | null }>(
-        'SELECT analysis_result FROM proposals WHERE run_id = 1',
-      )
-      .get();
-    expect(JSON.parse(proposal!.analysis_result!).evidence.stepDigests).toHaveLength(1);
+    // Malformed scope yields no inspection: no proposal may be minted.
+    expect(malformed.statusCode).toBe(409);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
+    ).toBe(0);
     await server.close();
     app.close();
   });
@@ -2023,10 +2107,11 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     const persisted = JSON.parse(proposal!.analysis_result!);
     expect(persisted).toMatchObject({
       source: 'service-owned',
-      evidence: { source: 'service-owned', inspectedPaths: [] },
+      evidence: { source: 'service-owned', inspectedPaths: ['data.txt'] },
       planRevision: 1,
     });
-    expect(persisted.evidence.stepDigests).toHaveLength(1);
+    // One plan-step digest plus one content digest for data.txt.
+    expect(persisted.evidence.stepDigests).toHaveLength(2);
     await server.close();
     app.close();
   });
@@ -2391,6 +2476,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
 
   it('reauthorizes held release after prompt resolution without self-transition (generation+1, one live reservation)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'p03-reauth-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
     const { app } = seed('manual');
     app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
     app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
@@ -2423,7 +2509,9 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(first.statusCode).toBe(200);
-    app.statement("UPDATE projects SET root_path = '/tmp/moved' WHERE id = 1").run();
+    const movedDir = mkdtempSync(join(tmpdir(), 'p03-moved-'));
+    writeFileSync(join(movedDir, 'data.txt'), 'v1');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(movedDir);
     expect(
       (
         await server.inject({

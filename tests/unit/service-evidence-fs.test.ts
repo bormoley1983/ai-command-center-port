@@ -6,6 +6,9 @@
  * @vitest-environment node
  */
 import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -351,6 +354,31 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(reads).toBe(0);
   });
 
+  it('inspects a trailing-slash directory scope by identity (real fs)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-dir-scope-'));
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src', 'main.txt'), 'hello');
+    const app = seed();
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["src/"]');
+    const ev = serviceEvidenceFor(app, 1);
+    expect(ev?.inspectedPaths).toEqual(['src/']);
+    expect(ev?.contentOk).toBe(true);
+    expect(ev?.stepDigests.some((d) => /^[0-9a-f]{64}$/.test(d))).toBe(true);
+    app.close();
+  });
+
+  it('fails closed for a missing directory scope (real fs)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-dir-missing-'));
+    const app = seed();
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["src/"]');
+    const ev = serviceEvidenceFor(app, 1);
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('missing:src/');
+    app.close();
+  });
+
   it('accepts the authorized root identity and hashes content', () => {
     const ev = serviceEvidenceFor(seed(), 1, fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 }), '1:1');
     expect(ev?.contentOk).toBe(true);
@@ -368,6 +396,43 @@ describe('serviceEvidenceFor fs injection', () => {
     const ev = serviceEvidenceFor(seed(), 1, fsx, '1:1');
     expect(ev?.stepDigests).toContain(createHash('sha256').update('hello').digest('hex'));
     expect(ev?.stepDigests).toContain('root-unstable:top.txt');
+    expect(ev?.contentOk).toBe(false);
+  });
+
+  it('closes every opened file descriptor exactly once on success and on refusal', () => {
+    for (const fs of [
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 }),
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, postOpen: { fileIno: 88 } }),
+    ]) {
+      let opens = 0;
+      let closes = 0;
+      const counting: InspectFs = {
+        ...fs,
+        openSync: ((...args: Parameters<typeof fs.openSync>) => {
+          opens += 1;
+          return fs.openSync(...args);
+        }) as InspectFs['openSync'],
+        closeSync: ((...args: Parameters<typeof fs.closeSync>) => {
+          closes += 1;
+          return fs.closeSync(...args);
+        }) as InspectFs['closeSync'],
+      };
+      serviceEvidenceFor(seed(), 1, counting, '1:1');
+      // Every opened descriptor (root handle + files) closed exactly once.
+      expect(closes).toBe(opens);
+      expect(opens).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it('repeated swap then restore across files refuses the swapped file but hashes the restored one', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, postOpen: { fileIno: 88 }, swapOnOpen: true }),
+      '1:1',
+    );
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+    expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
     expect(ev?.contentOk).toBe(false);
   });
 

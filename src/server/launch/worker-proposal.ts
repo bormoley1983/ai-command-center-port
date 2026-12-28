@@ -89,9 +89,9 @@ export function materializeWorkerProposal(
     // read file: empty inspection or all-marker evidence is not a
     // verified inspection and must not become a proposal.
     if (
-      input.serviceEvidence.inspectedPaths.length > 0 &&
-      (input.serviceEvidence.contentOk !== true ||
-        !input.serviceEvidence.stepDigests.some((d) => /^[0-9a-f]{64}$/.test(d)))
+      input.serviceEvidence.inspectedPaths.length === 0 ||
+      input.serviceEvidence.contentOk !== true ||
+      !input.serviceEvidence.stepDigests.some((d) => /^[0-9a-f]{64}$/.test(d))
     ) {
       throw new RunError(
         409,
@@ -119,9 +119,7 @@ export function materializeWorkerProposal(
   // Write plans with declared inspected paths require the
   // service-owned evidence gathered at resume time (contentOk when
   // paths were declared); plan digests alone must not mint intents.
-  const declaredFiles = (input.serviceEvidence?.inspectedPaths ?? []).filter(
-    (p) => !p.endsWith('/'),
-  );
+  const declaredFiles = input.serviceEvidence?.inspectedPaths ?? [];
   if (
     declaredFiles.length > 0 &&
     (input.serviceEvidence?.contentOk !== true ||

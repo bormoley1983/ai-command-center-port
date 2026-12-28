@@ -499,7 +499,7 @@ export function serviceEvidenceFor(
     let firstFile: ReturnType<typeof lstatSync>;
     try {
       firstFile = fs.lstatSync(join(rootPath, normalized));
-      if (!firstFile.isFile()) {
+      if (!firstFile.isFile() && !(normalized.endsWith('/') && firstFile.isDirectory())) {
         return `non-file:${rel}`;
       }
     } catch {
@@ -531,8 +531,9 @@ export function serviceEvidenceFor(
     let preOpen: ReturnType<typeof lstatSync>;
     try {
       preOpen = fs.lstatSync(join(rootPath, normalized));
+      const isDirEntry = normalized.endsWith('/') && preOpen.isDirectory();
       if (
-        !preOpen.isFile() ||
+        (!preOpen.isFile() && !isDirEntry) ||
         `${String(preOpen.dev)}:${String(preOpen.ino)}:${String(preOpen.size)}` !==
           `${String(firstFile.dev)}:${String(firstFile.ino)}:${String(firstFile.size)}`
       ) {
@@ -540,6 +541,15 @@ export function serviceEvidenceFor(
       }
     } catch {
       return `missing:${rel}`;
+    }
+    // Directory scope entries (trailing slash) are inspected by
+    // identity, not by content read: a stable, non-symlink
+    // directory yields a hex identity digest so contentOk can
+    // hold without opening a directory descriptor.
+    if (normalized.endsWith('/')) {
+      return createHash('sha256')
+        .update(`dir:${String(firstFile.dev)}:${String(firstFile.ino)}`)
+        .digest('hex');
     }
     let real: string;
     try {
@@ -1734,9 +1744,13 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       if (existing === undefined) {
         throw runNotFoundError(runId);
       }
-      if (isWorkerStepBound(db, runId) && validateWorkerStepReservation(db, runId) === null) {
+      const bound = isWorkerStepBound(db, runId)
+        ? validateWorkerStepReservation(db, runId)
+        : undefined;
+      if (isWorkerStepBound(db, runId) && (bound === undefined || bound === null)) {
         throw new RunError(409, `worker step for run ${String(runId)} has no released reservation`);
       }
+      const captured = bound ?? undefined;
       const outcome = await runIdempotentAsync(
         db,
         {
@@ -1749,6 +1763,25 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               actor,
               now: opts.now,
               ...(opts.capabilities !== undefined ? { capabilities: opts.capabilities } : {}),
+              ...(captured === undefined
+                ? {}
+                : {
+                    validateAuthority: (): void => {
+                      const live = validateWorkerStepReservation(db, runId);
+                      if (
+                        live?.id !== captured.id ||
+                        live.releaseId !== captured.releaseId ||
+                        live.modeRevision !== captured.modeRevision ||
+                        live.workspaceRoot !== captured.workspaceRoot ||
+                        live.planRevision !== captured.planRevision
+                      ) {
+                        throw new RunError(
+                          409,
+                          `worker command approval for run ${String(runId)} has no matching live reservation after discovery`,
+                        );
+                      }
+                    },
+                  }),
             }),
         },
         { now: opts.now },
@@ -2499,23 +2532,29 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           resourceType: 'run.worker.resume-step',
           intent: resumeIntent,
           apply: async () => {
-            const liveNow = validateWorkerStepReservation(db, runId);
-            if (liveNow?.releaseId !== reservation.releaseId) {
-              throw new RunError(
-                409,
-                `worker resume for run ${String(runId)} has no matching live reservation after discovery`,
-              );
-            }
-            const revalidateAuthority = (): void => {
-              // validateWorkerStepReservation rechecks mode revision
-              // and workspace root against the reservation.
-              if (validateWorkerStepReservation(db, runId)?.releaseId !== reservation.releaseId) {
+            const assertLiveReservation = (): void => {
+              const live = validateWorkerStepReservation(db, runId);
+              const liveGeneration = db
+                .statement<{ generation: number }>(
+                  'SELECT generation FROM execution_releases WHERE id = ?',
+                )
+                .get(reservation.releaseId)?.generation;
+              if (
+                live?.id !== reservation.id ||
+                live.releaseId !== reservation.releaseId ||
+                live.modeRevision !== reservation.modeRevision ||
+                live.workspaceRoot !== reservation.workspaceRoot ||
+                live.planRevision !== reservation.planRevision ||
+                liveGeneration !== generation
+              ) {
                 throw new RunError(
                   409,
                   `worker resume for run ${String(runId)} has no matching live reservation after discovery`,
                 );
               }
             };
+            assertLiveReservation();
+            const revalidateAuthority = assertLiveReservation;
             const next = await requestNextCommandApproval(db, runId, {
               workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
               actor,
@@ -2562,30 +2601,33 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 key: `worker-resume-proposal-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
                 resourceType: 'run.worker.proposal',
                 intent: resumeIntent,
-                apply: () => ({
-                  ...materializeWorkerProposal(
-                    db,
-                    {
+                apply: () => {
+                  assertLiveReservation();
+                  return {
+                    ...materializeWorkerProposal(
+                      db,
+                      {
+                        runId,
+                        releaseId: reservation.releaseId,
+                        stepId: workerResumeStepId(
+                          runId,
+                          reservation.releaseId,
+                          approvalCount,
+                          generation,
+                        ),
+                        serviceEvidence,
+                      },
+                      { actor, now: opts.now },
+                    ),
+                    claimBinding: {
                       runId,
                       releaseId: reservation.releaseId,
-                      stepId: workerResumeStepId(
-                        runId,
-                        reservation.releaseId,
-                        approvalCount,
-                        generation,
-                      ),
-                      serviceEvidence,
+                      generation,
+                      approvalCount,
+                      intentHash: intentHash(resumeIntent),
                     },
-                    { actor, now: opts.now },
-                  ),
-                  claimBinding: {
-                    runId,
-                    releaseId: reservation.releaseId,
-                    generation,
-                    approvalCount,
-                    intentHash: intentHash(resumeIntent),
-                  },
-                }),
+                  };
+                },
               },
               { now: opts.now },
             );

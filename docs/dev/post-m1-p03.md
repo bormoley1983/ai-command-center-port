@@ -479,3 +479,22 @@ resume_step_key` is written atomically with the prompt;
 - Finding 1 (in-transaction authority revalidation) landed in 663f797. FS handle-relative traversal remains stdlib-unavailable; worker-result/MODE exit demo remains open.
 
 - Attempt 25 (534292de remediation, coverage gate restored): runs.ts capabilities injection for discovery-time authority tests; mode-flip-during-discovery 409 regression; command_approval capabilities test; analysis/write declared-path proposals require 64-hex content digest.
+
+## Attempt 26 (a7ee8e10 remediation, rebased on origin/develop 894bf56)
+
+- Direct `worker/commands/approval` captures the live reservation before
+  discovery and revalidates id/releaseId/modeRevision/workspaceRoot/
+  planRevision inside the write transaction; `worker/resume-step`
+  additionally compares the release generation at proposal write time.
+  A mode-revision flip after Proceed now 409s with zero approvals.
+- Analysis proposals refuse empty inspection; write plans gate on every
+  inspected path (including directories). FS evidence: repeated
+  swap/restore across files refuses the swapped file; every opened
+  descriptor is closed exactly once on success and on refusal.
+- Ordinary-control demonstrations: read-only proposal via Proceed in
+  `tests/e2e/p03-release.spec.ts`; question/denial/acceptance flows via
+  existing decision routes and `tests/e2e/review-acceptance.spec.ts`;
+  independent review via the Tech Lead review-send protocol.
+- Cancellation during a pending approval settles the reservation and
+  frees the slot. Automatic dispatch remains disabled until the
+  integrated scheduler checks mode revision at claim time.
