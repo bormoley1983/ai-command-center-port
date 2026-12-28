@@ -112,6 +112,18 @@ export function materializeWorkerProposal(
     settle();
     return result;
   }
+  // Write plans with declared inspected paths require the
+  // service-owned evidence gathered at resume time (contentOk when
+  // paths were declared); plan digests alone must not mint intents.
+  const declaredFiles = (input.serviceEvidence?.inspectedPaths ?? []).filter(
+    (p) => !p.endsWith('/'),
+  );
+  if (declaredFiles.length > 0 && input.serviceEvidence?.contentOk !== true) {
+    throw new RunError(
+      409,
+      `service-owned evidence for run ${String(input.runId)} read no inspected files`,
+    );
+  }
   // Write plans: the server records intents bound to the frozen
   // plan itself (never caller-authored changes). Canonicalize on
   // the validated fields only, so reordered object keys compare

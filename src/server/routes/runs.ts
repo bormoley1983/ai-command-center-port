@@ -647,6 +647,26 @@ export function serviceEvidenceFor(
         if (postParents === null || JSON.stringify(postParents) !== JSON.stringify(preParents)) {
           return `unstable:${rel}`;
         }
+        // Late-swap guard: re-check pathname root/file identity
+        // after the open, while the descriptor is held, before any
+        // byte is read; drift refuses without reading the object.
+        try {
+          const lateRoot = fs.lstatSync(rootPath);
+          const lateFile = fs.lstatSync(join(rootPath, normalized));
+          if (
+            lateRoot.isSymbolicLink() ||
+            !lateRoot.isDirectory() ||
+            (expectedRootIdentity !== undefined &&
+              `${String(lateRoot.dev)}:${String(lateRoot.ino)}` !== expectedRootIdentity) ||
+            !lateFile.isFile() ||
+            `${String(lateFile.dev)}:${String(lateFile.ino)}:${String(lateFile.size)}` !==
+              `${String(firstFile.dev)}:${String(firstFile.ino)}:${String(firstFile.size)}`
+          ) {
+            return `unstable:${rel}`;
+          }
+        } catch {
+          return `unstable:${rel}`;
+        }
         const before = fs.fstatSync(fd);
         // Bind opened object to pre-resolution snapshot BEFORE reading:
         // a parent swapped after lstat but before open yields a different
@@ -2259,6 +2279,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               if (
                 candidatesInTx.length !== 1 ||
                 candidatesInTx[0]!.id !== candidates[0]!.id ||
+                candidatesInTx[0]!.command_id !== candidates[0]!.command_id ||
                 decidedInTx.length > 0
               ) {
                 throw new RunError(
@@ -2283,6 +2304,8 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                     );
                   }
                 }
+                reconciled.commandId = candidatesInTx[0]!.command_id;
+                reconciled.approvalId = candidatesInTx[0]!.id;
                 const finalized = db
                   .statement(
                     "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
@@ -2474,6 +2497,13 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           resourceType: 'run.worker.resume-step',
           intent: resumeIntent,
           apply: async () => {
+            const liveNow = validateWorkerStepReservation(db, runId);
+            if (liveNow?.releaseId !== reservation.releaseId) {
+              throw new RunError(
+                409,
+                `worker resume for run ${String(runId)} has no matching live reservation after discovery`,
+              );
+            }
             const next = await requestNextCommandApproval(db, runId, {
               workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
               actor,

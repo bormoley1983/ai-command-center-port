@@ -3,7 +3,7 @@ import { openDatabase, type AppDatabase } from '../../src/server/db/database.js'
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { applyDecision } from '../../src/server/runs/planner.js';
-import { getRun } from '../../src/server/runs/store.js';
+import { getRun, transitionRun } from '../../src/server/runs/store.js';
 import {
   claimRelease,
   getNextAction,
@@ -582,6 +582,29 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
       /cannot proceed/,
     );
     expect(out.transition).toBeNull();
+    app.close();
+  });
+
+  it('cancelling after Proceed settles the reservation and supersedes held releases', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release action');
+    }
+    proceedRelease(app, runId, next.releaseId, 3, { actor: 'owner' });
+    expect(validateWorkerStepReservation(app, runId)).not.toBeNull();
+    transitionRun(app, runId, { to: 'cancelled', expectedStateVersion: 4 }, { actor: 'owner' });
+    expect(validateWorkerStepReservation(app, runId)).toBeNull();
+    expect(
+      app
+        .statement<{ s: string }>('SELECT state AS s FROM worker_step_reservations WHERE run_id=1')
+        .get()?.s,
+    ).toBe('settled');
     app.close();
   });
 

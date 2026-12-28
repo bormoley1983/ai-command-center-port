@@ -464,3 +464,10 @@ resume_step_key` is written atomically with the prompt;
   (delivered to t3j; reviewer-authored receipt
   `f928e66c-5acc-4b98-b3c4-a3743c5913d8.json` in the run
   mailbox). Merge remains with the operator.
+
+## Attempt 24 (eb7bffcb remediation)
+
+- Repair transaction now rechecks `command_id` and builds receipt from verified transaction row.
+- Terminal transitions atomically settle reserved worker-step reservations and supersede held/pending releases (cancellation frees project slot).
+- Resume revalidates live reservation at write boundary after async discovery; evidence read adds late-swap root/file re-check before reading descriptor; write plans with declared inspected paths require contentOk service evidence.
+- Automatic dispatch remains disabled pending integrated scheduler mode-revision claim check.
