@@ -19,6 +19,7 @@ const SERVICE_EVIDENCE: {
   inspectedPaths: string[];
   stepDigests: string[];
   contentDigests: string[];
+  findings: { path: string; digest: string }[];
   contentOk: boolean;
 } = {
   source: 'service-owned' as const,
@@ -26,6 +27,7 @@ const SERVICE_EVIDENCE: {
   inspectedPaths: ['src/index.ts'],
   stepDigests: ['a'.repeat(64)],
   contentDigests: ['b'.repeat(64)],
+  findings: [{ path: 'src/index.ts', digest: 'b'.repeat(64) }],
   contentOk: true,
 };
 
@@ -86,7 +88,7 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const result = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0' },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0', serviceEvidence: SERVICE_EVIDENCE },
       { actor: 'test' },
     );
     expect(result.run.state).toBe('reviewing');
@@ -106,7 +108,7 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const result = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0' },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0', serviceEvidence: SERVICE_EVIDENCE },
       { actor: 'test' },
     );
     const paths = app
@@ -127,7 +129,11 @@ describe('materializeWorkerProposal', () => {
     ]);
     freezeAndExecute();
     expect(() =>
-      materializeWorkerProposal(app, { runId: 1, releaseId: 1, stepId: 's' }, { actor: 'test' }),
+      materializeWorkerProposal(
+        app,
+        { runId: 1, releaseId: 1, stepId: 's', serviceEvidence: SERVICE_EVIDENCE },
+        { actor: 'test' },
+      ),
     ).toThrow(/conflicting worker output target/);
     const ops = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM operations').get();
     expect(ops!.n).toBe(0);
@@ -138,14 +144,14 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const first = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0' },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0', serviceEvidence: SERVICE_EVIDENCE },
       { actor: 'test' },
     );
     expect(first.run.state).toBe('reviewing');
     app.statement("UPDATE runs SET state = 'executing' WHERE id = 1").run();
     const second = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-1' },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-1', serviceEvidence: SERVICE_EVIDENCE },
       { actor: 'test' },
     );
     expect(second.run.state).toBe('reviewing');
@@ -246,6 +252,67 @@ describe('materializeWorkerProposal', () => {
     ).toBe(0);
   });
 
+  it('refuses analysis evidence missing the contentDigests field entirely', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    const { contentDigests: _unused, ...noDigests } = SERVICE_EVIDENCE;
+    void _unused;
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0', serviceEvidence: noDigests },
+        { actor: 'test' },
+      ),
+    ).toThrow(/read no inspected files/);
+  });
+
+  it('refuses a write plan missing the contentDigests field entirely', () => {
+    seedPlan([filesStep([{ operation: 'create', path: 'src/x.ts' }])]);
+    freezeAndExecute();
+    const { contentDigests: _unused, ...noDigests } = SERVICE_EVIDENCE;
+    void _unused;
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0', serviceEvidence: noDigests },
+        { actor: 'test' },
+      ),
+    ).toThrow(/read no inspected files/);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposal_operations').get()!.n,
+    ).toBe(0);
+  });
+
+  it('refuses a malformed frozen change operation with zero intents', () => {
+    seedPlan([filesStep([{ operation: 'teleport' as never, path: 'src/x.ts' }] as never)]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 'resume-step-1-1-1-0',
+          serviceEvidence: SERVICE_EVIDENCE,
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/is malformed/);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposal_operations').get()!.n,
+    ).toBe(0);
+  });
+
   it('persists service-owned evidence for write-free plans', () => {
     seedPlan([
       {
@@ -296,6 +363,69 @@ describe('materializeWorkerProposal', () => {
     ).toThrow(/service-owned evidence.*missing/);
   });
 
+  it('refuses hash-only evidence with no findings, leaving zero proposals', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 'resume-step-1-1-1-0',
+          serviceEvidence: { ...SERVICE_EVIDENCE, findings: [] },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/read no inspected files/);
+    expect(app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals').get()!.n).toBe(0);
+  });
+
+  it('refuses a write plan without evidence, leaving zero intents', () => {
+    seedPlan([filesStep([{ operation: 'create', path: 'src/x.ts' }])]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(app, { runId: 1, releaseId: 1, stepId: 's' }, { actor: 'test' }),
+    ).toThrow(/read no inspected files/);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposal_operations').get()!.n,
+    ).toBe(0);
+  });
+
+  it('persists service-derived findings in the analysis result', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    const result = materializeWorkerProposal(
+      app,
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0', serviceEvidence: SERVICE_EVIDENCE },
+      { actor: 'test' },
+    );
+    const parsed = JSON.parse(result.proposal.analysisResult ?? 'null') as {
+      findings: { path: string; digest: string }[];
+    };
+    expect(parsed.findings).toEqual([{ path: 'src/index.ts', digest: 'b'.repeat(64) }]);
+  });
+
   it('fails closed when no frozen revision exists', () => {
     seedPlan([
       {
@@ -310,7 +440,11 @@ describe('materializeWorkerProposal', () => {
     ]);
     app.statement("UPDATE runs SET state = 'executing' WHERE id = 1").run();
     expect(() =>
-      materializeWorkerProposal(app, { runId: 1, releaseId: 1, stepId: 's' }, { actor: 'test' }),
+      materializeWorkerProposal(
+        app,
+        { runId: 1, releaseId: 1, stepId: 's', serviceEvidence: SERVICE_EVIDENCE },
+        { actor: 'test' },
+      ),
     ).toThrow(/no approved \(frozen\) plan revision/);
   });
 });

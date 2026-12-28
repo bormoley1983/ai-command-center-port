@@ -504,6 +504,14 @@ resume_step_key` is written atomically with the prompt;
   from service-owned evidence independently of worker output and is
   then reviewed by the Tech Lead; product-level independent review
   remains P04 scope.
+  CORRECTION (attempt 28, review 5d82b0f3): attempt 27's question
+  case asserted NO question controls and did not demonstrate a
+  blocking question or answer. Attempt 28 adds an end-to-end case
+  that asks a blocking question through the ordinary questions API,
+  answers it through the UI, resumes to a read-only proposal with
+  actual service-derived findings, and records an independent
+  reviewer reject decision. The question-plan presentation case
+  remains as a separate non-execution check.
 - Cancellation during a pending approval settles the reservation and
   frees the slot. Automatic dispatch remains disabled until the
   integrated scheduler checks mode revision at claim time.

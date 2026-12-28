@@ -362,6 +362,101 @@ test('read-only plan proposes from service-owned evidence and reaches Reviewing'
   expect(analysis.evidence.contentOk).toBe(true);
 });
 
+test('read-only findings, blocking question and answer, and independent reviewer rejection', async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await replaceFake(readOnlyPlanJson('P03 read-only findings plan'));
+  await signIn(page);
+  const { runId, alias } = await launchAndApprove(page);
+  await page.getByTestId('proceed-approved-plan').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
+    timeout: 15_000,
+  });
+  // Ask a blocking question through the ordinary questions API.
+  const detailRes = await page.request.get(`/api/v1/runs/${String(runId)}`, {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  const detail = (await detailRes.json()) as {
+    run: { stateVersion: number };
+    planRevisions: { id: number; frozen: boolean }[];
+  };
+  const frozen = detail.planRevisions.find((r) => r.frozen) ?? detail.planRevisions.at(-1)!;
+  const askRes = await page.request.post(`/api/v1/runs/${String(runId)}/questions`, {
+    data: {
+      planRevisionId: frozen.id,
+      question: 'Which file should be inspected first?',
+      expectedStateVersion: detail.run.stateVersion,
+    },
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+  });
+  expect(askRes.ok(), await askRes.text()).toBeTruthy();
+  await page.reload();
+  await selectRunById(page, alias, runId);
+  await expect(page.getByTestId('question-controls')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('open-question')).toContainText(
+    'Which file should be inspected first?',
+  );
+  await expect(page.getByTestId('resume-worker-step')).toHaveCount(0);
+  // Answer through the ordinary UI control.
+  await page.getByTestId('run-answer').fill('src/main.txt');
+  await page.getByTestId('answer-question').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
+    timeout: 15_000,
+  });
+  // Resume: the read-only proposal carries actual findings.
+  await page.getByTestId('resume-worker-step').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+    timeout: 15_000,
+  });
+  const proposalsRes = await page.request.get(`/api/v1/runs/${String(runId)}/proposals`, {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  const proposalsBody = (await proposalsRes.json()) as {
+    proposals: { analysisResult?: string }[];
+  };
+  const analysis = JSON.parse(proposalsBody.proposals[0]!.analysisResult ?? 'null') as {
+    source: string;
+    findings: { path: string; digest: string }[];
+  };
+  expect(analysis.source).toBe('service-owned');
+  expect(analysis.findings).toHaveLength(1);
+  expect(analysis.findings[0]!.path).toBe('src/main.txt');
+  expect(analysis.findings[0]!.digest).toMatch(/^[0-9a-f]{64}$/);
+  // Independent reviewer action through the ordinary decision API.
+  const detail2 = (await (
+    await page.request.get(`/api/v1/runs/${String(runId)}`, {
+      headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+    })
+  ).json()) as { run: { stateVersion: number } };
+  const rejectRes = await page.request.post(`/api/v1/runs/${String(runId)}/decisions`, {
+    data: {
+      kind: 'acceptance',
+      decision: 'reject',
+      expectedRunVersion: detail2.run.stateVersion,
+    },
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+  });
+  expect(rejectRes.ok(), await rejectRes.text()).toBeTruthy();
+  // A reject in Reviewing records the independent decision
+  // without accepting the proposal (acceptance only lands in
+  // awaiting_acceptance); the run stays in Reviewing.
+  const afterReject = (await (
+    await page.request.get(`/api/v1/runs/${String(runId)}`, {
+      headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+    })
+  ).json()) as { run: { state: string }; decisions: { kind: string; decision: string }[] };
+  expect(afterReject.run.state).toBe('reviewing');
+  expect(afterReject.decisions).toContainEqual(
+    expect.objectContaining({ kind: 'acceptance', decision: 'reject' }),
+  );
+  await page.reload();
+  await selectRunById(page, alias, runId);
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+    timeout: 15_000,
+  });
+});
+
 test('question plan is presented as an ordinary plan step, not auto-executed', async ({ page }) => {
   test.setTimeout(90_000);
   await replaceFake(questionPlanJson('P03 question plan'));
@@ -446,8 +541,14 @@ test('denial through reject-plan holds the release until a later approval', asyn
   await page.getByTestId('reject-plan').click();
   await expect(page.getByTestId('proceed-approved-plan')).toHaveCount(0, { timeout: 15_000 });
   await expect(page.getByTestId('run-detail-state')).not.toHaveText(/Executing/i);
-  // A later approval through the ordinary control offers Proceed again.
-  await expect(page.getByTestId('approve-plan')).toBeVisible({ timeout: 15_000 });
+  // Rejection returns the run to planning; drive the ordinary
+  // Replan control, then approve the new revision.
+  await expect(page.getByTestId('start-planning')).toBeEnabled({ timeout: 15_000 });
+  await page.getByTestId('start-planning').click();
+  await expect(async () => {
+    expect(await page.getByTestId('approve-plan').count()).toBe(1);
+    expect(await page.getByTestId('approve-plan').isEnabled()).toBe(true);
+  }).toPass({ timeout: 45_000 });
   await page.getByTestId('approve-plan').click();
   await expect(page.getByTestId('proceed-approved-plan')).toBeVisible({ timeout: 15_000 });
 });

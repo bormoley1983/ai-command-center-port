@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -18,8 +21,9 @@ import { setLaunchMode } from '../../src/server/launch/store.js';
 function seed(
   mode: 'manual' | 'yolo',
   intentState = 'dispatched',
+  dbPath = ':memory:',
 ): { app: AppDatabase; runId: number } {
-  const app = openDatabase({ path: ':memory:' });
+  const app = openDatabase({ path: dbPath });
   runMigrations(app, allMigrations);
   const now = '2026-12-26T00:00:00.000Z';
   app
@@ -671,6 +675,85 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
         .get()!.n,
     ).toBe(0);
     app.close();
+  });
+
+  it('cancellation survives a restart: stale retry refused, release superseded, second run reserves the slot', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-cancel-restart-'));
+    const dbPath = join(dir, 'app.db');
+    const { app, runId } = seed('manual', 'dispatched', dbPath);
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release action');
+    }
+    const releaseId = next.releaseId;
+    proceedRelease(app, runId, releaseId, 3, { actor: 'owner' });
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, target_plan_revision, requested_at) VALUES (?, 'cmd-a', 'pending', '{}', 1, ?)",
+      )
+      .run(runId, '2026-12-26T01:00:00.000Z');
+    const version = getRun(app, runId)!.stateVersion;
+    transitionRun(
+      app,
+      runId,
+      { to: 'cancelled', expectedStateVersion: version },
+      { actor: 'owner' },
+    );
+    app.close();
+    // Reopen the same durable DB: the cancellation must persist.
+    const reopened = openDatabase({ path: dbPath });
+    expect(getRun(reopened, runId)!.state).toBe('cancelled');
+    expect(validateWorkerStepReservation(reopened, runId)).toBeNull();
+    expect(getLatestRelease(reopened, runId)?.state).toBe('released');
+    // A stale retry against the cancelled run's release is refused.
+    expect(() => proceedRelease(reopened, runId, releaseId, version, { actor: 'owner' })).toThrow(
+      /stale run version/,
+    );
+    // The freed slot: a second run can be approved and released.
+    const now = '2026-12-26T02:00:00.000Z';
+    reopened
+      .statement(
+        "INSERT INTO cards (project_id, title, status, revision, created_at, updated_at) VALUES (1,'T2','todo',1,?,?)",
+      )
+      .run(now, now);
+    reopened
+      .statement(
+        "INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at) VALUES (2,1,'g2','awaiting_plan_approval',3,?,?)",
+      )
+      .run(now, now);
+    reopened
+      .statement(
+        "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at) VALUES (2,1,1,'g2','[]','{}','{}','[]',?)",
+      )
+      .run(now);
+    reopened
+      .statement(
+        "INSERT INTO task_launches (receipt_id, idempotency_key, project_id, card_id, run_id, goal, mode, mode_revision, settings_summary_json, frozen_request_json, placement_only, created_at) VALUES ('r2','k2',1,2,2,'g2','manual',1,'{}','{}',0,?)",
+      )
+      .run(now);
+    reopened
+      .statement(
+        "INSERT INTO planning_intents (task_launch_id, run_id, mode, mode_revision, state, created_at) VALUES (2,2,'manual',1,'dispatched',?)",
+      )
+      .run(now);
+    applyDecision(
+      reopened,
+      { runId: 2, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next2 = getNextAction(reopened, 2);
+    if (next2.kind !== 'release-approved-step') {
+      throw new Error('expected release action for second run');
+    }
+    proceedRelease(reopened, 2, next2.releaseId, 3, { actor: 'owner' });
+    expect(validateWorkerStepReservation(reopened, 2)).not.toBeNull();
+    reopened.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('proceed on an orphan release throws run-not-found; claim returns null', () => {

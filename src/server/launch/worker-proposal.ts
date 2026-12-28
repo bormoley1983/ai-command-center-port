@@ -50,6 +50,8 @@ export interface WorkerProposalInput {
     stepDigests: string[];
     /** File-content hashes actually read through a descriptor. */
     contentDigests?: string[];
+    /** Service-derived findings bound to content digests. */
+    findings?: { path: string; digest: string }[];
     /** True when at least one inspected path was actually read
      *  and hashed (not a missing/oversize/escape marker). */
     contentOk?: boolean;
@@ -93,7 +95,8 @@ export function materializeWorkerProposal(
     if (
       input.serviceEvidence.inspectedPaths.length === 0 ||
       input.serviceEvidence.contentOk !== true ||
-      (input.serviceEvidence.contentDigests?.length ?? 0) === 0
+      (input.serviceEvidence.contentDigests?.length ?? 0) === 0 ||
+      (input.serviceEvidence.findings?.length ?? 0) === 0
     ) {
       throw new RunError(
         409,
@@ -107,6 +110,7 @@ export function materializeWorkerProposal(
         analysisResult: {
           source: 'service-owned',
           evidence: input.serviceEvidence,
+          findings: input.serviceEvidence.findings ?? [],
           goal: current.goal,
           planRevision: current.revision,
           releaseId: input.releaseId,
@@ -118,19 +122,15 @@ export function materializeWorkerProposal(
     settle();
     return result;
   }
-  // Write plans with declared inspected paths require the
-  // service-owned evidence gathered at resume time (contentOk when
-  // paths were declared); plan digests alone must not mint intents.
-  const declaredFiles = input.serviceEvidence?.inspectedPaths ?? [];
+  // Write plans require service-owned evidence gathered at
+  // resume time, bound to this frozen revision, release, and
+  // step; plan digests alone must not mint intents, and absent
+  // evidence is refused outright.
   if (
-    (input.serviceEvidence?.contentOk !== true ||
-      (input.serviceEvidence.contentDigests?.length ?? 0) === 0 ||
-      declaredFiles.length === 0) &&
-    input.serviceEvidence !== undefined
+    input.serviceEvidence?.contentOk !== true ||
+    (input.serviceEvidence.contentDigests?.length ?? 0) === 0 ||
+    (input.serviceEvidence.inspectedPaths?.length ?? 0) === 0
   ) {
-    // Supplied evidence that is empty, content-free (including a
-    // directory-identity-only scope), or not contentOk must not
-    // mint intents.
     throw new RunError(
       409,
       `service-owned evidence for run ${String(input.runId)} read no inspected files`,

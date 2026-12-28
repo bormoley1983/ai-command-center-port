@@ -367,6 +367,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: body,
     });
     expect(second.statusCode).toBe(200);
+    expect(second.statusCode).toBe(200);
     expect(second.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
     expect(counter.opens).toBe(opensAfterSettle);
     expect(counter.reads).toBe(readsAfterSettle);
@@ -827,6 +828,83 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       app
         .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1')
         .get()!.n,
+    ).toBe(0);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('resume refuses when the reservation is replaced under the same release during discovery', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-resume-replace-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    let replaced = false;
+    const replacingFs: InspectFs = {
+      lstatSync: ((...args: Parameters<typeof lstatSync>) => {
+        if (!replaced) {
+          replaced = true;
+          const row = app
+            .statement<{
+              run_id: number;
+              release_id: number;
+              plan_revision: number;
+              state: string;
+              created_at: string;
+            }>(
+              'SELECT run_id, release_id, plan_revision, state, created_at FROM worker_step_reservations WHERE release_id = ?',
+            )
+            .get(releaseId);
+          if (row !== undefined) {
+            app
+              .statement('DELETE FROM worker_step_reservations WHERE release_id = ?')
+              .run(releaseId);
+            app
+              .statement(
+                'INSERT INTO worker_step_reservations (run_id, release_id, plan_revision, state, created_at) VALUES (?,?,?,?,?)',
+              )
+              .run(row.run_id, row.release_id, row.plan_revision, row.state, row.created_at);
+          }
+        }
+        return lstatSync(...args);
+      }) as InspectFs['lstatSync'],
+      realpathSync,
+      fstatSync,
+      readSync,
+      openSync,
+      closeSync,
+    };
+    const { server, headers } = await authedServer(app, undefined, replacingFs);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const stepId = `resume-step-1-${String(releaseId)}-1-0`;
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId, approvalCount: 0 },
+    });
+    expect(replaced).toBe(true);
+    expect(first.statusCode).toBe(409);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
+    ).toBe(0);
+    // Zero stale writes from the refused attempt.
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
+    ).toBe(0);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposal_operations').get()!.n,
     ).toBe(0);
     await server.close();
     app.close();

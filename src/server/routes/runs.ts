@@ -371,6 +371,12 @@ export function serviceEvidenceFor(
   stepDigests: string[];
   /** Hashes of file contents actually read through a descriptor. */
   contentDigests: string[];
+  /**
+   * Service-derived findings: one entry per inspected file whose
+   * content was actually read through a descriptor, bound to
+   * that file's content digest. Never caller-authored.
+   */
+  findings: { path: string; digest: string }[];
   contentOk: boolean;
 } | null {
   const fs = fsx ?? { lstatSync, realpathSync, openSync, fstatSync, readSync, closeSync };
@@ -412,6 +418,7 @@ export function serviceEvidenceFor(
           inspectedPaths,
           stepDigests: inspectedPaths.map((rel) => `root-unstable:${rel}`),
           contentDigests: [],
+          findings: [],
           contentOk: false,
         };
       }
@@ -421,6 +428,7 @@ export function serviceEvidenceFor(
         inspectedPaths,
         stepDigests: inspectedPaths.map((rel) => `root-unstable:${rel}`),
         contentDigests: [],
+        findings: [],
         contentOk: false,
       };
     }
@@ -433,13 +441,17 @@ export function serviceEvidenceFor(
       inspectedPaths,
       stepDigests,
       contentDigests: [],
+      findings: [],
       contentOk: false,
     };
   }
-  const contentDigests = inspectedPaths.map((rel) => {
-    // Normalize separators before any check: plan strings use
-    // forward slashes; Windows separators must not smuggle a
-    // `..` past the segment test.
+  // Fail-closed latch: once any path refuses (swap, escape,
+  // root drift, unreadable), the traversal's observations can
+  // no longer be trusted to all describe the authorized tree —
+  // a later path could consistently observe a foreign
+  // replacement. Remaining paths are refused without I/O.
+  let traversalCompromised = false;
+  const inspectOne = (rel: string): string => {
     const normalized = rel.replace(/\\/g, '/');
     if (normalized.startsWith('/') || normalized.split('/').includes('..')) {
       return `escape:${rel}`;
@@ -661,9 +673,12 @@ export function serviceEvidenceFor(
       const fd = fs.openSync(real, 'r');
       try {
         if (rootFd !== undefined) {
+          // Verify the held root handle before reading, but KEEP
+          // it open across the read so a second fstat after the
+          // read can catch a root replacement that lands during
+          // the read itself. The outer finally closes it on
+          // every path.
           const rootStat = fs.fstatSync(rootFd);
-          fs.closeSync(rootFd);
-          rootFd = undefined;
           if (
             rootStat.isSymbolicLink() ||
             !rootStat.isDirectory() ||
@@ -738,6 +753,20 @@ export function serviceEvidenceFor(
           const after = fs.fstatSync(fd);
           const nowLstat = fs.lstatSync(join(rootPath, normalized));
           const nowParents = parentIdentities(rootPath);
+          // Second verification of the HELD root handle after
+          // the read: a root replaced during the read still
+          // holds the original directory object, whose identity
+          // must still match the reservation.
+          if (rootFd !== undefined) {
+            const rootAfter = fs.fstatSync(rootFd);
+            if (
+              rootAfter.isSymbolicLink() ||
+              !rootAfter.isDirectory() ||
+              `${String(rootAfter.dev)}:${String(rootAfter.ino)}` !== expectedRootIdentity
+            ) {
+              return `root-unstable:${rel}`;
+            }
+          }
           if (
             idKey(after) !== idKey(before) ||
             idKey(nowLstat) !== idKey(preOpen) ||
@@ -759,6 +788,16 @@ export function serviceEvidenceFor(
         fs.closeSync(rootFd);
       }
     }
+  };
+  const contentDigests = inspectedPaths.map((rel) => {
+    if (traversalCompromised) {
+      return `unstable:${rel}`;
+    }
+    const digest = inspectOne(rel);
+    if (!/^[0-9a-f]{64}$/.test(digest) && !/^dir:\d+:\d+$/.test(digest)) {
+      traversalCompromised = true;
+    }
+    return digest;
   });
   // Content is verified only when EVERY inspected path was
   // actually read: one readable file never masks a failed
@@ -768,11 +807,24 @@ export function serviceEvidenceFor(
     inspectedPaths.length > 0 &&
     contentDigests.every((digest) => /^[0-9a-f]{64}$/.test(digest) || /^dir:\d+:\d+$/.test(digest));
   const fileContentDigests = contentDigests.filter((digest) => /^[0-9a-f]{64}$/.test(digest));
+  // Pair each content digest with its inspected path (digest
+  // order matches inspectedPaths order by construction).
+  const findings: { path: string; digest: string }[] = [];
+  let contentIndex = 0;
+  for (let i = 0; i < inspectedPaths.length; i += 1) {
+    const digest = contentDigests[i];
+    if (digest !== undefined && /^[0-9a-f]{64}$/.test(digest)) {
+      findings.push({ path: inspectedPaths[i]!, digest });
+      contentIndex += 1;
+    }
+  }
+  void contentIndex;
   return {
     source: 'service-owned',
     inspectedPaths,
     stepDigests: [...stepDigests, ...contentDigests],
     contentDigests: fileContentDigests,
+    findings,
     contentOk,
   };
 }
@@ -2142,13 +2194,14 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           opts.inspectFs,
           historicalReservation.workspaceRootIdentity ?? undefined,
         );
-        // Hash in the same stripped shape used for the claim:
-        // {source, inspectedPaths, stepDigests} only.
+        // Hash in the same shape used for the claim.
         const historicalEvidence = stableHistorical
           ? {
               source: stableHistorical.source,
               inspectedPaths: stableHistorical.inspectedPaths,
               stepDigests: stableHistorical.stepDigests,
+              contentDigests: stableHistorical.contentDigests,
+              findings: stableHistorical.findings,
             }
           : null;
         // Hash-bound replay only through the verified, claim-bound
@@ -2553,6 +2606,8 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             source: serviceEvidence.source,
             inspectedPaths: serviceEvidence.inspectedPaths,
             stepDigests: serviceEvidence.stepDigests,
+            contentDigests: serviceEvidence.contentDigests,
+            findings: serviceEvidence.findings,
           }
         : null;
       const resumeIntent = {
