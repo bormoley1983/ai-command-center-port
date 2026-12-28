@@ -365,6 +365,7 @@ export function serviceEvidenceFor(
   runId: number,
   fsx?: InspectFs,
   expectedRootIdentity?: string | null,
+  planRevision?: number,
 ): {
   source: 'service-owned';
   inspectedPaths: string[];
@@ -378,11 +379,15 @@ export function serviceEvidenceFor(
    */
   findings: { path: string; digest: string }[];
   contentOk: boolean;
+  /** The frozen plan revision this evidence was gathered against. */
+  planRevision: number;
 } | null {
   const fs = fsx ?? { lstatSync, realpathSync, openSync, fstatSync, readSync, closeSync };
-  const rev = listPlanRevisions(db, runId)
-    .filter((r) => r.frozen)
-    .at(-1);
+  const rev = (
+    planRevision === undefined
+      ? listPlanRevisions(db, runId).filter((r) => r.frozen)
+      : listPlanRevisions(db, runId).filter((r) => r.frozen && r.revision === planRevision)
+  ).at(-1);
   if (rev === undefined) {
     return null;
   }
@@ -420,6 +425,7 @@ export function serviceEvidenceFor(
           contentDigests: [],
           findings: [],
           contentOk: false,
+          planRevision: rev.revision,
         };
       }
     } catch {
@@ -430,6 +436,7 @@ export function serviceEvidenceFor(
         contentDigests: [],
         findings: [],
         contentOk: false,
+        planRevision: rev.revision,
       };
     }
   }
@@ -443,6 +450,7 @@ export function serviceEvidenceFor(
       contentDigests: [],
       findings: [],
       contentOk: false,
+      planRevision: rev.revision,
     };
   }
   // Fail-closed latch: once any path refuses (swap, escape,
@@ -661,6 +669,48 @@ export function serviceEvidenceFor(
         return `root-unstable:${rel}`;
       }
     }
+    // Parent-directory descriptor chain: hold a descriptor for
+    // every directory component between the root and the file,
+    // identity-verified against a pre-open lstat snapshot, for
+    // the whole read. (Node has no handle-relative open on
+    // Windows, so the final file open is pathname-based; the
+    // held parent fds bound the traversal and are re-verified
+    // after the read, so a swapped parent is caught even when
+    // the pathname resolves back to the original.)
+    const parentFds: { fd: number; key: string }[] = [];
+    if (expectedRootIdentity !== undefined) {
+      const parts = normalized
+        .replace(/\/$/, '')
+        .split('/')
+        .filter((part) => part !== '' && part !== '.');
+      try {
+        for (let depth = 0; depth < parts.length - 1; depth += 1) {
+          const prefix = parts.slice(0, depth + 1).join('/');
+          const snap = fs.lstatSync(join(rootPath, prefix));
+          const pfd = fs.openSync(join(rootPath, prefix), 'r');
+          const pstat = fs.fstatSync(pfd);
+          if (
+            !pstat.isDirectory() ||
+            `${String(pstat.dev)}:${String(pstat.ino)}` !==
+              `${String(snap.dev)}:${String(snap.ino)}`
+          ) {
+            fs.closeSync(pfd);
+            throw new Error('parent identity drift');
+          }
+          parentFds.push({ fd: pfd, key: `${String(pstat.dev)}:${String(pstat.ino)}` });
+        }
+      } catch {
+        for (const entry of parentFds) {
+          try {
+            fs.closeSync(entry.fd);
+          } catch {
+            /* already closed */
+          }
+        }
+        parentFds.length = 0;
+        return `unstable:${rel}`;
+      }
+    }
     // Verified-handle read: open once, verify the handle's
     // identity (dev/ino) against the resolved path, then read
     // exclusively through the descriptor — the pathname is never
@@ -774,6 +824,13 @@ export function serviceEvidenceFor(
           ) {
             return `unstable:${rel}`;
           }
+          // Re-verify every held parent descriptor after the read.
+          for (const entry of parentFds) {
+            const held = fs.fstatSync(entry.fd);
+            if (!held.isDirectory() || `${String(held.dev)}:${String(held.ino)}` !== entry.key) {
+              return `unstable:${rel}`;
+            }
+          }
         } catch {
           return `unstable:${rel}`;
         }
@@ -784,6 +841,13 @@ export function serviceEvidenceFor(
     } catch {
       return `unreadable:${rel}`;
     } finally {
+      for (const entry of parentFds) {
+        try {
+          fs.closeSync(entry.fd);
+        } catch {
+          /* already closed */
+        }
+      }
       if (rootFd !== undefined) {
         fs.closeSync(rootFd);
       }
@@ -826,6 +890,7 @@ export function serviceEvidenceFor(
     contentDigests: fileContentDigests,
     findings,
     contentOk,
+    planRevision: rev.revision,
   };
 }
 
@@ -2193,6 +2258,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           runId,
           opts.inspectFs,
           historicalReservation.workspaceRootIdentity ?? undefined,
+          historicalReservation.planRevision,
         );
         // Hash in the same shape used for the claim.
         const historicalEvidence = stableHistorical
@@ -2202,6 +2268,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               stepDigests: stableHistorical.stepDigests,
               contentDigests: stableHistorical.contentDigests,
               findings: stableHistorical.findings,
+              planRevision: stableHistorical.planRevision,
             }
           : null;
         // Hash-bound replay only through the verified, claim-bound
@@ -2588,6 +2655,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         runId,
         opts.inspectFs,
         reservation.workspaceRootIdentity ?? undefined,
+        reservation.planRevision,
       );
       const serviceEvidence =
         stableEvidence === null
@@ -2608,6 +2676,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             stepDigests: serviceEvidence.stepDigests,
             contentDigests: serviceEvidence.contentDigests,
             findings: serviceEvidence.findings,
+            planRevision: serviceEvidence.planRevision,
           }
         : null;
       const resumeIntent = {

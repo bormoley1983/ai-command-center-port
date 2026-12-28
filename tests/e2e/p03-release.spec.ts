@@ -334,7 +334,7 @@ test('read-only plan proposes from service-owned evidence and reaches Reviewing'
   test.setTimeout(90_000);
   await replaceFake(readOnlyPlanJson('P03 read-only plan'));
   await signIn(page);
-  const { runId } = await launchAndApprove(page);
+  const { runId, alias } = await launchAndApprove(page);
   await page.getByTestId('proceed-approved-plan').click();
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
     timeout: 15_000,
@@ -360,6 +360,22 @@ test('read-only plan proposes from service-owned evidence and reaches Reviewing'
   expect(analysis.source).toBe('service-owned');
   expect(analysis.evidence.inspectedPaths).toEqual(['src/main.txt']);
   expect(analysis.evidence.contentOk).toBe(true);
+  // Verified-review dispatch through the ordinary control: the
+  // fake provider answers with plan JSON, not a review response,
+  // so the dispatch must fail closed — no verified review, no
+  // acceptance, run stays in Reviewing.
+  const reviewRes = await page.request.post(`/api/v1/runs/${String(runId)}/review`, {
+    data: {},
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+  });
+  expect(reviewRes.ok(), await reviewRes.text()).toBeTruthy();
+  const reviewBody = (await reviewRes.json()) as { invocation?: { state?: string } };
+  expect(reviewBody.invocation?.state).not.toBe('completed');
+  await page.reload();
+  await selectRunById(page, alias, runId);
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+    timeout: 15_000,
+  });
 });
 
 test('read-only findings, blocking question and answer, and independent reviewer rejection', async ({

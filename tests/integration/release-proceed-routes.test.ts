@@ -834,49 +834,75 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('resume refuses when the reservation is replaced under the same release during discovery', async () => {
+  it('resume refuses when the reservation is replaced under the same release during capability discovery, then resumes fresh', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'p03-resume-replace-'));
     writeFileSync(join(dir, 'data.txt'), 'v1');
     const { app } = seed('manual');
     app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
     app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    // A planned command forces capability discovery inside the
+    // resume apply, after the initial authority check.
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
     const releaseId = approve(app);
     let replaced = false;
-    const replacingFs: InspectFs = {
-      lstatSync: ((...args: Parameters<typeof lstatSync>) => {
-        if (!replaced) {
-          replaced = true;
-          const row = app
-            .statement<{
-              run_id: number;
-              release_id: number;
-              plan_revision: number;
-              state: string;
-              created_at: string;
-            }>(
-              'SELECT run_id, release_id, plan_revision, state, created_at FROM worker_step_reservations WHERE release_id = ?',
-            )
-            .get(releaseId);
-          if (row !== undefined) {
-            app
-              .statement('DELETE FROM worker_step_reservations WHERE release_id = ?')
-              .run(releaseId);
-            app
-              .statement(
-                'INSERT INTO worker_step_reservations (run_id, release_id, plan_revision, state, created_at) VALUES (?,?,?,?,?)',
-              )
-              .run(row.run_id, row.release_id, row.plan_revision, row.state, row.created_at);
-          }
-        }
-        return lstatSync(...args);
-      }) as InspectFs['lstatSync'],
-      realpathSync,
-      fstatSync,
-      readSync,
-      openSync,
-      closeSync,
+    const replaceReservation = (): void => {
+      if (replaced) {
+        return;
+      }
+      replaced = true;
+      const row = app
+        .statement<Record<string, string | number | null>>(
+          'SELECT id, run_id, release_id, plan_revision, state, created_at, mode_revision, workspace_root, workspace_root_identity FROM worker_step_reservations WHERE release_id = ?',
+        )
+        .get(releaseId);
+      if (row !== undefined) {
+        app.statement('DELETE FROM worker_step_reservations WHERE release_id = ?').run(releaseId);
+        // Fully valid replacement with a distinct id: every authority
+        // column copied verbatim, only the row identity changes.
+        app
+          .statement(
+            'INSERT INTO worker_step_reservations (id, run_id, release_id, plan_revision, state, created_at, mode_revision, workspace_root, workspace_root_identity) VALUES (?,?,?,?,?,?,?,?,?)',
+          )
+          .run(
+            (row.id as number) + 1000,
+            row.run_id,
+            row.release_id,
+            row.plan_revision,
+            row.state,
+            row.created_at,
+            row.mode_revision,
+            row.workspace_root,
+            row.workspace_root_identity,
+          );
+      }
     };
-    const { server, headers } = await authedServer(app, undefined, replacingFs);
+    const baseCaps = {
+      platform: process.platform,
+      arch: process.arch,
+      probedAt: '2026-12-07T12:00:00.000Z',
+      results: [],
+      isSupported: () => true,
+    } as unknown as import('../../src/server/capabilities/index.js').CapabilityReport;
+    // Capability discovery runs inside the resume apply, after the
+    // initial authority check: the first caps access replaces the
+    // reservation, so the post-discovery recheck must refuse.
+    const proxyCaps = new Proxy(baseCaps, {
+      get(target, prop, receiver) {
+        replaceReservation();
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const { server, headers } = await authedServer(app, undefined, undefined, undefined, proxyCaps);
     expect(
       (
         await server.inject({
@@ -899,13 +925,34 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     expect(
       app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
     ).toBe(0);
-    // Zero stale writes from the refused attempt.
-    expect(
-      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
-    ).toBe(0);
     expect(
       app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposal_operations').get()!.n,
     ).toBe(0);
+    expect(
+      app
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1 AND status = 'pending'",
+        )
+        .get()!.n,
+    ).toBe(0);
+    // The replacement row itself is valid authority: a fresh resume
+    // against it requests the planned command approval (the proposal
+    // materializes after the approval is granted).
+    const second = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId, approvalCount: 0 },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toMatchObject({ requested: true, commandId: 'cmd-a', duplicate: false });
+    expect(
+      app
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1 AND status = 'pending'",
+        )
+        .get()!.n,
+    ).toBe(1);
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });

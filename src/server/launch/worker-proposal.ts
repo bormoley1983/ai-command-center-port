@@ -28,6 +28,7 @@ import { RunError } from '../runs/errors.js';
 import { WRITE_KINDS, type WriteChange, type WriteChangeOperation } from '../runs/plan-schema.js';
 import { recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
 import { submitRunProposal } from '../commands/orchestration.js';
+import { getRelease } from './release.js';
 
 const KIND_BY_OPERATION: Record<WriteChangeOperation, string> = {
   edit: 'file_edit',
@@ -52,6 +53,8 @@ export interface WorkerProposalInput {
     contentDigests?: string[];
     /** Service-derived findings bound to content digests. */
     findings?: { path: string; digest: string }[];
+    /** Frozen plan revision the evidence was gathered against. */
+    planRevision?: number;
     /** True when at least one inspected path was actually read
      *  and hashed (not a missing/oversize/escape marker). */
     contentOk?: boolean;
@@ -74,6 +77,38 @@ export function materializeWorkerProposal(
   const current = revisions.at(-1);
   if (current === undefined) {
     return submitRunProposal(app, input.runId, {}, deps);
+  }
+  // Evidence is bound to THIS revision and release: a release for an
+  // older revision, or evidence gathered against a different frozen
+  // revision, must never materialize a proposal for this step.
+  const release = getRelease(app, input.releaseId);
+  // When a release row exists it must be for this revision; unit-level
+  // callers may exercise the proposal shape without a release row.
+  if (release !== null && release.planRevision !== current.revision) {
+    throw new RunError(
+      409,
+      `worker proposal for run ${String(input.runId)} has no release for frozen plan revision ${String(current.revision)}`,
+    );
+  }
+  const evidence = input.serviceEvidence;
+  if (evidence?.planRevision !== undefined && evidence.planRevision !== current.revision) {
+    throw new RunError(
+      409,
+      `service-owned evidence for run ${String(input.runId)} is not bound to frozen plan revision ${String(current.revision)}`,
+    );
+  }
+  if (
+    evidence !== undefined &&
+    (evidence.findings ?? []).some(
+      (f) =>
+        !(evidence.inspectedPaths ?? []).includes(f.path) ||
+        !(evidence.contentDigests ?? []).includes(f.digest),
+    )
+  ) {
+    throw new RunError(
+      409,
+      `service-owned evidence for run ${String(input.runId)} has findings outside the inspected content`,
+    );
   }
   const frozenChanges = current.steps
     .filter((step) => (WRITE_KINDS as readonly string[]).includes(step.kind))

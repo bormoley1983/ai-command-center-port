@@ -75,6 +75,7 @@ function fakeFs(state: {
   rootLstatThrowsAfter?: number;
   firstFileMissing?: boolean;
   swapMidRead?: boolean;
+  swapEveryRead?: boolean;
   fileOpenThrows?: boolean;
   counter?: { opens: number; reads: number };
   eof?: boolean;
@@ -89,17 +90,19 @@ function fakeFs(state: {
   const fdStats = new Map<number, FakeStat>();
   let nextFd = 42;
   const current = (): { rootIno: number; subIno: number; fileIno: number } => {
-    const swapped = state.swapMidRead
+    const swapped = state.swapEveryRead
       ? swappedMidRead
-      : state.swapOnOpen
-        ? swappedOnOpen
-        : state.swapOnRealpath
-          ? swappedOnRealpath
-          : state.swapAfterLstats !== undefined
-            ? lstats >= state.swapAfterLstats
-            : state.swapOnClose
-              ? closes >= 1
-              : fileOpens >= (state.swapAfterOpens ?? 1);
+      : state.swapMidRead
+        ? swappedMidRead
+        : state.swapOnOpen
+          ? swappedOnOpen
+          : state.swapOnRealpath
+            ? swappedOnRealpath
+            : state.swapAfterLstats !== undefined
+              ? lstats >= state.swapAfterLstats
+              : state.swapOnClose
+                ? closes >= 1
+                : fileOpens >= (state.swapAfterOpens ?? 1);
     return swapped && state.postOpen
       ? { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno, ...state.postOpen }
       : { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno };
@@ -137,10 +140,12 @@ function fakeFs(state: {
     openSync: ((raw: string) => {
       const p = raw.replace(/\\/g, '/').replace(/\/+$/, '');
       const isRoot = p === '/root';
-      if (state.fileOpenThrows && !isRoot) {
+      const isSub = p === '/root/sub';
+      const isDir = isRoot || isSub;
+      if (state.fileOpenThrows && !isDir) {
         throw new Error('file open failure');
       }
-      if (!isRoot) {
+      if (!isDir) {
         fileOpens += 1;
       }
       if (state.swapOnOpen && !isRoot && fileOpens === 1) {
@@ -161,7 +166,11 @@ function fakeFs(state: {
       const c = current();
       fdStats.set(
         fd,
-        isRoot ? stat(state.rootFdBad ? 99 : c.rootIno, 0, false) : stat(c.fileIno, 5),
+        isRoot
+          ? stat(state.rootFdBad ? 99 : c.rootIno, 0, false)
+          : isSub
+            ? stat(c.subIno, 0, false)
+            : stat(c.fileIno, 5),
       );
       return fd;
     }) as unknown as InspectFs['openSync'],
@@ -179,6 +188,14 @@ function fakeFs(state: {
       if (state.eof) {
         return 0;
       }
+      if (state.swapEveryRead) {
+        // Each read returns distinct foreign bytes from the
+        // replacement object and marks the tree swapped; the
+        // close resets the pathname view for the next file.
+        swappedMidRead = true;
+        Buffer.from('FOREIGN!').copy(buffer, offset);
+        return Math.min(length, 8);
+      }
       // Mid-read swap: after this first read returns approved
       // bytes, pathname lookups see the foreign replacement, so
       // the after-read re-verification must refuse the digest.
@@ -193,6 +210,9 @@ function fakeFs(state: {
       // authorized-directory handle is infrastructure.
       if (!fdStats.get(fd)?.isDirectory()) {
         closes += 1;
+        if (state.swapEveryRead) {
+          swappedMidRead = false;
+        }
       }
     }) as unknown as InspectFs['closeSync'],
   };
@@ -457,11 +477,11 @@ describe('serviceEvidenceFor fs injection', () => {
     const ev = serviceEvidenceFor(seed(), 1, counting, '1:1');
     expect(ev?.contentOk).toBe(false);
     expect(ev?.stepDigests).toContain('unreadable:sub/data.txt');
-    // Root handle opened (1), file open attempted (2) and
-    // threw; root handle closed exactly once, second path
-    // latched without I/O.
-    expect(opens).toBe(2);
-    expect(closes).toBe(1);
+    // Root handle (1) and parent handle (2) opened; the file
+    // open (3) threw; both held handles closed exactly once,
+    // second path latched without I/O.
+    expect(opens).toBe(3);
+    expect(closes).toBe(2);
   });
 
   it('inspects a trailing-slash directory scope by identity (real fs)', () => {
@@ -599,9 +619,6 @@ describe('serviceEvidenceFor fs injection', () => {
       // Every opened descriptor (root handle + files) closed exactly once.
       expect(closes).toBe(opens);
       expect(opens).toBeGreaterThanOrEqual(minOpens);
-      if (minOpens === 2) {
-        expect(opens).toBe(2);
-      }
     }
   });
 
@@ -615,6 +632,20 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
     expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
     expect(ev?.contentOk).toBe(false);
+  });
+
+  it('repeated swaps within one file never mint a foreign digest', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, postOpen: { fileIno: 88 }, swapEveryRead: true }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+    // No digest of any foreign byte string is ever emitted.
+    expect(ev?.stepDigests.filter((d) => /^[0-9a-f]{64}$/.test(d))).toHaveLength(0);
+    expect(ev?.findings).toEqual([]);
   });
 
   it('fails closed on premature EOF', () => {

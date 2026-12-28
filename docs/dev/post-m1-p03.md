@@ -512,6 +512,25 @@ resume_step_key` is written atomically with the prompt;
   actual service-derived findings, and records an independent
   reviewer reject decision. The question-plan presentation case
   remains as a separate non-execution check.
+  CORRECTION (attempt 29, review 5e512351): the attempt-28 wording
+  overstated the reviewer demonstration — the reject decision was
+  posted by the same signed-in session and the run stayed in
+  Reviewing. Attempt 29 instead drives the verified-review
+  dispatch (POST /api/v1/runs/:id/review) through ordinary
+  controls and asserts fail-closed behavior when the provider
+  returns non-review output. A verified review with a provider
+  returning a valid review response remains the F5/P04 path, not
+  P03 evidence.
+- Evidence binding (attempt 29): `serviceEvidenceFor` inspects the
+  frozen revision named by the reservation, not the latest frozen
+  revision; `materializeWorkerProposal` refuses evidence whose
+  planRevision differs from the current frozen revision, evidence
+  whose findings are not all among the inspected content digests,
+  and (when a release row exists) a release bound to another
+  revision. FS anchoring holds parent-directory descriptors
+  identity-verified across the read and re-verifies them after
+  it; Node has no handle-relative open on Windows, so the final
+  file open remains pathname-based (documented limitation).
 - Cancellation during a pending approval settles the reservation and
   frees the slot. Automatic dispatch remains disabled until the
   integrated scheduler checks mode revision at claim time.
