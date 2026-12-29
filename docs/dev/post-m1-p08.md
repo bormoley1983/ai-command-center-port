@@ -27,8 +27,9 @@ P06 application, or scheduler changes.
 
 ## Limitations
 
-- `ConversationPanel` is implemented and unit-tested but not yet mounted
-  in the board shell; mounting is a follow-up wiring change.
+- `ConversationPanel` is mounted in the Board card-detail view
+  (`src/client/Board.tsx`), keyed by the card's project/card ids, so
+  switching projects or cards restores that card's durable draft.
 - Provider/agent turns are recorded through the same append endpoint;
   no provider wiring is claimed in this slice.
 - Full CI gate (clean install, lint, typecheck, format, build,

@@ -208,4 +208,34 @@ describe('conversation store', () => {
       }),
     ).toBe(false);
   });
+
+  it('replay with a changed payload returns the original stored entry', () => {
+    const { project, card } = seed();
+    const first = appendEntry(
+      app,
+      {
+        projectId: project.id,
+        cardId: card.id,
+        kind: 'user',
+        body: 'original',
+        clientIntent: 'replay-1',
+      },
+      { actor: 'owner' },
+    );
+    const replay = appendEntry(
+      app,
+      {
+        projectId: project.id,
+        cardId: card.id,
+        kind: 'agent',
+        body: 'CHANGED',
+        clientIntent: 'replay-1',
+      },
+      { actor: 'owner' },
+    );
+    expect(replay.duplicate).toBe(true);
+    expect(replay.entry).toEqual(first.entry);
+    expect(replay.entry.kind).toBe('user');
+    expect(replay.entry.body).toBe('original');
+  });
 });

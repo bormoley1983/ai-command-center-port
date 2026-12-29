@@ -64,6 +64,7 @@ import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
 import { AttentionPanel, type AttentionOrigin } from './AttentionPanel.js';
+import { ConversationPanel } from './ConversationPanel.js';
 import { fetchDesk, type DeskItem, type DeskResult } from './projection-api.js';
 import './styles/board.css';
 
@@ -1291,6 +1292,10 @@ export function Board(): JSX.Element {
               >
                 {STATUS_LABELS[cardDetail.card.status]}
               </span>
+              <ConversationPanel
+                projectId={cardDetail.card.projectId}
+                cardId={cardDetail.card.id}
+              />
 
               <div className="lifecycle-actions">
                 {NEXT_STATUSES[cardDetail.card.status].map((status) => (

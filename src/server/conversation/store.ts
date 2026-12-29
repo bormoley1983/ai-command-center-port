@@ -80,23 +80,14 @@ export function appendEntry(
   return withWriteTransaction(app, () => {
     requireCardInProject(app, input.projectId, input.cardId);
     const existing = app
-      .statement<{ id: number; seq: number; created_at: string }>(
-        'SELECT id, seq, created_at FROM conversation_entries WHERE card_id = ? AND client_intent = ?',
+      .statement<EntryRow>(
+        'SELECT * FROM conversation_entries WHERE card_id = ? AND client_intent = ?',
       )
       .get(input.cardId, input.clientIntent);
     if (existing !== undefined) {
-      return {
-        duplicate: true,
-        entry: {
-          id: existing.id,
-          cardId: input.cardId,
-          projectId: input.projectId,
-          seq: existing.seq,
-          kind: input.kind as ConversationKind,
-          body: input.body,
-          createdAt: existing.created_at,
-        },
-      };
+      // Exactly-once replay: return the originally stored record, never
+      // the replay payload's kind/body.
+      return { duplicate: true, entry: toEntry(existing) };
     }
     const seqRow = app
       .statement<{ m: number | null }>(

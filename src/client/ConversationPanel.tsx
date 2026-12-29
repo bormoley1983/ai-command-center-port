@@ -32,7 +32,7 @@ export function ConversationPanel({
 
   const loadHistory = useCallback(async () => {
     try {
-      setEntries((await fetchHistory(projectId, cardId)).entries);
+      setEntries((await fetchHistory(projectId, cardId)).entries ?? []);
     } catch {
       setError('Could not load history.');
     }
