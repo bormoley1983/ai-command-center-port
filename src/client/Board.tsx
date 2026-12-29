@@ -90,6 +90,15 @@ interface ErrorInfo {
   retryable: boolean;
 }
 
+function isStaleDecisionError(error: unknown): boolean {
+  return (
+    error instanceof BoardApiError &&
+    error.status === 409 &&
+    (/stale|expected.*version|bound to.*digest|current proposal digest/i.test(error.message) ||
+      error.code === 'stale_version')
+  );
+}
+
 function toErrorInfo(error: unknown): ErrorInfo {
   if (error instanceof BoardApiError) {
     return {
@@ -793,11 +802,7 @@ export function Board(): JSX.Element {
         await refreshCurrentView();
         setMutation(IDLE_MUTATION);
       } catch (error) {
-        const stale =
-          error instanceof BoardApiError &&
-          error.status === 409 &&
-          (/stale|expected.*version|bound to.*digest|current proposal digest/i.test(error.message) ||
-            error.code === 'stale_version');
+        const stale = isStaleDecisionError(error);
         setMutation({
           busy: false,
           error: toErrorInfo(error),
@@ -820,7 +825,11 @@ export function Board(): JSX.Element {
       await refreshCurrentView();
       setMutation(IDLE_MUTATION);
     } catch (error) {
-      setMutation({ busy: false, error: toErrorInfo(error), pending });
+      setMutation({
+        busy: false,
+        error: toErrorInfo(error),
+        ...(isStaleDecisionError(error) ? { pending: null } : { pending }),
+      });
     }
   }, [mutation, refreshCurrentView]);
 

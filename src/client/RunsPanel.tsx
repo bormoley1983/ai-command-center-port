@@ -1061,7 +1061,9 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                 <ReviewSurface
                   runId={run.id}
                   pinnedVersion={run.stateVersion}
-                  onRefreshPin={async () => { await loadDetail(run.id); }}
+                  onRefreshPin={async () => {
+                    await loadDetail(run.id);
+                  }}
                   busy={busy}
                   onAcceptAnalysis={handleAcceptAnalysis}
                   onRejectProposal={handleRejectProposal}

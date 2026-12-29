@@ -150,12 +150,7 @@ export function ReviewSurface({
           <button
             type="button"
             data-testid="review-refresh-current"
-            onClick={() =>
-              void (async (): Promise<void> => {
-                if (onRefreshPin !== undefined) await onRefreshPin();
-                await load();
-              })()
-            }
+            onClick={() => void onRefreshPin()}
           >
             Refresh current revision
           </button>
