@@ -11,7 +11,7 @@ import { getReviewSurface, type ReviewSurface as ReviewSurfaceData } from './run
 export interface ReviewSurfaceProps {
   runId: number;
   pinnedVersion: number;
-  onRefreshPin?: () => Promise<void>;
+  onRefreshPin: () => Promise<void>;
   busy: boolean;
   onAcceptAnalysis: (proposalDigest: string) => Promise<void>;
   onRejectProposal: (proposalDigest: string) => Promise<void>;

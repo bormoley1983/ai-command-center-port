@@ -130,6 +130,7 @@ async function render(
       createElement(ReviewSurface, {
         runId: 1,
         pinnedVersion: 7,
+        onRefreshPin: vi.fn().mockResolvedValue(undefined),
         busy: false,
         onAcceptAnalysis: (callbacks.onAcceptAnalysis ?? vi.fn().mockResolvedValue(undefined)) as (
           digest: string,
@@ -189,6 +190,7 @@ describe('ReviewSurface', () => {
         createElement(ReviewSurface, {
           runId: 1,
           pinnedVersion: 8,
+          onRefreshPin: vi.fn().mockResolvedValue(undefined),
           busy: false,
           onAcceptAnalysis: vi.fn().mockResolvedValue(undefined),
           onRejectProposal: vi.fn().mockResolvedValue(undefined),

@@ -796,7 +796,8 @@ export function Board(): JSX.Element {
         const stale =
           error instanceof BoardApiError &&
           error.status === 409 &&
-          (error.code === 'stale_version' || /stale|expected.*version/i.test(error.message));
+          (/stale|expected.*version|bound to.*digest|current proposal digest/i.test(error.message) ||
+            error.code === 'stale_version');
         setMutation({
           busy: false,
           error: toErrorInfo(error),
