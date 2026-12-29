@@ -517,3 +517,81 @@ describe('ConversationPanel stale autosave', () => {
     expect(container.textContent).not.toContain('Saved');
   });
 });
+describe('ConversationPanel typing while enqueue pending', () => {
+  it('preserves newer text typed while enqueue is pending', async () => {
+    let resolveEnqueue: (value: Awaited<ReturnType<typeof api.enqueueMessage>>) => void = () =>
+      undefined;
+    vi.mocked(api.enqueueMessage).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEnqueue = resolve;
+        }),
+    );
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'original',
+        revision: 3,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    const type = async (v: string): Promise<void> => {
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          window.HTMLTextAreaElement.prototype,
+          'value',
+        )!.set!;
+        setter.call(textarea, v);
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    await type('original');
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+    });
+    await type('newer typing');
+    await act(async () => {
+      resolveEnqueue({
+        message: {
+          id: 9,
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          seq: 1,
+          body: 'original',
+          deliveryKind: 'queued',
+          status: 'queued',
+          clientIntent: 'q',
+          draftPurpose: 'follow-up',
+          draftRevision: 3,
+          historyEntryId: null,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          claimedAt: null,
+          deliveredAt: null,
+        },
+      });
+      await flush();
+    });
+    expect(vi.mocked(api.enqueueMessage)).toHaveBeenCalledWith(
+      1,
+      2,
+      'original',
+      expect.stringContaining('queue-'),
+      'follow-up',
+      3,
+    );
+    expect(textarea.value).toBe('newer typing');
+    expect(vi.mocked(api.discardDraft)).not.toHaveBeenCalled();
+  });
+});

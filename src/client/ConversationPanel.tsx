@@ -165,6 +165,7 @@ export function ConversationPanel({
           // in-flight autosave is ignored, and drop to idle so the
           // pending autosave timer is cleared by its effect cleanup.
           draftGenerationRef.current += 1;
+          const submissionGeneration = draftGenerationRef.current;
           setStatus('idle');
           void enqueueMessage(
             projectId,
@@ -175,18 +176,29 @@ export function ConversationPanel({
             submittedRevision,
           )
             .then(async () => {
-              setText('');
-              textRef.current = '';
-              setRevision(0);
-              revisionRef.current = 0;
-              setStatus('idle');
+              // Only clear if the user has not typed a newer draft while
+              // the enqueue was pending; newer text owns the composer.
+              if (
+                textRef.current === submittedBody &&
+                draftGenerationRef.current === submissionGeneration
+              ) {
+                setText('');
+                textRef.current = '';
+                setRevision(0);
+                revisionRef.current = 0;
+                setStatus('idle');
+              }
               // Reconcile: a draft save that landed after the enqueue
               // transaction would have recreated the queued text; discard
               // only that exact body while the composer is still empty
               // (newer typing is preserved).
               try {
                 const { draft } = await fetchDraft(projectId, cardId, purpose);
-                if (draft !== null && draft.body === submittedBody && textRef.current === '') {
+                if (
+                  draft !== null &&
+                  draft.body === submittedBody &&
+                  (textRef.current === '' || textRef.current === submittedBody)
+                ) {
                   await discardDraft(projectId, cardId, purpose);
                   setRevision(0);
                   revisionRef.current = 0;
