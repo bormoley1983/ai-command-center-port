@@ -502,6 +502,20 @@ export function getApplicationSupport(): Promise<ApplicationSupport> {
   return request('/api/v1/runs/application-support', { method: 'GET' });
 }
 
+export interface OperationJournal {
+  operationId: string;
+  status: string;
+  paths: { relPath: string; state: string }[];
+  outcome: string;
+  gitState: string | null;
+}
+
+export function getOperationJournal(operationId: string): Promise<OperationJournal> {
+  return request(`/api/v1/operations/${encodeURIComponent(operationId)}/journal`, {
+    method: 'GET',
+  });
+}
+
 export function dispatchReview(key: string, runId: number): Promise<unknown> {
   return mutate(`/api/v1/runs/${String(runId)}/review`, key, {});
 }

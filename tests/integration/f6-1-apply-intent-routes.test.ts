@@ -267,6 +267,19 @@ describe('P06 application-support gate', () => {
     expect(res.json()).toMatchObject({ available: false, backendId: null });
     await server.close();
   });
+
+  it('returns 404 for an unknown operation journal', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: '/api/v1/operations/nope/journal',
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
 });
 
 describe('P06 operation routes with injected backend', () => {

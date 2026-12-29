@@ -161,6 +161,13 @@ async function render(
 }
 
 describe('ReviewSurface', () => {
+  it('shows the No write support banner when the backend registry is unavailable', async () => {
+    mocked.mockResolvedValue(surface);
+    await render();
+    expect(
+      container.querySelector('[data-testid="application-unavailable"]')?.textContent,
+    ).toContain('No write support');
+  });
   it('requires separate confirmation before accept-analysis is enabled', async () => {
     mocked.mockResolvedValue(surface);
     await render();

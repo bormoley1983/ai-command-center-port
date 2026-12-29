@@ -78,6 +78,7 @@ import {
 import {
   assessApplicationSupport,
   executeApplication,
+  getOperationJournal,
   recoverApplication,
   requestApplicationIntent,
 } from '../runs/application.js';
@@ -3848,6 +3849,17 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   server.get('/api/v1/runs/application-support', { preHandler: guard }, async (_request, reply) => {
     return reply.code(200).send(assessApplicationSupport(backendDeps()));
   });
+  server.get<{ Params: { id: string } }>(
+    '/api/v1/operations/:id/journal',
+    { preHandler: guard },
+    async (request, reply) => {
+      try {
+        return reply.code(200).send(getOperationJournal(db, decodeURIComponent(request.params.id)));
+      } catch (error) {
+        return reply.code(404).send({ error: (error as Error).message });
+      }
+    },
+  );
   server.post<{ Params: { id: string } }>(
     '/api/v1/operations/:id/apply',
     { preHandler: guard },

@@ -66,3 +66,23 @@ browser jobs are recorded in the review request for the final SHA.
 Production writes remain disabled until the ADR 0014 §3 proof obligations
 (missing macOS proof; syscall-boundary windows) are met — P06 wires the
 gate and service; it does not enable writes.
+
+## Remediation (attempt 2)
+
+- Execution re-authorization at the mutation boundary: run/project existence,
+  consent decision, reviewed proposal digest, plan presence, and held
+  ownership reservation are re-checked before any write; stale digests and
+  released reservations refuse with zero writes.
+- Reconcile-before-retry/rollback: pending paths whose live bytes already
+  equal the expected postimage are held ambiguous (recovery_required) on
+  retry; on recovery they are promoted only when preimage evidence is
+  journaled, otherwise held uncertain. Apply and recovery share the
+  one-writer lock. Final aggregate postimage/absence verification runs
+  after every apply.
+- Outcome mapping prioritizes unresolved evidence (pending/uncertain/
+  recovery_required) over support state, and `Changes verified` requires a
+  non-empty journal matching the expected path count.
+- Production surface: `GET /api/v1/operations/:id/journal` returns durable
+  journal evidence and the outcome with Git state reported separately;
+  `getOperationJournal` client helper added; ReviewSurface banner asserted
+  by component test.

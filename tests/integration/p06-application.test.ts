@@ -19,17 +19,20 @@ import {
   storeProposedContent,
   type ContentStoreOptions,
 } from '../../src/server/workspace/content-store.js';
-import { recordApplyPlan } from '../../src/server/workspace/operations.js';
+import { checkpointOperationPath, recordApplyPlan } from '../../src/server/workspace/operations.js';
+import { acquireReservation, releaseReservation } from '../../src/server/workspace/reservations.js';
 import { SafeApplyBackend } from '../../src/server/workspace/safe-apply-backend.js';
 import { applyOperation, type ApplyBackend } from '../../src/server/workspace/apply.js';
 import {
   assessApplicationSupport,
+  getOperationJournal,
   journalSummary,
   applicationOutcome,
   executeApplication,
   presentOutcome,
   recoverApplication,
   requestApplicationIntent,
+  verifyExecutionAuthorization,
 } from '../../src/server/runs/application.js';
 
 const sha256 = (b: Buffer | string): string => createHash('sha256').update(b).digest('hex');
@@ -49,6 +52,45 @@ function seedOperation(status = 'intent'): string {
     .run(id, projectId, status);
   return id;
 }
+/** Operation bound to a real run + proposal digest + held reservation. */
+function seedAuthorizedOperation(digest = 'c'.repeat(64)): string {
+  const cardId = Number(
+    app
+      .prepare(
+        `INSERT INTO cards (project_id, title, status, created_at, updated_at) VALUES (?, 'fixture', 'in_progress', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(projectId).lastInsertRowid,
+  );
+  const runId = Number(
+    app
+      .prepare(
+        `INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at) VALUES (?, ?, 'fixture', 'awaiting_acceptance', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(cardId, projectId).lastInsertRowid,
+  );
+  const revId = Number(
+    app
+      .prepare(
+        `INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at) VALUES (?, 1, 1, 'fixture', '[]', '{}', '[]', '[]', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(runId).lastInsertRowid,
+  );
+  const proposalId = randomUUID();
+  app
+    .prepare(
+      `INSERT INTO proposals (id, run_id, project_id, plan_revision_id, status, base_digest, proposal_digest, created_at, updated_at) VALUES (?, ?, ?, ?, 'awaiting_acceptance', ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    )
+    .run(proposalId, runId, projectId, revId, 'd'.repeat(64), digest);
+  acquireReservation(app, { projectId, runId });
+  const id = randomUUID();
+  app
+    .prepare(
+      `INSERT INTO operations (id, kind, run_id, project_id, status, decision_id, proposal_digest, intent_at) VALUES (?, 'file_apply', ?, ?, 'intent', 'decision-1', ?, '2026-01-01T00:00:00.000Z')`,
+    )
+    .run(id, runId, projectId, digest);
+  return id;
+}
+
 function seedPath(operationId: string, relPath: string): void {
   const abs = join(workspaceRoot, relPath);
   let identity: string;
@@ -150,6 +192,28 @@ describe('P06 outcomes', () => {
         analysisAccepted: true,
       }),
     ).toBe('Analysis accepted');
+    expect(
+      applicationOutcome({
+        supportAvailable: true,
+        operationStatus: 'completed',
+        journalStates: [],
+      }),
+    ).toBe('Recovery needed');
+    expect(
+      applicationOutcome({
+        supportAvailable: false,
+        operationStatus: 'recovery_required',
+        journalStates: ['uncertain'],
+      }),
+    ).toBe('Recovery needed');
+    expect(
+      applicationOutcome({
+        supportAvailable: true,
+        operationStatus: 'completed',
+        journalStates: ['completed'],
+        expectedPathCount: 2,
+      }),
+    ).toBe('Recovery needed');
     expect(presentOutcome('Changes verified', 'dirty: 1 unrelated file')).toEqual({
       outcome: 'Changes verified',
       gitState: 'dirty: 1 unrelated file',
@@ -162,7 +226,7 @@ describe('P06 verified execution', () => {
     writeFileSync(join(workspaceRoot, 'a.txt'), 'a-original\n');
     writeFileSync(join(workspaceRoot, 'b.txt'), 'b-original\n');
     writeFileSync(join(workspaceRoot, 'unrelated.txt'), 'keep me\n');
-    const op = seedOperation();
+    const op = seedAuthorizedOperation();
     const aNew = Buffer.from('a-new\n');
     const bNew = Buffer.from('b-new\n');
     storeProposedContent(app, aNew, contentOptions());
@@ -198,7 +262,7 @@ describe('P06 verified execution', () => {
   it('rolls back the first file when the second fails', () => {
     writeFileSync(join(workspaceRoot, 'a.txt'), 'a-original\n');
     writeFileSync(join(workspaceRoot, 'b.txt'), 'b-original\n');
-    const op = seedOperation();
+    const op = seedAuthorizedOperation();
     const aNew = Buffer.from('a-new\n');
     const bNew = Buffer.from('b-new\n');
     storeProposedContent(app, aNew, contentOptions());
@@ -240,6 +304,101 @@ describe('P06 verified execution', () => {
     ).toThrow(/injected second-file failure/);
     expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('a-original\n');
     expect(readFileSync(join(workspaceRoot, 'b.txt'), 'utf8')).toBe('b-original\n');
+  });
+
+  it('refuses execution with zero writes when the reservation is released', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'a-original\n');
+    const op = seedAuthorizedOperation();
+    storeProposedContent(app, Buffer.from('a-new\n'), contentOptions());
+    seedPath(op, 'a.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('a-new\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const reservationId = (
+      app.prepare('SELECT id FROM reservations WHERE state = ?').get('held') as { id: number }
+    ).id;
+    releaseReservation(app, reservationId, 'test revoke');
+    expect(() =>
+      executeApplication(app, op, {
+        backend: new SafeApplyBackend(),
+        contentOptions: contentOptions(),
+      }),
+    ).toThrow(/reservation is not held/i);
+    expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('a-original\n');
+  });
+
+  it('refuses execution when the reviewed proposal digest no longer matches', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'a-original\n');
+    const op = seedAuthorizedOperation();
+    storeProposedContent(app, Buffer.from('a-new\n'), contentOptions());
+    seedPath(op, 'a.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('a-new\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    app.prepare(`UPDATE proposals SET proposal_digest = ?`).run('e'.repeat(64));
+    expect(() =>
+      executeApplication(app, op, {
+        backend: new SafeApplyBackend(),
+        contentOptions: contentOptions(),
+      }),
+    ).toThrow(/no longer matches/i);
+    expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('a-original\n');
+  });
+
+  it('verifies final postimages and holds recovery when file A is tampered during write B', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'a-original\n');
+    writeFileSync(join(workspaceRoot, 'b.txt'), 'b-original\n');
+    const op = seedAuthorizedOperation();
+    storeProposedContent(app, Buffer.from('a-new\n'), contentOptions());
+    storeProposedContent(app, Buffer.from('b-new\n'), contentOptions());
+    seedPath(op, 'a.txt');
+    seedPath(op, 'b.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('a-new\n')),
+        expectedMode: 0o100644,
+      },
+      {
+        relPath: 'b.txt',
+        operationType: 'edit',
+        orderIndex: 1,
+        expectedPostimageDigest: sha256(Buffer.from('b-new\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const safe = new SafeApplyBackend();
+    let writes = 0;
+    const tamper: ApplyBackend = {
+      id: 'tamper',
+      writeFile: (i) => {
+        writes += 1;
+        const r = safe.writeFile(i);
+        if (writes === 2) {
+          writeFileSync(join(workspaceRoot, 'a.txt'), 'tampered\n');
+        }
+        return r;
+      },
+      removeFile: (i) => safe.removeFile(i),
+      moveFile: (i) => safe.moveFile(i),
+    };
+    expect(() =>
+      executeApplication(app, op, { backend: tamper, contentOptions: contentOptions() }),
+    ).toThrow(/postimage does not verify/i);
   });
 });
 
@@ -289,5 +448,218 @@ describe('P06 intent gate and recovery success', () => {
     });
     expect(result.paths).toEqual([{ relPath: 'only.txt', rollbackState: 'restored' }]);
     expect(readFileSync(join(workspaceRoot, 'only.txt'), 'utf8')).toBe('original\n');
+  });
+});
+
+describe('P06 remediation guards', () => {
+  it('refuses execution without decision/digest, plan, or run binding', () => {
+    const bare = seedOperation();
+    expect(() => verifyExecutionAuthorization(app, bare)).toThrow(/consent decision/i);
+    const authorized = seedAuthorizedOperation();
+    expect(() => verifyExecutionAuthorization(app, authorized)).toThrow(/no recorded apply plan/i);
+    const unbound = randomUUID();
+    app
+      .prepare(
+        `INSERT INTO operations (id, kind, run_id, project_id, status, decision_id, proposal_digest, intent_at) VALUES (?, 'file_apply', 999, ?, 'intent', 'd1', ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(unbound, projectId, 'f'.repeat(64));
+    expect(() => verifyExecutionAuthorization(app, unbound)).toThrow(/existing run\/project/i);
+  });
+  it('holds recovery_required when a pending path already contains the postimage', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'a-new\n');
+    const op = seedAuthorizedOperation();
+    app.prepare(`UPDATE operations SET status = 'started' WHERE id = ?`).run(op);
+    seedPath(op, 'a.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('a-new\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    expect(() =>
+      executeApplication(app, op, {
+        backend: new SafeApplyBackend(),
+        contentOptions: contentOptions(),
+      }),
+    ).toThrow(/recovery required/i);
+    expect(app.prepare('SELECT status FROM operations WHERE id = ?').get(op)).toEqual({
+      status: 'recovery_required',
+    });
+    expect(journalSummary(app, op)).toEqual([{ relPath: 'a.txt', state: 'uncertain' }]);
+  });
+  it('holds a pending postimage without preimage evidence during recovery', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'a-new\n');
+    const op = seedOperation('started');
+    seedPath(op, 'a.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('a-new\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    recoverApplication(app, op, {
+      backend: new SafeApplyBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(journalSummary(app, op)).toEqual([{ relPath: 'a.txt', state: 'uncertain' }]);
+    expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('a-new\n');
+  });
+  it('returns durable journal evidence through getOperationJournal', () => {
+    const op = seedOperation();
+    seedPath(op, 'x.txt');
+    const other = randomUUID();
+    app
+      .prepare(
+        `INSERT INTO operations (id, kind, run_id, project_id, status, decision_id, proposal_digest, intent_at) VALUES (?, 'read', 1, ?, 'intent', 'd1', ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(other, projectId, 'f'.repeat(64));
+    expect(() => verifyExecutionAuthorization(app, other)).toThrow(/not file_apply/i);
+    const journal = getOperationJournal(app, op);
+    expect(journal).toMatchObject({
+      operationId: op,
+      status: 'intent',
+      paths: [{ relPath: 'x.txt', state: 'pending' }],
+      gitState: null,
+    });
+  });
+  it('final-verifies required absences for delete plans', () => {
+    writeFileSync(join(workspaceRoot, 'gone.txt'), 'gone\n');
+    const op = seedAuthorizedOperation();
+    seedPath(op, 'gone.txt');
+    recordApplyPlan(app, op, [{ relPath: 'gone.txt', operationType: 'delete', orderIndex: 0 }]);
+    const safe = new SafeApplyBackend();
+    const recreate: ApplyBackend = {
+      id: 'recreate',
+      writeFile: (i) => safe.writeFile(i),
+      removeFile: (i) => {
+        const r = safe.removeFile(i);
+        writeFileSync(join(workspaceRoot, 'gone.txt'), 'back\n');
+        return r;
+      },
+      moveFile: (i) => safe.moveFile(i),
+    };
+    expect(() =>
+      executeApplication(app, op, { backend: recreate, contentOptions: contentOptions() }),
+    ).toThrow(/absence verification failed|postimage does not verify/i);
+  });
+  it('refuses an intent whose file already contains the postimage without marking recovery', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'a-new\n');
+    const op = seedAuthorizedOperation();
+    seedPath(op, 'a.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('a-new\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    expect(() =>
+      executeApplication(app, op, {
+        backend: new SafeApplyBackend(),
+        contentOptions: contentOptions(),
+      }),
+    ).toThrow(/recovery required/i);
+    expect(app.prepare('SELECT status FROM operations WHERE id = ?').get(op)).toEqual({
+      status: 'intent',
+    });
+  });
+  it('refuses a nested writer for the same operation', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'a-original\n');
+    const op = seedAuthorizedOperation();
+    storeProposedContent(app, Buffer.from('a-new\n'), contentOptions());
+    seedPath(op, 'a.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('a-new\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const safe = new SafeApplyBackend();
+    const reenter: ApplyBackend = {
+      id: 'reenter',
+      writeFile: (i) => {
+        const r = safe.writeFile(i);
+        expect(() =>
+          executeApplication(app, op, {
+            backend: safe,
+            contentOptions: contentOptions(),
+          }),
+        ).toThrow(/already has an active writer/i);
+        return r;
+      },
+      removeFile: (i) => safe.removeFile(i),
+      moveFile: (i) => safe.moveFile(i),
+    };
+    executeApplication(app, op, { backend: reenter, contentOptions: contentOptions() });
+    expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('a-new\n');
+  });
+  it('reports an empty journal with no expected path count when no plan is recorded', () => {
+    const journal = getOperationJournal(app, seedOperation());
+    expect(journal).toMatchObject({ paths: [], gitState: null });
+  });
+  it('treats directory and missing live paths as no digest during reconcile', () => {
+    mkdirSync(join(workspaceRoot, 'subdir'), { recursive: true });
+    const op = seedAuthorizedOperation();
+    seedPath(op, 'subdir');
+    seedPath(op, 'missing.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'subdir',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('x\n')),
+        expectedMode: 0o100644,
+      },
+      {
+        relPath: 'missing.txt',
+        operationType: 'edit',
+        orderIndex: 1,
+        expectedPostimageDigest: sha256(Buffer.from('y\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    expect(() =>
+      executeApplication(app, op, {
+        backend: new SafeApplyBackend(),
+        contentOptions: contentOptions(),
+      }),
+    ).toThrow();
+  });
+  it('promotes a pending postimage with journaled preimage evidence and restores it on recovery', () => {
+    const staged = storeProposedContent(app, 'original\n', contentOptions());
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'applied\n');
+    const op = seedOperation('started');
+    seedPath(op, 'a.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('applied\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    checkpointOperationPath(app, op, 'a.txt', {
+      preimageContentRef: staged.digest,
+      preimageDigest: staged.digest,
+      preimageMode: 0o100644,
+    });
+    const result = recoverApplication(app, op, {
+      backend: new SafeApplyBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'a.txt', rollbackState: 'restored' }]);
+    expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('original\n');
   });
 });
