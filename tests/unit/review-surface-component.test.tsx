@@ -96,7 +96,7 @@ const surface: ReviewSurfaceData = {
   cycle: { consumed: 1, effectiveBudget: 4, exhausted: false },
   reviewerAvailable: true,
   receipts: { decisions: [], checks: [] },
-  eligibleActions: ['accept-analysis', 'reject-proposal'],
+  eligibleActions: ['accept-analysis', 'reject-proposal', 'rerun-review'],
   readLink: '/api/v1/runs/1/review',
 };
 
@@ -115,7 +115,13 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function render(): Promise<void> {
+async function render(
+  callbacks: {
+    onAcceptAnalysis?: ReturnType<typeof vi.fn>;
+    onRejectProposal?: ReturnType<typeof vi.fn>;
+    onRerunReview?: ReturnType<typeof vi.fn>;
+  } = {},
+): Promise<void> {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -125,9 +131,9 @@ async function render(): Promise<void> {
         runId: 1,
         pinnedVersion: 7,
         busy: false,
-        onAcceptAnalysis: vi.fn().mockResolvedValue(undefined),
-        onRejectProposal: vi.fn().mockResolvedValue(undefined),
-        onRerunReview: vi.fn().mockResolvedValue(undefined),
+        onAcceptAnalysis: (callbacks.onAcceptAnalysis ?? vi.fn().mockResolvedValue(undefined)) as (digest: string) => Promise<void>,
+        onRejectProposal: (callbacks.onRejectProposal ?? vi.fn().mockResolvedValue(undefined)) as (digest: string) => Promise<void>,
+        onRerunReview: (callbacks.onRerunReview ?? vi.fn().mockResolvedValue(undefined)) as () => Promise<void>,
       }),
     );
   });
@@ -192,6 +198,49 @@ describe('ReviewSurface', () => {
       (container.querySelector('[data-testid="review-accept-analysis"]') as HTMLButtonElement)
         .disabled,
     ).toBe(true);
+  });
+
+  it('fires accept, reject and rerun callbacks and switches proposal evidence', async () => {
+    const onAccept = vi.fn().mockResolvedValue(undefined);
+    const onReject = vi.fn().mockResolvedValue(undefined);
+    const onRerun = vi.fn().mockResolvedValue(undefined);
+    mocked.mockResolvedValue(surface);
+    await render({
+      onAcceptAnalysis: onAccept,
+      onRejectProposal: onReject,
+      onRerunReview: onRerun,
+    });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="review-accept-confirm"]') as HTMLInputElement
+      ).click();
+    });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="review-accept-analysis"]') as HTMLButtonElement
+      ).click();
+    });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="review-reject-proposal"]') as HTMLButtonElement
+      ).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="review-rerun"]') as HTMLButtonElement).click();
+    });
+    expect(onAccept).toHaveBeenCalledWith('digest-1');
+    expect(onReject).toHaveBeenCalledWith('digest-1');
+    expect(onRerun).toHaveBeenCalled();
+    const picker = container.querySelector(
+      '[data-testid="review-proposal-picker"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      picker.value = 'p0';
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="review-digest"]')?.textContent).toBe(
+      'Digest: digest-0',
+    );
   });
 
   it('stale pin shows reason, read link and focuses heading', async () => {

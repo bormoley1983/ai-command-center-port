@@ -100,6 +100,35 @@ describe('P04 review surface', () => {
     expect(buildReviewSurface(seed('awaiting_acceptance'), 1)!.receipts.decisions).toEqual([]);
   });
 
+  it('cycle-cap pause advertises cycle actions with verified changes_requested', () => {
+    const app = seed('paused', 7, 4);
+    app.statement("UPDATE runs SET resume_state = 'awaiting_plan_approval' WHERE id = 1").run();
+    app.statement("UPDATE proposals SET status = 'changes_requested' WHERE id = 'p1'").run();
+    app
+      .statement(
+        "INSERT INTO events (event_id, type, version, occurred_at, actor, payload, run_id) VALUES ('cap-1', 'review.cycle.cap_reached', 1, ?, 'owner', ?, 1)",
+      )
+      .run(NOW, JSON.stringify({ proposalId: 'p1', reviewId: 1, pausedAtVersion: 7, consumed: 4 }));
+    const s = buildReviewSurface(app, 1)!;
+    expect(s.eligibleActions).toEqual([
+      'cycle-continue',
+      'cycle-reject',
+      'cycle-accept-unresolved',
+    ]);
+    app.close();
+  });
+
+  it('awaiting_answer with an open question offers answer-question', () => {
+    const app = seed('awaiting_answer');
+    app
+      .statement(
+        "INSERT INTO run_questions (run_id, plan_revision_id, question, state, asked_at) VALUES (1, 1, 'Q?', 'open', ?)",
+      )
+      .run(NOW);
+    expect(buildReviewSurface(app, 1)!.eligibleActions).toContain('answer-question');
+    app.close();
+  });
+
   it('unknown run returns null', () => {
     expect(buildReviewSurface(seed('draft'), 999)).toBeNull();
   });

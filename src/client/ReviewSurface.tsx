@@ -51,27 +51,39 @@ export function ReviewSurface({
   const [surface, setSurface] = useState<ReviewSurfaceData | null>(null);
   const [stale, setStale] = useState<{ reason: string; readLink: string } | null>(null);
   const [confirmedKey, setConfirmedKey] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
   const genRef = useRef(0);
 
   const load = useCallback(async (): Promise<void> => {
     const gen = ++genRef.current;
+    setLoading(true);
     try {
       const next = await getReviewSurface(runId, pinnedVersion);
       if (genRef.current === gen) {
         setSurface(next);
         setStale(null);
+        setLoadFailed(false);
       }
     } catch (error) {
       const body = (error as { detail?: { reason?: string; readLink?: string } }).detail;
-      if (genRef.current === gen && body?.reason !== undefined) {
-        setStale({
-          reason: body.reason,
-          readLink: body.readLink ?? `/api/v1/runs/${String(runId)}/review`,
-        });
+      if (genRef.current === gen) {
         setConfirmedKey(null);
         setSurface(null);
-        headingRef.current?.focus();
+        if (body?.reason !== undefined) {
+          setStale({
+            reason: body.reason,
+            readLink: body.readLink ?? `/api/v1/runs/${String(runId)}/review`,
+          });
+          headingRef.current?.focus();
+        } else {
+          setLoadFailed(true);
+        }
+      }
+    } finally {
+      if (genRef.current === gen) {
+        setLoading(false);
       }
     }
   }, [runId, pinnedVersion]);
@@ -84,8 +96,16 @@ export function ReviewSurface({
     ? `${String(surface.runId)}:${String(surface.stateVersion)}:${surface.latestProposal?.proposalDigest ?? ''}`
     : '';
   const confirmed = confirmedKey !== null && confirmedKey === confirmKey;
+  const matchesProps =
+    surface !== null &&
+    surface.runId === runId &&
+    surface.stateVersion === pinnedVersion &&
+    !loading;
   const canAccept =
-    (surface?.eligibleActions ?? []).includes('accept-analysis') && confirmed && confirmKey !== '';
+    matchesProps &&
+    (surface?.eligibleActions ?? []).includes('accept-analysis') &&
+    confirmed &&
+    confirmKey !== '';
   const history = (surface?.proposals ?? []) as unknown as ProposalView[];
   const selected: ProposalView | null =
     history.find((pr) => pr.id === selectedProposalId) ??
@@ -96,11 +116,27 @@ export function ReviewSurface({
     selected !== null && latestProposal !== null && selected.id === latestProposal.id;
   const actions = surface?.eligibleActions ?? [];
 
+  const mutateThenReload = useCallback(
+    async (fn: () => Promise<void>): Promise<void> => {
+      await fn();
+      await load();
+    },
+    [load],
+  );
+
   return (
     <section aria-label="Review" data-testid="review-surface">
       <h4 ref={headingRef} tabIndex={-1} data-testid="review-heading">
         Review
       </h4>
+      {loadFailed && !stale && (
+        <p role="alert" data-testid="review-unavailable">
+          Review unavailable.{' '}
+          <button type="button" onClick={() => void load()} data-testid="review-retry">
+            Retry
+          </button>
+        </p>
+      )}
       {stale !== null && (
         <p role="alert" data-testid="review-stale">
           {stale.reason}{' '}
@@ -205,8 +241,10 @@ export function ReviewSurface({
                   actions.includes('accept-analysis') && (
                     <button
                       type="button"
-                      disabled={busy || !canAccept}
-                      onClick={() => void onAcceptAnalysis(latestProposal.proposalDigest)}
+                      disabled={busy || loading || !canAccept}
+                      onClick={() =>
+                        void mutateThenReload(() => onAcceptAnalysis(latestProposal.proposalDigest))
+                      }
                       data-testid="review-accept-analysis"
                     >
                       Accept analysis
@@ -215,8 +253,10 @@ export function ReviewSurface({
                 {viewingCurrent && actions.includes('reject-proposal') && (
                   <button
                     type="button"
-                    disabled={busy}
-                    onClick={() => void onRejectProposal(selected.proposalDigest)}
+                    disabled={busy || loading || !matchesProps}
+                    onClick={() =>
+                      void mutateThenReload(() => onRejectProposal(selected.proposalDigest))
+                    }
                     data-testid="review-reject-proposal"
                   >
                     Reject proposal
@@ -225,7 +265,7 @@ export function ReviewSurface({
                 {viewingCurrent && actions.includes('rerun-review') && (
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || loading || !matchesProps}
                     onClick={() => void onRerunReview()}
                     data-testid="review-rerun"
                   >

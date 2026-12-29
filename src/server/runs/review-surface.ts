@@ -30,7 +30,10 @@ import {
   type ReviewRecord,
 } from '../proposals/store.js';
 import { findVerifiedApprovedReview } from '../review/invocations.js';
-import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
+import {
+  getNonTerminalReviewerInvocation,
+  findVerifiedChangesRequestedReview,
+} from '../review/invocations.js';
 import { getCycleCapOptions } from '../review/cycle-decisions.js';
 
 export type ReviewEligibleAction =
@@ -182,10 +185,16 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
       actions.push('reject-proposal');
       break;
     case 'paused':
-      if (getCycleCapOptions(app, runId).available) {
+      const cap = getCycleCapOptions(app, runId);
+      if (cap.available) {
         actions.push('cycle-continue');
         actions.push('cycle-reject');
-        actions.push('cycle-accept-unresolved');
+        if (
+          cap.proposal !== undefined &&
+          findVerifiedChangesRequestedReview(app, cap.proposal.id) !== undefined
+        ) {
+          actions.push('cycle-accept-unresolved');
+        }
       }
       break;
     default:
