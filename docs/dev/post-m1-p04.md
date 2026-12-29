@@ -130,3 +130,15 @@ browser journey remains an open gate.
   made the two proposals tie on created_at (ordering by id), causing
   intermittent stale-acceptance success; the seed now uses an
   advancing clock.
+
+## Remediation notes (attempt-7, review 7b431b34)
+
+- The two-tab e2e now captures the displayed click's POST to
+  /api/v1/runs/:id/acceptance and asserts digest A in the request
+  body, HTTP 409 with code `conflict` naming both digests; the
+  pinned-refresh stale path asserts `review-stale` and focus on
+  `review-heading`; the fresh acceptance asserts exactly one POST
+  for digest B, HTTP 200, `duplicate: false`, and `run.transitioned`
+  to `accepted` count 0 after refusal / 1 after fresh consent, in
+  addition to the accepted-proposal check. Chromium `--grep P04`:
+  two-tab case stable across repeated runs.
