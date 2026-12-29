@@ -1,0 +1,196 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { ConversationPanel } from '../../src/client/ConversationPanel.js';
+import * as api from '../../src/client/conversation-api.js';
+
+vi.mock('../../src/client/conversation-api.js', async (orig) => {
+  const actual = await orig<typeof import('../../src/client/conversation-api.js')>();
+  return { ...actual, fetchHistory: vi.fn(), fetchDraft: vi.fn(), saveDraft: vi.fn() };
+});
+
+let container: HTMLDivElement;
+let root: Root | undefined;
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  vi.mocked(api.fetchDraft).mockResolvedValue({
+    draft: {
+      user: 'owner',
+      projectId: 1,
+      cardId: 2,
+      purpose: 'follow-up',
+      body: 'saved',
+      revision: 3,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  vi.mocked(api.fetchHistory).mockResolvedValue({
+    entries: [
+      {
+        id: 1,
+        cardId: 2,
+        projectId: 1,
+        seq: 1,
+        kind: 'user',
+        body: 'hello <script>',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ],
+    hasMore: false,
+    nextBeforeSeq: null,
+  });
+  vi.mocked(api.saveDraft).mockResolvedValue({
+    draft: {
+      user: 'owner',
+      projectId: 1,
+      cardId: 2,
+      purpose: 'follow-up',
+      body: 'typed',
+      revision: 4,
+      updatedAt: '2026-01-01T00:00:01.000Z',
+    },
+  });
+});
+afterEach(() => {
+  root?.unmount();
+  container.remove();
+});
+
+async function flush(): Promise<void> {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+}
+describe('ConversationPanel', () => {
+  it('restores durable draft, renders history as text, autosaves after pause', async () => {
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    expect(textarea.value).toBe('saved');
+    expect(container.textContent).toContain('hello <script>');
+    expect(container.querySelector('script')).toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'typed');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(api.saveDraft).toHaveBeenCalledWith(1, 2, 'follow-up', 'typed', 3);
+    expect(container.textContent).toContain('Saved');
+  });
+
+  it('shows Changed elsewhere on a 409 and preserves draft on Jump to latest', async () => {
+    vi.mocked(api.saveDraft).mockRejectedValueOnce(new api.ConversationApiError(409, 'conflict'));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'mine');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(container.textContent).toContain('Changed elsewhere');
+    const buttons = [...container.querySelectorAll('button')];
+    await act(async () => {
+      buttons[0]?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(textarea.value).toBe('mine');
+  });
+
+  it('shows an error when the draft cannot load', async () => {
+    vi.mocked(api.fetchDraft).mockRejectedValueOnce(new Error('down'));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    expect(container.textContent).toContain('Could not load draft.');
+  });
+
+  it('handles null draft, history load failure, and non-409 save failure', async () => {
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({ draft: null });
+    vi.mocked(api.fetchHistory).mockRejectedValueOnce(new Error('down'));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('');
+    expect(container.textContent).toContain('Could not load history.');
+    vi.mocked(api.saveDraft).mockRejectedValueOnce(new Error('boom'));
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'retry me');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Unsaved');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(container.textContent).toContain('Unsaved');
+  });
+
+  it('ignores a draft that resolves after unmount', async () => {
+    let resolveDraft!: (v: {
+      draft: {
+        user: string;
+        projectId: number;
+        cardId: number;
+        purpose: string;
+        body: string;
+        revision: number;
+        updatedAt: string;
+      } | null;
+    }) => void;
+    vi.mocked(api.fetchDraft).mockReturnValueOnce(
+      new Promise((res) => {
+        resolveDraft = res;
+      }),
+    );
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    root?.unmount();
+    await act(async () => {
+      resolveDraft({
+        draft: {
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          purpose: 'follow-up',
+          body: 'late',
+          revision: 9,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(container.querySelector('textarea')).toBeNull();
+  });
+});

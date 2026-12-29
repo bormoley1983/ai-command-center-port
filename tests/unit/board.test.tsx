@@ -204,6 +204,13 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       return ok({ cards });
     }
 
+    if (url.includes('/history')) {
+      return ok({ entries: [], hasMore: false, nextBeforeSeq: null });
+    }
+    if (url.includes('/drafts/')) {
+      return ok({ draft: null });
+    }
+
     const cardDetailMatch = url.match(/^\/api\/v1\/cards\/(\d+)$/);
     if (cardDetailMatch !== null) {
       const id = Number(cardDetailMatch[1]);
@@ -2351,6 +2358,15 @@ describe('card screen (K11)', () => {
     await settle();
     expect(byTestId('card-detail')).toBeNull();
     expect(byTestId('default-area')).not.toBeNull();
+  });
+
+  it('mounts the D3a conversation panel on the card detail view', async () => {
+    renderBoard();
+    await settle();
+    click('card-11');
+    await settle();
+    expect(container.textContent).toContain('Conversation');
+    expect(container.querySelector('textarea[aria-label="Draft"]')).not.toBeNull();
   });
 
   it('offers exactly the allowed lifecycle transitions per status', async () => {
