@@ -90,7 +90,7 @@ export function ReviewSurface({
               </li>
             ))}
           </ul>
-          {surface.latestProposal != null && (
+          {surface.latestProposal !== null && surface.latestProposal !== undefined && (
             <>
               <p data-testid="review-digest">Digest: {surface.latestProposal.proposalDigest}</p>
               <ul data-testid="review-checks">
