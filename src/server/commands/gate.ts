@@ -102,6 +102,12 @@ import {
 import { claimCommandGrant } from './grant-claims.js';
 import type { ContainmentAdapter, SuspendedStartAdapter } from './containment.js';
 import { runCommandProcess, type CommandProcessResult } from './process.js';
+import {
+  evaluateOperation,
+  platformCapabilityRecord,
+  resolveEffectiveAccess,
+  type EffectiveAccess,
+} from '../access/policy.js';
 
 // ---------------------------------------------------------------------------
 // Context + containment status
@@ -384,6 +390,49 @@ export interface ResolvedCommandDisplay {
   /** Human-readable access effects for the approval screen. */
   accessEffects: string[];
   containmentStatus: ContainmentStatus;
+  /** M2 S1/S2: effective-access preview shown before execution. */
+  effectiveAccess?: EffectiveAccess;
+}
+
+/** Build the M2 effective-access view for a gate mode from the live
+ *  containment status (the same facts enforcement re-checks). */
+export function gateEffectiveAccess(
+  ctx: Pick<CommandGateContext, 'capabilities' | 'containmentAdapter'>,
+  mode: 'contained' | 'unrestricted',
+): EffectiveAccess {
+  const status = containmentStatus(ctx, mode);
+  const containedVerified = status.capabilities.some(
+    (c) => c.id === 'process.containment' && c.status === 'supported',
+  );
+  const capabilities = platformCapabilityRecord(ctx.capabilities.platform, {
+    containmentAdapterVerified: mode === 'contained' ? containedVerified : false,
+    filesystemIsolation: containedVerified ? 'supported' : 'unavailable',
+    networkRestriction: containedVerified ? 'supported' : 'unavailable',
+    descendantTermination: containedVerified ? 'supported' : 'unavailable',
+    writeProof: containedVerified ? 'supported' : 'unavailable',
+    evidenceRef: containedVerified
+      ? 'gate:containmentStatus'
+      : mode === 'unrestricted'
+        ? 'gate:unrestricted-opt-in'
+        : null,
+  });
+  return resolveEffectiveAccess({
+    projectDefaults: {
+      accessMode: 'workspace',
+      approval: 'request-confirmation',
+      containment: 'contained',
+    },
+    taskOverride:
+      mode === 'unrestricted' ? { accessMode: 'full-access', containment: 'none' } : undefined,
+    ceiling: {
+      accessMode: 'full-access',
+      approval: 'request-confirmation',
+      containment: 'none',
+      maxAccessMode: 'full-access',
+    },
+    role: 'worker',
+    capabilities,
+  });
 }
 
 /**
@@ -433,6 +482,7 @@ export function resolveCommandDisplay(
     containment: mode,
     accessEffects,
     containmentStatus: status,
+    effectiveAccess: gateEffectiveAccess(ctx, mode),
   };
 }
 
@@ -586,6 +636,22 @@ export async function executeApprovedCommand(
   //    a VERIFIED OS-backed containment adapter — the process
   //    capabilities alone do not restrict what a child can access).
   const status = containmentStatus(ctx, mode);
+  // M2 S1/S2 enforcement boundary: re-evaluate against the effective
+  // policy at execution time (preview is not authority). A pause/deny
+  // here blocks launch — no silent downgrade.
+  const effective = gateEffectiveAccess(ctx, mode);
+  const verdict = evaluateOperation(effective, {
+    kind: 'command',
+    target: `${executable} ${command.arguments.join(' ')}`,
+    approved: true,
+    explicitOptIn: mode === 'unrestricted',
+    grant: { target: `${executable} ${command.arguments.join(' ')}`, kind: 'command' },
+  });
+  if (verdict.decision !== 'allow') {
+    throw commandContainmentUnavailableError(
+      `${mode} command unavailable: blocked by effective-access enforcement: ${verdict.reason} — the run pauses`,
+    );
+  }
   if (!status.available) {
     throw commandContainmentUnavailableError(
       `${mode} command execution is unavailable on this platform: ${status.reason ?? 'capabilities unproven'} — ` +
