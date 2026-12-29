@@ -61,6 +61,9 @@ export interface EffectiveAccess {
    *  drops containment relative to the project defaults — requires
    *  explicit review before execution. */
   requiresReview: boolean;
+  /** Current authoritative policy revision digest, when the gate
+   *  was fed stored policy. Expansion reviews bind to this. */
+  revisionDigest?: string;
   summary: { requested: string; effective: string; verifiedOnThisMachine: string };
 }
 
@@ -155,6 +158,7 @@ export function resolveEffectiveAccess(input: {
   taskOverride?: Partial<AccessPolicy> | null;
   ceiling: OperatorCeiling;
   role?: Role;
+  revisionDigest?: string;
   capabilities: PlatformCapabilityRecord;
 }): EffectiveAccess {
   const override = input.taskOverride ?? {};
@@ -177,6 +181,7 @@ export function resolveEffectiveAccess(input: {
       source: Object.keys(override).length > 0 ? 'task-override' : 'project-default',
       reasons: [`unsupported access policy refused: ${bad.join(', ')}`],
       requiresReview: true,
+      ...(input.revisionDigest !== undefined ? { revisionDigest: input.revisionDigest } : {}),
       summary: {
         requested: `Requested: ${requested.accessMode} / approvals=${requested.approval} / containment=${requested.containment}`,
         effective: 'Effective: refused',
@@ -261,6 +266,7 @@ export function resolveEffectiveAccess(input: {
     source: Object.keys(override).length > 0 ? 'task-override' : 'project-default',
     reasons,
     requiresReview,
+    ...(input.revisionDigest !== undefined ? { revisionDigest: input.revisionDigest } : {}),
     summary: {
       requested: `Requested: ${fmt(requested)}`,
       effective: `Effective: ${fmt(policy)} (${status})`,

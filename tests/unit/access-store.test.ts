@@ -3,11 +3,13 @@ import { openDatabase, type AppDatabase } from '../../src/server/db/database.js'
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
+  canonicalJson,
   getCeiling,
   getProjectDefaults,
   getTaskOverride,
   hasExpansionReview,
   loadAccessPolicyInput,
+  policyRevisionDigest,
   recordExpansionReview,
   revokeExpansionReview,
   setAccessPolicy,
@@ -138,5 +140,53 @@ describe('attempt-4 store validation', () => {
     expect(hasExpansionReview(app, 7, policy)).toBe(false);
     recordExpansionReview(app, 7, policy, 'reviewer-1', now);
     expect(hasExpansionReview(app, 7, policy)).toBe(true);
+  });
+});
+
+describe('attempt-5 review identity', () => {
+  const loose = {
+    accessMode: 'full-access' as const,
+    approval: 'request-confirmation' as const,
+    containment: 'none' as const,
+  };
+  const tight = {
+    accessMode: 'read-only' as const,
+    approval: 'request-confirmation' as const,
+    containment: 'contained' as const,
+  };
+  it('canonical JSON ignores key order, so a reordered revoke invalidates', () => {
+    fresh();
+    const reordered = {
+      containment: 'none' as const,
+      accessMode: 'full-access' as const,
+      approval: 'request-confirmation' as const,
+    };
+    expect(canonicalJson(loose)).toBe(canonicalJson(reordered));
+    recordExpansionReview(app, 5, loose, 'reviewer-1', now);
+    expect(hasExpansionReview(app, 5, reordered)).toBe(true);
+    revokeExpansionReview(app, 5, reordered, 'owner', now);
+    expect(hasExpansionReview(app, 5, loose)).toBe(false);
+  });
+  it('tighten-then-restore of identical values invalidates a stale review', () => {
+    fresh();
+    setAccessPolicy(app, 'project-default', 1, tight, now);
+    setAccessPolicy(app, 'task-override', 5, loose, now);
+    const digestBefore = policyRevisionDigest(app, 1, 5);
+    recordExpansionReview(app, 5, loose, 'reviewer-1', now, digestBefore);
+    expect(hasExpansionReview(app, 5, loose, digestBefore)).toBe(true);
+    setAccessPolicy(app, 'task-override', 5, tight, now);
+    setAccessPolicy(app, 'task-override', 5, loose, now);
+    const digestAfter = policyRevisionDigest(app, 1, 5);
+    expect(digestAfter).not.toBe(digestBefore);
+    expect(hasExpansionReview(app, 5, loose, digestAfter)).toBe(false);
+    recordExpansionReview(app, 5, loose, 'reviewer-2', now, digestAfter);
+    expect(hasExpansionReview(app, 5, loose, digestAfter)).toBe(true);
+  });
+  it('loadAccessPolicyInput threads the current revision digest', () => {
+    fresh();
+    setAccessPolicy(app, 'project-default', 1, tight, now);
+    const input = loadAccessPolicyInput(app, 1, 5);
+    expect(input.revisionDigest).toBe(policyRevisionDigest(app, 1, 5));
+    expect(input.revisionDigest).not.toBeUndefined();
   });
 });

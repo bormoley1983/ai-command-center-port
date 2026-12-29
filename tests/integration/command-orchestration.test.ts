@@ -96,7 +96,11 @@ const PROCESS_CAPS = ['process.spawn', 'process.termination', 'process.group-ter
 const FAKE_ADAPTER: ContainmentAdapter = {
   id: 'test-fake-containment',
   verified: true,
-  verifiedClaims: { networkRestriction: 'supported', writeProof: 'supported' },
+  verifiedClaims: {
+    filesystemIsolation: 'supported',
+    networkRestriction: 'supported',
+    writeProof: 'supported',
+  },
   description: 'test double (wiring only; not a containment claim)',
   launch: (request) =>
     spawn(request.executable, [...request.args], {

@@ -185,7 +185,11 @@ const PROCESS_CAPS = ['process.spawn', 'process.termination', 'process.group-ter
 const FAKE_ADAPTER: ContainmentAdapter = {
   id: 'test-fake-containment',
   verified: true,
-  verifiedClaims: { networkRestriction: 'supported', writeProof: 'supported' },
+  verifiedClaims: {
+    filesystemIsolation: 'supported',
+    networkRestriction: 'supported',
+    writeProof: 'supported',
+  },
   description: 'test double (wiring only; not a containment claim)',
   // The imported spawn is the conditionally-mocked module spawn: fake
   // mode returns the fake child; real mode spawns for real.
@@ -921,7 +925,10 @@ describe('payload digest + containment status', () => {
     expect(contained.capabilities.find((entry) => entry.id === 'write-proof')?.status).toBe(
       'supported',
     );
-    expect(contained.reason).toContain('filesystem-isolation');
+    // FAKE_ADAPTER now claims filesystem isolation; the remaining
+    // gap is descendant termination (no process.group-termination probe).
+    expect(contained.reason).toContain('process.group-termination');
+    expect(contained.reason).not.toContain('filesystem-isolation');
     const unrestricted = containmentStatus(ctx, 'unrestricted');
     expect(unrestricted.available).toBe(true);
     expect(unrestricted.capabilities).toHaveLength(2);

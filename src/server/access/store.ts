@@ -21,6 +21,25 @@ export interface AccessPolicyInput {
   taskOverride?: Partial<AccessPolicy>;
   ceiling: OperatorCeiling;
   role?: Role;
+  /** Digest of the stored revisions of all three policy scopes.
+   *  Expansion reviews are bound to this so tightening and restoring
+   *  the same policy values still invalidates a stale review. */
+  revisionDigest?: string;
+}
+
+/** Canonical JSON: recursively sorted keys, so semantically identical
+ *  policies always serialize identically regardless of key order. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(',')}]`;
+  }
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, val]) => `${JSON.stringify(key)}:${canonicalJson(val)}`);
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
 }
 
 export class AccessPolicyStoreError extends Error {
@@ -121,8 +140,8 @@ export function setAccessPolicy(
   }
   app.db
     .prepare(
-      `INSERT INTO access_policies (scope, scope_id, policy_json, updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(scope, scope_id) DO UPDATE SET policy_json = excluded.policy_json, updated_at = excluded.updated_at`,
+      `INSERT INTO access_policies (scope, scope_id, policy_json, updated_at, revision) VALUES (?, ?, ?, ?, 1)
+       ON CONFLICT(scope, scope_id) DO UPDATE SET policy_json = excluded.policy_json, updated_at = excluded.updated_at, revision = access_policies.revision + 1`,
     )
     .run(scope, scopeId, JSON.stringify(policy), now.toISOString());
 }
@@ -149,6 +168,23 @@ export function getCeiling(app: AppDatabase, projectId: number): OperatorCeiling
   return stored;
 }
 
+function storedRevision(app: AppDatabase, scope: string, scopeId: number): number {
+  const row = app.db
+    .prepare('SELECT revision FROM access_policies WHERE scope = ? AND scope_id = ?')
+    .get(scope, scopeId) as { revision?: number } | undefined;
+  return row?.revision ?? 0;
+}
+
+/** Digest of the CURRENT authoritative policy state for a run —
+ *  changes on every write to any of the three scopes. */
+export function policyRevisionDigest(app: AppDatabase, projectId: number, runId: number): string {
+  return canonicalJson({
+    projectDefaults: storedRevision(app, 'project-default', projectId),
+    taskOverride: storedRevision(app, 'task-override', runId),
+    ceiling: storedRevision(app, 'ceiling', projectId),
+  });
+}
+
 export function loadAccessPolicyInput(
   app: AppDatabase,
   projectId: number,
@@ -160,6 +196,7 @@ export function loadAccessPolicyInput(
     ...(override !== undefined ? { taskOverride: override } : {}),
     ceiling: getCeiling(app, projectId),
     role: 'worker',
+    revisionDigest: policyRevisionDigest(app, projectId, runId),
   };
 }
 
@@ -170,13 +207,14 @@ function appendExpansionEvent(
   kind: 'review' | 'revoke',
   actor: string,
   now: Date,
+  revisionDigest: string | undefined,
 ): void {
   checkPolicyShape(policy, 'task-override', runId, false);
   app.db
     .prepare(
-      'INSERT INTO access_expansion_events (run_id, policy_json, kind, actor, recorded_at) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO access_expansion_events (run_id, policy_json, kind, actor, recorded_at, policy_revision) VALUES (?, ?, ?, ?, ?, ?)',
     )
-    .run(runId, JSON.stringify(policy), kind, actor, now.toISOString());
+    .run(runId, canonicalJson(policy), kind, actor, now.toISOString(), revisionDigest ?? null);
 }
 
 export function recordExpansionReview(
@@ -185,8 +223,9 @@ export function recordExpansionReview(
   policy: AccessPolicy,
   reviewer: string,
   now: Date,
+  revisionDigest?: string,
 ): void {
-  appendExpansionEvent(app, runId, policy, 'review', reviewer, now);
+  appendExpansionEvent(app, runId, policy, 'review', reviewer, now, revisionDigest);
 }
 
 export function revokeExpansionReview(
@@ -195,18 +234,37 @@ export function revokeExpansionReview(
   policy: AccessPolicy,
   actor: string,
   now: Date,
+  revisionDigest?: string,
 ): void {
-  appendExpansionEvent(app, runId, policy, 'revoke', actor, now);
+  appendExpansionEvent(app, runId, policy, 'revoke', actor, now, revisionDigest);
 }
 
-/** True only when the LATEST event for this exact (run, policy) is a
- *  review — revocation invalidates stale authority immediately. */
-export function hasExpansionReview(app: AppDatabase, runId: number, policy: AccessPolicy): boolean {
+/** True only when the LATEST event for this exact (run, canonical
+ *  policy, policy revision) is a review. When a revision digest is
+ *  supplied, events bound to any other revision never authorize. */
+export function hasExpansionReview(
+  app: AppDatabase,
+  runId: number,
+  policy: AccessPolicy,
+  revisionDigest?: string,
+): boolean {
+  // Always decide on the LATEST event for the canonical policy, so a
+  // revocation (bound or not) invalidates immediately.
   const row = app.db
     .prepare(
-      `SELECT kind FROM access_expansion_events
+      `SELECT kind, policy_revision FROM access_expansion_events
        WHERE run_id = ? AND policy_json = ? ORDER BY id DESC LIMIT 1`,
     )
-    .get(runId, JSON.stringify(policy)) as { kind?: string } | undefined;
-  return row?.kind === 'review';
+    .get(runId, canonicalJson(policy)) as
+    { kind?: string; policy_revision?: string | null } | undefined;
+  if (row?.kind !== 'review') {
+    return false;
+  }
+  // Unbound (pre-revision) events still count; events bound to a
+  // different revision than the current one never authorize.
+  return (
+    revisionDigest === undefined ||
+    row.policy_revision === null ||
+    row.policy_revision === revisionDigest
+  );
 }

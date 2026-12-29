@@ -97,10 +97,11 @@ describe('capability independence (attempt 3)', () => {
     );
     expect(e.status).toBe('paused');
   });
-  it('verifiedClaims for network+writeProof makes containment ready', () => {
+  it('verifiedClaims for all three boundary claims makes containment ready', () => {
     const claimed = {
       verified: true,
       verifiedClaims: {
+        filesystemIsolation: 'supported' as const,
         networkRestriction: 'supported' as const,
         writeProof: 'supported' as const,
       },
@@ -116,7 +117,9 @@ describe('capability independence (attempt 3)', () => {
       { capabilities: report(all), containmentAdapter: adapter },
       'contained',
     );
-    expect(caps.filesystemIsolation).toBe('supported');
+    // Canonical identity proves canonicalization only — isolation
+    // requires the adapter's own verified filesystemIsolation claim.
+    expect(caps.filesystemIsolation).toBe('unavailable');
     expect(caps.writeProof).toBe('unavailable');
   });
 });

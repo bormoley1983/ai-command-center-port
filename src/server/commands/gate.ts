@@ -160,6 +160,7 @@ export interface CommandGateContext {
     taskOverride?: Partial<AccessPolicy> | null;
     ceiling: OperatorCeiling;
     role?: Role;
+    revisionDigest?: string;
   };
 }
 
@@ -435,14 +436,15 @@ export function capabilitiesFromReport(
   const sup = (id: string): boolean =>
     ctx.capabilities.results.some((r) => r.id === id && r.status === 'supported');
   const adapterVerified = mode === 'contained' && ctx.containmentAdapter?.verified === true;
-  // Network restriction and write proof have no host probe, so only a
-  // verified adapter's own independently verified claims can assert
-  // them — never canonical identity, never the adapter flag alone.
+  // Filesystem isolation, network restriction and write proof have
+  // no host probe that proves the boundary itself (canonical identity
+  // only proves path canonicalization), so only a verified adapter's
+  // own independently verified claims can assert them — never the
+  // adapter flag alone.
   const claims = adapterVerified ? ctx.containmentAdapter!.verifiedClaims : undefined;
   return platformCapabilityRecord(ctx.capabilities.platform, {
     containmentAdapterVerified: adapterVerified,
-    filesystemIsolation:
-      adapterVerified && sup('fs.canonical-identity') ? 'supported' : 'unavailable',
+    filesystemIsolation: claims?.filesystemIsolation === 'supported' ? 'supported' : 'unavailable',
     networkRestriction: claims?.networkRestriction === 'supported' ? 'supported' : 'unavailable',
     processOwnership:
       sup('process.spawn') && sup('process.termination') ? 'supported' : 'unavailable',
@@ -485,6 +487,7 @@ export function gateEffectiveAccess(
       maxAccessMode: 'full-access',
     },
     role: input?.role ?? 'worker',
+    revisionDigest: input?.revisionDigest,
     capabilities,
   });
   // Legacy gate contexts carry no stored policy at all: unrestricted
@@ -712,7 +715,7 @@ export async function executeApprovedCommand(
     // command and mode, not the policy change. Unrestricted expansion
     // is also a recorded review (revocable, current-revision only).
     expansionReviewed: effective.requiresReview
-      ? hasExpansionReview(ctx.app, ctx.runId, effective.policy)
+      ? hasExpansionReview(ctx.app, ctx.runId, effective.policy, effective.revisionDigest)
       : true,
   });
   if (verdict.decision !== 'allow') {

@@ -73,6 +73,7 @@ import {
   setTaskOverride,
 } from '../access/service.js';
 import type { AccessPolicy } from '../access/policy.js';
+import { policyRevisionDigest } from '../access/store.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
 import type { RoleCallDeps } from '../provider/client.js';
 import {
@@ -1847,7 +1848,8 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         assertCsrf(request);
         const actor = actorFor(request);
         const runId = parseIdParam(request.params.id);
-        if (getRun(db, runId) === undefined) {
+        const run = getRun(db, runId);
+        if (run === undefined) {
           throw runNotFoundError(runId);
         }
         const key = idempotencyKeyHeader(request);
@@ -1858,7 +1860,14 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             resourceType,
             intent: { runId, body: request.body },
             apply: () =>
-              service(db, runId, request.body, actor, (opts.now ?? (() => new Date()))()),
+              service(
+                db,
+                runId,
+                request.body,
+                actor,
+                (opts.now ?? (() => new Date()))(),
+                policyRevisionDigest(db, run.projectId, runId),
+              ),
           },
           { now: opts.now },
         );

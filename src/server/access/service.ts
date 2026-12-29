@@ -88,12 +88,13 @@ export function reviewExpansion(
   policy: AccessPolicy,
   reviewer: string,
   now: Date,
+  revisionDigest?: string,
 ): { policy: AccessPolicy; reviewed: boolean } {
   if (!reviewer) {
     throw fail(403, 'an authenticated reviewer is required to review an expansion');
   }
   try {
-    recordExpansionReview(app, runId, policy, reviewer, now);
+    recordExpansionReview(app, runId, policy, reviewer, now, revisionDigest);
   } catch (error) {
     if (error instanceof AccessPolicyStoreError) {
       throw fail(400, error.message);
@@ -109,12 +110,13 @@ export function revokeExpansionReviewService(
   policy: AccessPolicy,
   actor: string,
   now: Date,
+  revisionDigest?: string,
 ): { policy: AccessPolicy; revoked: boolean } {
   if (!actor) {
     throw fail(403, 'an authenticated actor is required to revoke an expansion review');
   }
   try {
-    revokeExpansionReview(app, runId, policy, actor, now);
+    revokeExpansionReview(app, runId, policy, actor, now, revisionDigest);
   } catch (error) {
     if (error instanceof AccessPolicyStoreError) {
       throw fail(400, error.message);
