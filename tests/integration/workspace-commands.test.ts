@@ -912,9 +912,16 @@ describe('payload digest + containment status', () => {
     const contained = containmentStatus(ctx, 'contained');
     expect(contained.available).toBe(false);
     // The three process capabilities PLUS the synthetic containment
-    // adapter entry (F4 review #1).
-    expect(contained.capabilities).toHaveLength(4);
+    // adapter entry (F4 review #1) PLUS the four independent boundary
+    // claims (filesystem isolation, network restriction, link
+    // handling, write proof) — displayed availability matches launch.
+    expect(contained.capabilities).toHaveLength(8);
     expect(contained.capabilities.map((entry) => entry.id)).toContain('process.containment');
+    expect(contained.capabilities.map((entry) => entry.id)).toContain('write-proof');
+    expect(contained.capabilities.find((entry) => entry.id === 'write-proof')?.status).toBe(
+      'supported',
+    );
+    expect(contained.reason).toContain('filesystem-isolation');
     const unrestricted = containmentStatus(ctx, 'unrestricted');
     expect(unrestricted.available).toBe(true);
     expect(unrestricted.capabilities).toHaveLength(2);

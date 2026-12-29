@@ -384,6 +384,13 @@ export function evaluateOperation(effective: EffectiveAccess, op: OperationReque
   if (p.accessMode === 'read-only') {
     return { decision: 'deny', reason: 'read-only policy denies commands' };
   }
+  if (p.accessMode === 'planned-files') {
+    return {
+      decision: 'pause',
+      reason:
+        'planned-files commands cannot be constrained to the approved file set by any shipped launch contract; paused until a narrower file-restricted boundary exists',
+    };
+  }
   if (p.accessMode === 'full-access' && !op.explicitOptIn) {
     return { decision: 'deny', reason: 'full-access commands require explicit opt-in' };
   }

@@ -67,6 +67,7 @@ import { operationsAccountingMigration } from './migrations-operations-accountin
 import { conversationMigration } from './migrations-conversation.js';
 import { queuedMessagesMigration } from './migrations-queued-messages.js';
 import { accessPoliciesMigration } from './migrations-access-policies.js';
+import { accessExpansionEventsMigration } from './migrations-access-expansion-events.js';
 import { workerStepClaimMigration } from './migrations-worker-step-claim.js';
 import {
   teamExecutionMigration,
@@ -171,4 +172,5 @@ export const allMigrations: readonly Migration[] = [
   conversationMigration,
   queuedMessagesMigration,
   accessPoliciesMigration,
+  accessExpansionEventsMigration,
 ];

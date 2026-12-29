@@ -9,6 +9,7 @@ import {
   hasExpansionReview,
   loadAccessPolicyInput,
   recordExpansionReview,
+  revokeExpansionReview,
   setAccessPolicy,
 } from '../../src/server/access/store.js';
 
@@ -66,5 +67,76 @@ describe('access store (migration v79)', () => {
     recordExpansionReview(app, 3, policy, 'reviewer-1', now);
     expect(hasExpansionReview(app, 3, policy)).toBe(true);
     expect(hasExpansionReview(app, 4, policy)).toBe(false);
+  });
+});
+
+describe('attempt-4 store validation', () => {
+  it('refuses malformed JSON instead of falling back to defaults', () => {
+    fresh();
+    app.db
+      .prepare(
+        'INSERT INTO access_policies (scope, scope_id, policy_json, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      .run('task-override', 1, '{not json', now.toISOString());
+    expect(() => getTaskOverride(app, 1)).toThrow(/invalid/);
+  });
+  it('refuses a partial ceiling missing maxAccessMode', () => {
+    fresh();
+    app.db
+      .prepare(
+        'INSERT INTO access_policies (scope, scope_id, policy_json, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(
+        'ceiling',
+        1,
+        JSON.stringify({
+          accessMode: 'read-only',
+          approval: 'request-confirmation',
+          containment: 'none',
+        }),
+        now.toISOString(),
+      );
+    expect(() => getCeiling(app, 1)).toThrow(/maxAccessMode/);
+  });
+  it('refuses stored records with invalid enums or missing fields', () => {
+    fresh();
+    app.db
+      .prepare(
+        'INSERT INTO access_policies (scope, scope_id, policy_json, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(
+        'project-default',
+        1,
+        JSON.stringify({
+          accessMode: 'anywhere',
+          approval: 'request-confirmation',
+          containment: 'contained',
+        }),
+        now.toISOString(),
+      );
+    expect(() => getProjectDefaults(app, 1)).toThrow(/invalid accessMode/);
+    app.db
+      .prepare(
+        'INSERT INTO access_policies (scope, scope_id, policy_json, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      .run('project-default', 2, JSON.stringify({ accessMode: 'workspace' }), now.toISOString());
+    expect(() => getProjectDefaults(app, 2)).toThrow(/missing approval/);
+    expect(() =>
+      setAccessPolicy(app, 'task-override', 1, { containment: 'nowhere' as never }, now),
+    ).toThrow(/invalid containment/);
+  });
+  it('revocation invalidates a review; re-review restores it', () => {
+    fresh();
+    const policy = {
+      accessMode: 'full-access' as const,
+      approval: 'request-confirmation' as const,
+      containment: 'none' as const,
+    };
+    recordExpansionReview(app, 7, policy, 'reviewer-1', now);
+    expect(hasExpansionReview(app, 7, policy)).toBe(true);
+    revokeExpansionReview(app, 7, policy, 'owner', now);
+    expect(hasExpansionReview(app, 7, policy)).toBe(false);
+    recordExpansionReview(app, 7, policy, 'reviewer-1', now);
+    expect(hasExpansionReview(app, 7, policy)).toBe(true);
   });
 });

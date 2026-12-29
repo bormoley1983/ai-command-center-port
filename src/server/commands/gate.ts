@@ -199,6 +199,17 @@ export function containmentStatus(
       id: 'process.containment',
       status: ctx.containmentAdapter?.verified === true ? 'supported' : 'unsupported',
     });
+    // Displayed availability must match launch requirements: the same
+    // independent boundary claims gateEffectiveAccess enforces.
+    const claims = capabilitiesFromReport(ctx, mode);
+    for (const [id, value] of [
+      ['filesystem-isolation', claims.filesystemIsolation],
+      ['network-restriction', claims.networkRestriction],
+      ['link-handling', claims.linkHandling],
+      ['write-proof', claims.writeProof],
+    ] as const) {
+      capabilities.push({ id, status: value === 'supported' ? 'supported' : 'unavailable' });
+    }
   }
   const missing = capabilities.filter((entry) => entry.status !== 'supported');
   return {
@@ -451,17 +462,21 @@ export function gateEffectiveAccess(
 ): EffectiveAccess {
   const capabilities = capabilitiesFromReport(ctx, mode);
   const input = ctx.accessPolicyInput;
-  return resolveEffectiveAccess({
-    projectDefaults: input?.projectDefaults ?? {
-      accessMode: 'workspace',
-      approval: 'request-confirmation',
-      containment: 'contained',
-    },
+  const projectDefaults = input?.projectDefaults ?? {
+    accessMode: 'workspace' as const,
+    approval: 'request-confirmation' as const,
+    containment: 'contained' as const,
+  };
+  const effective = resolveEffectiveAccess({
+    projectDefaults,
     taskOverride:
       input?.taskOverride !== undefined
         ? input.taskOverride
-        : mode === 'unrestricted'
-          ? { accessMode: 'full-access', containment: 'none' }
+        : mode === 'unrestricted' && projectDefaults.accessMode !== 'read-only'
+          ? // Never replace stored read-only project defaults with
+            // full-access; expansion of a stored default requires a
+            // recorded review (below).
+            { accessMode: 'full-access', containment: 'none' }
           : undefined,
     ceiling: input?.ceiling ?? {
       accessMode: 'full-access',
@@ -472,6 +487,13 @@ export function gateEffectiveAccess(
     role: input?.role ?? 'worker',
     capabilities,
   });
+  // Legacy gate contexts carry no stored policy at all: unrestricted
+  // there is the operator's explicit launch choice (grant +
+  // acknowledgment), not a stored-default expansion.
+  if (input === undefined && mode === 'unrestricted') {
+    effective.requiresReview = false;
+  }
+  return effective;
 }
 
 /**
@@ -685,11 +707,12 @@ export async function executeApprovedCommand(
     approved: true,
     explicitOptIn: mode === 'unrestricted',
     grant: { target: `${executable} ${command.arguments.join(' ')}`, kind: 'command' },
-    // Unrestricted launch carries its own explicit authority (separate
-    // grant + risk acknowledgment checked below); a stored expansion
-    // review is required for every other mode.
+    // Expansion authority is a recorded review bound to the exact
+    // effective policy — the risk acknowledgment / grant bind the
+    // command and mode, not the policy change. Unrestricted expansion
+    // is also a recorded review (revocable, current-revision only).
     expansionReviewed: effective.requiresReview
-      ? mode === 'unrestricted' || hasExpansionReview(ctx.app, ctx.runId, effective.policy)
+      ? hasExpansionReview(ctx.app, ctx.runId, effective.policy)
       : true,
   });
   if (verdict.decision !== 'allow') {

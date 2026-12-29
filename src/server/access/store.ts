@@ -1,14 +1,37 @@
-/** Durable access-policy storage (migration v79). The preview and
+/** Durable access-policy storage (migrations v79/v80). The preview and
  *  enforcement boundaries both read through `loadAccessPolicyInput`,
- *  so a policy tightened after approval is honoured at launch. */
+ *  so a policy tightened after approval is honoured at launch.
+ *
+ *  Stored records are validated on read: a malformed or partial
+ *  record is a distinct failure (AccessPolicyStoreError) from an
+ *  absent row — a damaged read-only override or restrictive ceiling
+ *  must never silently fall back to looser defaults. */
 import type { AppDatabase } from '../db/database.js';
-import type { AccessPolicy, OperatorCeiling, Role } from './policy.js';
+import {
+  ACCESS_MODES,
+  APPROVAL_POLICIES,
+  CONTAINMENT_LEVELS,
+  type AccessPolicy,
+  type OperatorCeiling,
+  type Role,
+} from './policy.js';
 
 export interface AccessPolicyInput {
   projectDefaults: AccessPolicy;
   taskOverride?: Partial<AccessPolicy>;
   ceiling: OperatorCeiling;
   role?: Role;
+}
+
+export class AccessPolicyStoreError extends Error {
+  constructor(
+    public readonly scope: string,
+    public readonly scopeId: number,
+    detail: string,
+  ) {
+    super(`stored access policy (${scope}/${scopeId}) is invalid: ${detail}`);
+    this.name = 'AccessPolicyStoreError';
+  }
 }
 
 const DEFAULT_PROJECT: AccessPolicy = {
@@ -23,20 +46,66 @@ const DEFAULT_CEILING: OperatorCeiling = {
   maxAccessMode: 'full-access',
 };
 
-function readJson<T>(app: AppDatabase, scope: string, scopeId: number): T | undefined {
+function checkPolicyShape(
+  value: unknown,
+  scope: string,
+  scopeId: number,
+  partial: boolean,
+): AccessPolicy | Partial<AccessPolicy> | OperatorCeiling {
+  const o = value as Record<string, unknown>;
+  if (o === null || typeof o !== 'object' || Array.isArray(o)) {
+    throw new AccessPolicyStoreError(scope, scopeId, 'record is not an object');
+  }
+  const required = partial ? [] : (['accessMode', 'approval', 'containment'] as const);
+  for (const field of required) {
+    if (!(field in o)) {
+      throw new AccessPolicyStoreError(scope, scopeId, `missing ${field}`);
+    }
+  }
+  if ('accessMode' in o && !ACCESS_MODES.includes(o.accessMode as never)) {
+    throw new AccessPolicyStoreError(scope, scopeId, `invalid accessMode=${String(o.accessMode)}`);
+  }
+  if ('approval' in o && !APPROVAL_POLICIES.includes(o.approval as never)) {
+    throw new AccessPolicyStoreError(scope, scopeId, `invalid approval=${String(o.approval)}`);
+  }
+  if ('containment' in o && !CONTAINMENT_LEVELS.includes(o.containment as never)) {
+    throw new AccessPolicyStoreError(
+      scope,
+      scopeId,
+      `invalid containment=${String(o.containment)}`,
+    );
+  }
+  if ('maxAccessMode' in o && !ACCESS_MODES.includes(o.maxAccessMode as never)) {
+    throw new AccessPolicyStoreError(
+      scope,
+      scopeId,
+      `invalid maxAccessMode=${String(o.maxAccessMode)}`,
+    );
+  }
+  return value as AccessPolicy;
+}
+
+function readStored<T>(
+  app: AppDatabase,
+  scope: string,
+  scopeId: number,
+  partial: boolean,
+): T | undefined {
   const row = app.db
     .prepare(
       'SELECT policy_json AS policyJson FROM access_policies WHERE scope = ? AND scope_id = ?',
     )
     .get(scope, scopeId) as { policyJson?: string } | undefined;
-  if (!row?.policyJson) {
+  if (row?.policyJson === undefined) {
     return undefined;
   }
+  let parsed: unknown;
   try {
-    return JSON.parse(row.policyJson) as T;
+    parsed = JSON.parse(row.policyJson);
   } catch {
-    return undefined;
+    throw new AccessPolicyStoreError(scope, scopeId, 'unparseable JSON');
   }
+  return checkPolicyShape(parsed, scope, scopeId, partial) as T;
 }
 
 export function setAccessPolicy(
@@ -46,6 +115,10 @@ export function setAccessPolicy(
   policy: AccessPolicy | OperatorCeiling | Partial<AccessPolicy>,
   now: Date,
 ): void {
+  checkPolicyShape(policy, scope, scopeId, scope === 'task-override');
+  if (scope === 'ceiling' && !('maxAccessMode' in policy)) {
+    throw new AccessPolicyStoreError(scope, scopeId, 'ceiling missing maxAccessMode');
+  }
   app.db
     .prepare(
       `INSERT INTO access_policies (scope, scope_id, policy_json, updated_at) VALUES (?, ?, ?, ?)
@@ -55,18 +128,25 @@ export function setAccessPolicy(
 }
 
 export function getProjectDefaults(app: AppDatabase, projectId: number): AccessPolicy {
-  return readJson<AccessPolicy>(app, 'project-default', projectId) ?? DEFAULT_PROJECT;
+  return readStored<AccessPolicy>(app, 'project-default', projectId, false) ?? DEFAULT_PROJECT;
 }
 
 export function getTaskOverride(
   app: AppDatabase,
   runId: number,
 ): Partial<AccessPolicy> | undefined {
-  return readJson<Partial<AccessPolicy>>(app, 'task-override', runId);
+  return readStored<Partial<AccessPolicy>>(app, 'task-override', runId, true);
 }
 
 export function getCeiling(app: AppDatabase, projectId: number): OperatorCeiling {
-  return readJson<OperatorCeiling>(app, 'ceiling', projectId) ?? DEFAULT_CEILING;
+  const stored = readStored<OperatorCeiling>(app, 'ceiling', projectId, false);
+  if (stored === undefined) {
+    return DEFAULT_CEILING;
+  }
+  if (!('maxAccessMode' in stored)) {
+    throw new AccessPolicyStoreError('ceiling', projectId, 'ceiling missing maxAccessMode');
+  }
+  return stored;
 }
 
 export function loadAccessPolicyInput(
@@ -83,6 +163,22 @@ export function loadAccessPolicyInput(
   };
 }
 
+function appendExpansionEvent(
+  app: AppDatabase,
+  runId: number,
+  policy: AccessPolicy,
+  kind: 'review' | 'revoke',
+  actor: string,
+  now: Date,
+): void {
+  checkPolicyShape(policy, 'task-override', runId, false);
+  app.db
+    .prepare(
+      'INSERT INTO access_expansion_events (run_id, policy_json, kind, actor, recorded_at) VALUES (?, ?, ?, ?, ?)',
+    )
+    .run(runId, JSON.stringify(policy), kind, actor, now.toISOString());
+}
+
 export function recordExpansionReview(
   app: AppDatabase,
   runId: number,
@@ -90,18 +186,27 @@ export function recordExpansionReview(
   reviewer: string,
   now: Date,
 ): void {
-  app.db
-    .prepare(
-      'INSERT INTO access_expansion_reviews (run_id, policy_json, reviewer, reviewed_at) VALUES (?, ?, ?, ?)',
-    )
-    .run(runId, JSON.stringify(policy), reviewer, now.toISOString());
+  appendExpansionEvent(app, runId, policy, 'review', reviewer, now);
 }
 
+export function revokeExpansionReview(
+  app: AppDatabase,
+  runId: number,
+  policy: AccessPolicy,
+  actor: string,
+  now: Date,
+): void {
+  appendExpansionEvent(app, runId, policy, 'revoke', actor, now);
+}
+
+/** True only when the LATEST event for this exact (run, policy) is a
+ *  review — revocation invalidates stale authority immediately. */
 export function hasExpansionReview(app: AppDatabase, runId: number, policy: AccessPolicy): boolean {
   const row = app.db
     .prepare(
-      'SELECT 1 AS found FROM access_expansion_reviews WHERE run_id = ? AND policy_json = ? LIMIT 1',
+      `SELECT kind FROM access_expansion_events
+       WHERE run_id = ? AND policy_json = ? ORDER BY id DESC LIMIT 1`,
     )
-    .get(runId, JSON.stringify(policy)) as { found?: number } | undefined;
-  return row?.found === 1;
+    .get(runId, JSON.stringify(policy)) as { kind?: string } | undefined;
+  return row?.kind === 'review';
 }

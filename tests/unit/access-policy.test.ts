@@ -418,3 +418,24 @@ describe('attempt-3 strictness', () => {
     expect(evaluateOperation(e, { ...base, approved: true }).decision).toBe('allow');
   });
 });
+
+describe('attempt-4 planned-files command boundary', () => {
+  it('pauses planned-files commands even with approval, plan and exact grant', () => {
+    const e = resolve({
+      projectDefaults: {
+        accessMode: 'planned-files',
+        approval: 'request-confirmation',
+        containment: 'contained',
+      },
+    });
+    expect(
+      evaluateOperation(e, {
+        kind: 'command',
+        target: 'node test',
+        plannedTargets: ['node test'],
+        approved: true,
+        grant: grant('node test', 'command'),
+      }).decision,
+    ).toBe('pause');
+  });
+});
