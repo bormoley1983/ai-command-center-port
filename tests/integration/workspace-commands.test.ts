@@ -230,8 +230,21 @@ const DEPS = {
 
 /** A fake capability report (tests inject support sets; the real probes
  *  are exercised by tests/unit/capabilities.test.ts). */
-function fakeCapabilities(supportedIds: readonly string[] = PROCESS_CAPS): CapabilityReport {
-  const ids = [...PROCESS_CAPS, 'process.containment', 'fs.canonical-identity'];
+function fakeCapabilities(
+  supportedIds: readonly string[] = [
+    ...PROCESS_CAPS,
+    'fs.canonical-identity',
+    'fs.symlinks',
+    'fs.reparse-detection',
+  ],
+): CapabilityReport {
+  const ids = [
+    ...PROCESS_CAPS,
+    'process.containment',
+    'fs.canonical-identity',
+    'fs.symlinks',
+    'fs.reparse-detection',
+  ];
   const results: CapabilityResult[] = ids.map((id) => ({
     id,
     category: id.startsWith('process') ? 'process' : 'filesystem',
@@ -598,7 +611,7 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
     await expectStatusAsync(
       () => executeApprovedCommand(ctx, { commandId: CMD_A }),
       409,
-      'unavailable on this platform',
+      'blocked by effective-access enforcement',
     );
     // No operation was recorded (the gate refused BEFORE launch).
     expect(listOperations(app, { runId })).toHaveLength(0);
@@ -1603,7 +1616,7 @@ describe('containment adapter fails closed (F4 review #1)', () => {
       () =>
         executeApprovedCommand(makeCtx({ containmentAdapter: undefined }), { commandId: CMD_A }),
       409,
-      'unavailable on this platform',
+      'blocked by effective-access enforcement',
     );
     expect(listOperations(app, { runId })).toHaveLength(0);
   });
@@ -1616,7 +1629,7 @@ describe('containment adapter fails closed (F4 review #1)', () => {
       () =>
         executeApprovedCommand(makeCtx({ containmentAdapter: unverified }), { commandId: CMD_A }),
       409,
-      'unavailable on this platform',
+      'blocked by effective-access enforcement',
     );
   });
 

@@ -106,7 +106,11 @@ import {
   evaluateOperation,
   platformCapabilityRecord,
   resolveEffectiveAccess,
+  type AccessPolicy,
   type EffectiveAccess,
+  type OperatorCeiling,
+  type PlatformCapabilityRecord,
+  type Role,
 } from '../access/policy.js';
 
 // ---------------------------------------------------------------------------
@@ -143,6 +147,19 @@ export interface CommandGateContext {
    * double to exercise the launch wiring.
    */
   suspendedStartAdapter?: SuspendedStartAdapter;
+  /**
+   * Authoritative access-policy inputs (project defaults, task
+   * override, operator ceiling, role). When supplied, BOTH the
+   * pre-approval display and execution enforcement use these exact
+   * inputs — no fixed workspace/full-access defaults. When omitted,
+   * legacy contained/unrestricted defaults apply (back-compat only).
+   */
+  accessPolicyInput?: {
+    projectDefaults: AccessPolicy;
+    taskOverride?: Partial<AccessPolicy> | null;
+    ceiling: OperatorCeiling;
+    role?: Role;
+  };
 }
 
 /** Capabilities contained mode requires (tree kill included). */
@@ -394,43 +411,60 @@ export interface ResolvedCommandDisplay {
   effectiveAccess?: EffectiveAccess;
 }
 
+/** Derive each capability claim from the ACTUAL probe results.
+ *  The adapter alone never proves filesystem/network/descendant
+ *  claims; network restriction has no probe, so it stays
+ *  unavailable (honest) unless separately verified evidence is
+ *  passed in — which the gate never fabricates. */
+export function capabilitiesFromReport(
+  ctx: Pick<CommandGateContext, 'capabilities' | 'containmentAdapter'>,
+  mode: 'contained' | 'unrestricted',
+): PlatformCapabilityRecord {
+  const sup = (id: string): boolean =>
+    ctx.capabilities.results.some((r) => r.id === id && r.status === 'supported');
+  const adapterVerified = mode === 'contained' && ctx.containmentAdapter?.verified === true;
+  return platformCapabilityRecord(ctx.capabilities.platform, {
+    containmentAdapterVerified: adapterVerified,
+    filesystemIsolation:
+      adapterVerified && sup('fs.canonical-identity') ? 'supported' : 'unavailable',
+    networkRestriction: 'unavailable', // no network-restriction probe exists
+    processOwnership:
+      sup('process.spawn') && sup('process.termination') ? 'supported' : 'unavailable',
+    descendantTermination:
+      adapterVerified && sup('process.group-termination') ? 'supported' : 'unavailable',
+    linkHandling: sup('fs.symlinks') && sup('fs.reparse-detection') ? 'supported' : 'unavailable',
+    writeProof: adapterVerified && sup('fs.canonical-identity') ? 'supported' : 'unavailable',
+    evidenceRef: mode === 'unrestricted' ? 'gate:unrestricted-opt-in' : null,
+  });
+}
+
 /** Build the M2 effective-access view for a gate mode from the live
  *  containment status (the same facts enforcement re-checks). */
 export function gateEffectiveAccess(
-  ctx: Pick<CommandGateContext, 'capabilities' | 'containmentAdapter'>,
+  ctx: Pick<CommandGateContext, 'capabilities' | 'containmentAdapter' | 'accessPolicyInput'>,
   mode: 'contained' | 'unrestricted',
 ): EffectiveAccess {
-  const status = containmentStatus(ctx, mode);
-  const containedVerified = status.capabilities.some(
-    (c) => c.id === 'process.containment' && c.status === 'supported',
-  );
-  const capabilities = platformCapabilityRecord(ctx.capabilities.platform, {
-    containmentAdapterVerified: mode === 'contained' ? containedVerified : false,
-    filesystemIsolation: containedVerified ? 'supported' : 'unavailable',
-    networkRestriction: containedVerified ? 'supported' : 'unavailable',
-    descendantTermination: containedVerified ? 'supported' : 'unavailable',
-    writeProof: containedVerified ? 'supported' : 'unavailable',
-    evidenceRef: containedVerified
-      ? 'gate:containmentStatus'
-      : mode === 'unrestricted'
-        ? 'gate:unrestricted-opt-in'
-        : null,
-  });
+  const capabilities = capabilitiesFromReport(ctx, mode);
+  const input = ctx.accessPolicyInput;
   return resolveEffectiveAccess({
-    projectDefaults: {
+    projectDefaults: input?.projectDefaults ?? {
       accessMode: 'workspace',
       approval: 'request-confirmation',
       containment: 'contained',
     },
     taskOverride:
-      mode === 'unrestricted' ? { accessMode: 'full-access', containment: 'none' } : undefined,
-    ceiling: {
+      input?.taskOverride !== undefined
+        ? input.taskOverride
+        : mode === 'unrestricted'
+          ? { accessMode: 'full-access', containment: 'none' }
+          : undefined,
+    ceiling: input?.ceiling ?? {
       accessMode: 'full-access',
       approval: 'request-confirmation',
       containment: 'none',
       maxAccessMode: 'full-access',
     },
-    role: 'worker',
+    role: input?.role ?? 'worker',
     capabilities,
   });
 }

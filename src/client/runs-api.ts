@@ -664,6 +664,15 @@ export interface ResolvedCommandDisplay {
   /** Human-readable access effects for the approval screen. */
   accessEffects: string[];
   containmentStatus: ContainmentStatus;
+  /** M2 S1/S2 effective-access preview (requested/effective/verified).
+   *  Absent on legacy displays — UI falls back to containment status. */
+  effectiveAccess?: {
+    status: 'ready' | 'paused' | 'refused';
+    policy: { accessMode: string; approval: string; containment: string };
+    requiresReview: boolean;
+    reasons: string[];
+    summary: { requested: string; effective: string; verifiedOnThisMachine: string };
+  };
 }
 
 /**

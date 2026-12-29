@@ -99,6 +99,38 @@ export function CommandApprovals(props: CommandApprovalsProps): JSX.Element {
         </dd>
       </dl>
 
+      {display.effectiveAccess ? (
+        <div className="command-effective-access" data-testid="command-effective-access">
+          <p data-testid="command-effective-requested">
+            {display.effectiveAccess.summary.requested}
+          </p>
+          <p data-testid="command-effective-effective">
+            {display.effectiveAccess.summary.effective}
+          </p>
+          <p data-testid="command-effective-verified">
+            {display.effectiveAccess.summary.verifiedOnThisMachine}
+          </p>
+          {display.effectiveAccess.requiresReview && (
+            <p data-testid="command-effective-review" role="alert">
+              This override expands beyond project defaults and requires review.
+            </p>
+          )}
+          {display.effectiveAccess.status !== 'ready' &&
+            display.effectiveAccess.reasons.length > 0 && (
+              <p data-testid="command-effective-blocking" role="alert">
+                Blocking: {display.effectiveAccess.reasons.join(' ')}
+              </p>
+            )}
+        </div>
+      ) : (
+        <p
+          className="command-effective-access-legacy"
+          data-testid="command-effective-access-legacy"
+        >
+          Effective access: unavailable (legacy display) — see containment status above.
+        </p>
+      )}
+
       {display.accessEffects.length > 0 && (
         <p className="command-access-effects" data-testid="command-access-effects">
           <strong>Access:</strong> {display.accessEffects.join('; ')}

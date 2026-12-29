@@ -2,19 +2,21 @@
  * M2 S1/S2 effective-access policy (docs/post-m1-design/safety-routing.md
  * "Effective access"). Pure decision module: project defaults seed a
  * request, a task override may narrow (or, within the operator ceiling,
- * expand with review), and the result is the single effective policy
- * that both the pre-execution preview and the enforcement boundary use.
+ * expand — flagged for review), and the result is the single effective
+ * policy that both the pre-execution preview and the enforcement
+ * boundary use.
  *
- * Three independent axes are kept separate throughout:
- *  - read authority (which paths/evidence may be read),
- *  - approvals (request-confirmation | never-ask | automatic-review),
- *  - containment (contained | none) — an OS boundary, not a preference.
+ * Three independent axes are intersected separately:
+ *  - read authority / scope (accessMode): read-only < planned-files
+ *    (narrower than workspace, not a superset) < workspace < full-access
+ *  - approvals (request-confirmation | never-ask | automatic-review)
+ *  - containment (contained | none) — an OS boundary, not a preference
  *
- * Fail-safe rules: an unsupported mode is explicitly refused; a
- * requested containment boundary that is missing yields a visible
- * 'paused' outcome, never a silent downgrade to no containment; a
- * reviewer is always read-only. The most restrictive applicable
- * outcome wins.
+ * Fail-safe rules: invalid/unsupported inputs are refused BEFORE any
+ * coercion; a requested containment boundary that is missing yields a
+ * visible 'paused' outcome, never a silent downgrade; a reviewer is
+ * always read-only; automatic-review is only usable with recorded
+ * review evidence inside the plan.
  */
 
 export const ACCESS_MODES = ['read-only', 'workspace', 'planned-files', 'full-access'] as const;
@@ -32,20 +34,18 @@ export interface AccessPolicy {
 }
 
 export interface OperatorCeiling extends AccessPolicy {
-  /** Maximum access mode a task may request (ranked). */
+  /** Maximum scope a task may request (planned-files is narrower than workspace). */
   maxAccessMode: AccessMode;
 }
 
 export interface PlatformCapabilityRecord {
   platform: string;
-  /** Each OS boundary separately; 'supported' only on live evidence. */
   filesystemIsolation: 'supported' | 'unavailable' | 'unknown';
   networkRestriction: 'supported' | 'unavailable' | 'unknown';
   processOwnership: 'supported' | 'unavailable' | 'unknown';
   descendantTermination: 'supported' | 'unavailable' | 'unknown';
   linkHandling: 'supported' | 'unavailable' | 'unknown';
   writeProof: 'supported' | 'unavailable' | 'unknown';
-  /** Verified containment adapter present on this host. */
   containmentAdapterVerified: boolean;
   evidenceRef: string | null;
 }
@@ -53,25 +53,27 @@ export interface PlatformCapabilityRecord {
 export type EffectiveStatus = 'ready' | 'paused' | 'refused';
 export interface EffectiveAccess {
   status: EffectiveStatus;
-  /** The policy actually enforced (for paused/refused: the requested
-   *  effective shape, with the refusal reason — never a downgrade). */
   policy: AccessPolicy;
   requested: AccessPolicy;
   source: 'project-default' | 'task-override';
   reasons: string[];
-  /** Three-line display contract: Requested / Effective / Verified. */
+  /** True when a task override expands scope, loosens approvals, or
+   *  drops containment relative to the project defaults — requires
+   *  explicit review before execution. */
+  requiresReview: boolean;
   summary: { requested: string; effective: string; verifiedOnThisMachine: string };
 }
 
 export type OperationKind = 'read' | 'write' | 'command' | 'network';
 export interface OperationRequest {
   kind: OperationKind;
-  /** Canonical project-relative path, target, or command identity. */
   target: string;
   plannedTargets?: readonly string[];
   grant?: { target: string; kind: OperationKind } | null;
   explicitOptIn?: boolean;
   approved?: boolean;
+  /** Recorded automatic-review evidence (reviewer provenance). */
+  reviewEvidence?: boolean;
 }
 
 export type Evaluation =
@@ -79,14 +81,20 @@ export type Evaluation =
   | { decision: 'deny'; reason: string }
   | { decision: 'pause'; reason: string };
 
-const RANK: Record<AccessMode, number> = {
+/** Scope narrowness: planned-files is a strict subset of workspace. */
+const SCOPE_RANK: Record<string, number> = {
   'read-only': 0,
-  workspace: 1,
-  'planned-files': 2,
+  'planned-files': 1,
+  workspace: 2,
   'full-access': 3,
 };
+const CONTAINMENT_RANK: Record<string, number> = { none: 0, contained: 1 };
+const APPROVAL_LOOSENESS: Record<string, number> = {
+  'request-confirmation': 0,
+  'automatic-review': 1,
+  'never-ask': 2,
+};
 
-/** No verified OS boundary ships in this slice: all fail closed. */
 export function platformCapabilityRecord(
   platform: string,
   verifiedEvidence?: Partial<PlatformCapabilityRecord>,
@@ -109,10 +117,24 @@ function containmentReady(caps: PlatformCapabilityRecord): boolean {
   return (
     caps.containmentAdapterVerified === true &&
     caps.filesystemIsolation === 'supported' &&
-    caps.networkRestriction === 'supported' &&
-    caps.descendantTermination === 'supported' &&
-    caps.writeProof === 'supported'
+    caps.processOwnership === 'supported' &&
+    caps.descendantTermination === 'supported'
   );
+}
+
+function invalidFields(p: unknown): string[] {
+  const o = (p ?? {}) as Record<string, unknown>;
+  const bad: string[] = [];
+  if (!ACCESS_MODES.includes(o.accessMode as AccessMode)) {
+    bad.push(`accessMode=${String(o.accessMode)}`);
+  }
+  if (!APPROVAL_POLICIES.includes(o.approval as ApprovalPolicy)) {
+    bad.push(`approval=${String(o.approval)}`);
+  }
+  if (!CONTAINMENT_LEVELS.includes(o.containment as ContainmentLevel)) {
+    bad.push(`containment=${String(o.containment)}`);
+  }
+  return bad;
 }
 
 export function resolveEffectiveAccess(input: {
@@ -129,58 +151,82 @@ export function resolveEffectiveAccess(input: {
     containment: override.containment ?? input.projectDefaults.containment,
   };
   const reasons: string[] = [];
-  const policy: AccessPolicy = { ...requested };
+  // Refuse unsupported inputs BEFORE any coercion/clamping.
+  const bad = [...invalidFields(requested), ...invalidFields(input.ceiling)];
+  if (bad.length > 0) {
+    return {
+      status: 'refused',
+      policy: requested,
+      requested,
+      source: Object.keys(override).length > 0 ? 'task-override' : 'project-default',
+      reasons: [`unsupported access policy refused: ${bad.join(', ')}`],
+      requiresReview: true,
+      summary: {
+        requested: `Requested: ${requested.accessMode} / approvals=${requested.approval} / containment=${requested.containment}`,
+        effective: 'Effective: refused',
+        verifiedOnThisMachine: `Verified on this machine: containment=${containmentReady(input.capabilities) ? 'verified' : 'unavailable'} on ${input.capabilities.platform}`,
+      },
+    };
+  }
 
-  if (input.role === 'reviewer' && requested.accessMode !== 'read-only') {
+  const policy: AccessPolicy = { ...requested };
+  const requiresReview =
+    SCOPE_RANK[policy.accessMode] > SCOPE_RANK[input.projectDefaults.accessMode] ||
+    APPROVAL_LOOSENESS[policy.approval] > APPROVAL_LOOSENESS[input.projectDefaults.approval] ||
+    CONTAINMENT_RANK[policy.containment] < CONTAINMENT_RANK[input.projectDefaults.containment];
+
+  if (input.role === 'reviewer' && policy.accessMode !== 'read-only') {
     policy.accessMode = 'read-only';
     reasons.push('reviewer invocations are always read-only');
   }
-  if (RANK[policy.accessMode] > RANK[input.ceiling.maxAccessMode]) {
-    policy.accessMode = input.ceiling.maxAccessMode;
-    reasons.push(`access clamped to operator ceiling '${input.ceiling.maxAccessMode}'`);
+  // Scope: clamp independently against both ceiling bounds.
+  for (const bound of [input.ceiling.maxAccessMode, input.ceiling.accessMode]) {
+    if (SCOPE_RANK[policy.accessMode] > SCOPE_RANK[bound]) {
+      policy.accessMode = bound;
+      reasons.push(`scope clamped to ceiling '${bound}'`);
+    }
   }
-  if (RANK[policy.accessMode] > RANK[input.ceiling.accessMode]) {
-    policy.accessMode = input.ceiling.accessMode;
-    reasons.push(`access clamped to operator ceiling mode '${input.ceiling.accessMode}'`);
+  // Containment: intersect independently (stricter of request and ceiling).
+  if (CONTAINMENT_RANK[policy.containment] < CONTAINMENT_RANK[input.ceiling.containment]) {
+    policy.containment = input.ceiling.containment;
+    reasons.push(`containment raised to ceiling requirement '${input.ceiling.containment}'`);
   }
-  if (policy.accessMode === 'full-access' && policy.containment !== 'none') {
-    reasons.push('full-access requires containment none (no containment is disclosed, not hidden)');
-    policy.containment = 'none';
-  }
-  if (
-    policy.accessMode !== 'read-only' &&
-    policy.accessMode !== 'full-access' &&
-    policy.containment === 'none'
-  ) {
-    policy.containment = 'contained';
-    reasons.push('workspace/planned-files require containment; none is not silently accepted');
-  }
-  if (policy.accessMode === 'read-only' && policy.containment === 'none') {
-    policy.containment = 'contained';
-    reasons.push('read-only execution is contained by default');
+  // Full-access means no containment: if the intersected containment is
+  // 'contained', full-access cannot hold — clamp scope, never rewrite
+  // containment to none silently.
+  if (policy.accessMode === 'full-access' && policy.containment === 'contained') {
+    policy.accessMode = 'workspace';
+    reasons.push(
+      'full-access requires no containment; containment is contained, so scope clamped to workspace',
+    );
   }
 
   let status: EffectiveStatus = 'ready';
-  if (policy.accessMode === 'full-access' && !input.capabilities.containmentAdapterVerified) {
-    // Full access discloses absence of containment; it is only usable
-    // via explicit opt-in checked at operation time. Without any
-    // verified boundary evidence it pauses rather than downgrades.
-    if (input.capabilities.evidenceRef === null) {
-      status = 'paused';
-      reasons.push(
-        'full-access requested but no verified OS boundary evidence on this machine; paused for explicit decision',
-      );
-    }
-  }
   if (policy.containment === 'contained' && !containmentReady(input.capabilities)) {
     status = 'paused';
     reasons.push(
       `requested OS containment boundary is missing on ${input.capabilities.platform} (adapter verified: ${String(input.capabilities.containmentAdapterVerified)}); paused — no silent downgrade to no containment`,
     );
   }
-  if (!ACCESS_MODES.includes(policy.accessMode) || !APPROVAL_POLICIES.includes(policy.approval)) {
-    status = 'refused';
-    reasons.push('unsupported access mode or approval policy refused');
+  if (
+    policy.containment === 'none' &&
+    (policy.accessMode === 'workspace' || policy.accessMode === 'planned-files')
+  ) {
+    status = 'paused';
+    reasons.push(
+      `${policy.accessMode} scope requires containment; containment is none — paused for explicit decision`,
+    );
+  }
+  if (policy.accessMode === 'full-access' && input.capabilities.evidenceRef === null) {
+    status = 'paused';
+    reasons.push(
+      'full-access requested but no verified OS boundary evidence on this machine; paused for explicit decision',
+    );
+  }
+  if (policy.approval === 'automatic-review') {
+    reasons.push(
+      'automatic-review is only usable with recorded review evidence inside the plan; otherwise it pauses',
+    );
   }
 
   const fmt = (p: AccessPolicy): string =>
@@ -191,6 +237,7 @@ export function resolveEffectiveAccess(input: {
     requested,
     source: Object.keys(override).length > 0 ? 'task-override' : 'project-default',
     reasons,
+    requiresReview,
     summary: {
       requested: `Requested: ${fmt(requested)}`,
       effective: `Effective: ${fmt(policy)} (${status})`,
@@ -199,16 +246,57 @@ export function resolveEffectiveAccess(input: {
   };
 }
 
-/** Enforcement-boundary check: re-evaluate every operation against the
- *  effective policy (never trust the preview alone). */
+function grantCheck(op: OperationRequest): Evaluation | null {
+  if (op.grant === undefined || op.grant === null) {
+    return {
+      decision: 'pause',
+      reason: 'operation requires a grant bound to its exact target and kind',
+    };
+  }
+  if (op.grant.target !== op.target || op.grant.kind !== op.kind) {
+    return {
+      decision: 'deny',
+      reason: 'grant is bound to a different target/kind and is unusable',
+    };
+  }
+  return null;
+}
+
+function approvalCheck(effective: EffectiveAccess, op: OperationRequest): Evaluation | null {
+  const p = effective.policy;
+  if (p.approval === 'never-ask' && !op.approved) {
+    return { decision: 'deny', reason: 'never-ask policy denies unapproved operations' };
+  }
+  if (p.approval === 'request-confirmation' && !op.approved) {
+    return {
+      decision: 'pause',
+      reason: 'operation requires individual confirmation before execution',
+    };
+  }
+  if (p.approval === 'automatic-review') {
+    if (!op.approved || !op.reviewEvidence) {
+      return {
+        decision: 'pause',
+        reason: 'automatic-review requires approval and recorded review evidence',
+      };
+    }
+    if (op.plannedTargets && !op.plannedTargets.includes(op.target)) {
+      return { decision: 'deny', reason: 'automatic-review only covers actions inside the plan' };
+    }
+  }
+  return null;
+}
+
 export function evaluateOperation(effective: EffectiveAccess, op: OperationRequest): Evaluation {
-  if (effective.status === 'refused')
-    {return { decision: 'deny', reason: effective.reasons.join('; ') || 'unsupported mode refused' };}
-  if (effective.status === 'paused')
-    {return {
+  if (effective.status === 'refused') {
+    return { decision: 'deny', reason: effective.reasons.join('; ') || 'unsupported mode refused' };
+  }
+  if (effective.status === 'paused') {
+    return {
       decision: 'pause',
       reason: effective.reasons.join('; ') || 'missing OS boundary — paused',
-    };}
+    };
+  }
   const p = effective.policy;
   if (op.kind === 'read') {
     if (
@@ -221,44 +309,58 @@ export function evaluateOperation(effective: EffectiveAccess, op: OperationReque
     return { decision: 'allow', reason: `read within ${p.accessMode}` };
   }
   if (op.kind === 'write') {
-    if (p.accessMode === 'read-only')
-      {return { decision: 'deny', reason: 'read-only policy denies writes' };}
+    if (p.accessMode === 'read-only') {
+      return { decision: 'deny', reason: 'read-only policy denies writes' };
+    }
     if (p.accessMode === 'planned-files' && !(op.plannedTargets ?? []).includes(op.target)) {
       return {
         decision: 'deny',
         reason: `write target '${op.target}' is not in the planned file set`,
       };
     }
-    if (p.approval === 'never-ask' && !op.approved)
-      {return { decision: 'deny', reason: 'never-ask policy denies unapproved writes' };}
+    if (p.accessMode === 'full-access' && !op.explicitOptIn) {
+      return { decision: 'deny', reason: 'full-access writes require explicit opt-in' };
+    }
+    const a = approvalCheck(effective, op);
+    if (a) {
+      return a;
+    }
+    const g = grantCheck(op);
+    if (g) {
+      return g;
+    }
     return { decision: 'allow', reason: `write within ${p.accessMode}` };
   }
   if (op.kind === 'network') {
-    if (p.containment === 'contained')
-      {return { decision: 'deny', reason: 'contained policy denies network access' };}
-    return p.accessMode === 'full-access'
-      ? { decision: 'allow', reason: 'full-access with no containment' }
-      : { decision: 'deny', reason: 'network requires full-access' };
+    if (p.containment === 'contained') {
+      return { decision: 'deny', reason: 'contained policy denies network access' };
+    }
+    if (p.accessMode !== 'full-access') {
+      return { decision: 'deny', reason: 'network requires full-access' };
+    }
+    if (!op.explicitOptIn) {
+      return { decision: 'deny', reason: 'full-access network access requires explicit opt-in' };
+    }
+    const g = grantCheck(op);
+    if (g) {
+      return g;
+    }
+    return { decision: 'allow', reason: 'full-access network access with opt-in and exact grant' };
   }
   // command
-  if (p.accessMode === 'read-only')
-    {return { decision: 'deny', reason: 'read-only policy denies commands' };}
-  if (p.approval === 'never-ask' && !op.approved)
-    {return { decision: 'deny', reason: 'never-ask policy denies unapproved commands' };}
-  if (p.approval === 'request-confirmation' && !op.approved) {
-    return {
-      decision: 'pause',
-      reason: 'command requires individual confirmation before execution',
-    };
+  if (p.accessMode === 'read-only') {
+    return { decision: 'deny', reason: 'read-only policy denies commands' };
   }
   if (p.accessMode === 'full-access' && !op.explicitOptIn) {
     return { decision: 'deny', reason: 'full-access commands require explicit opt-in' };
   }
-  if (op.grant && (op.grant.target !== op.target || op.grant.kind !== op.kind)) {
-    return {
-      decision: 'deny',
-      reason: 'grant is bound to a different target/kind and is unusable',
-    };
+  const a = approvalCheck(effective, op);
+  if (a) {
+    return a;
+  }
+  const g = grantCheck(op);
+  if (g) {
+    return g;
   }
   return { decision: 'allow', reason: 'command approved within effective policy' };
 }

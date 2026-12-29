@@ -1146,6 +1146,50 @@ describe('runs panel — post-grant execute surface (F4)', () => {
     expect(byTestId('pending-execution-containment-reason')).toBeNull();
   });
 
+  it('renders effective-access summary lines and blocking reason before approval', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_command_approval', stateVersion: 4 }), {
+      pendingCommand: commandApproval({
+        display: resolvedDisplay({
+          effectiveAccess: {
+            status: 'paused',
+            policy: {
+              accessMode: 'workspace',
+              approval: 'request-confirmation',
+              containment: 'contained',
+            },
+            requiresReview: true,
+            reasons: ['requested OS containment boundary is missing'],
+            summary: {
+              requested:
+                'Requested: workspace / approvals=request-confirmation / containment=contained',
+              effective:
+                'Effective: workspace / approvals=request-confirmation / containment=contained (paused)',
+              verifiedOnThisMachine: 'Verified on this machine: containment=unavailable on win32',
+            },
+          },
+        }),
+      }),
+    });
+    await openCard(10);
+    expect(byTestId('command-effective-requested')?.textContent).toContain('Requested: workspace');
+    expect(byTestId('command-effective-effective')?.textContent).toContain('(paused)');
+    expect(byTestId('command-effective-verified')?.textContent).toContain(
+      'containment=unavailable',
+    );
+    expect(byTestId('command-effective-blocking')?.textContent).toContain(
+      'requested OS containment boundary is missing',
+    );
+    expect(byTestId('command-effective-review')).not.toBeNull();
+  });
+
+  it('renders legacy fallback when effectiveAccess is absent', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_command_approval', stateVersion: 4 }), {
+      pendingCommand: commandApproval(),
+    });
+    await openCard(10);
+    expect(byTestId('command-effective-access-legacy')).not.toBeNull();
+  });
+
   it('does not render while the run is not executing (the approval card shows instead)', async () => {
     // The follow-up-control rule: in awaiting_command_approval the
     // CommandApprovals card is what renders; the execute surface is gated

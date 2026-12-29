@@ -122,8 +122,21 @@ const DEPS = {
   suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER,
 };
 
-function fakeCapabilities(supportedIds: readonly string[] = PROCESS_CAPS): CapabilityReport {
-  const ids = [...PROCESS_CAPS, 'process.containment', 'fs.canonical-identity'];
+function fakeCapabilities(
+  supportedIds: readonly string[] = [
+    ...PROCESS_CAPS,
+    'fs.canonical-identity',
+    'fs.symlinks',
+    'fs.reparse-detection',
+  ],
+): CapabilityReport {
+  const ids = [
+    ...PROCESS_CAPS,
+    'process.containment',
+    'fs.canonical-identity',
+    'fs.symlinks',
+    'fs.reparse-detection',
+  ];
   const results: CapabilityResult[] = ids.map((id) => ({
     id,
     category: id.startsWith('process') ? 'process' : 'filesystem',

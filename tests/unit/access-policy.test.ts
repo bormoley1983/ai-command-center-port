@@ -29,187 +29,290 @@ const verified = platformCapabilityRecord('linux', {
   evidenceRef: 'evidence/win-1',
 });
 const missing = platformCapabilityRecord('win32');
+const grant = (target: string, kind: 'write' | 'command' | 'network') => ({ target, kind });
+
+const resolve = (over: Partial<Parameters<typeof resolveEffectiveAccess>[0]> = {}) =>
+  resolveEffectiveAccess({ projectDefaults: defaults, ceiling, capabilities: verified, ...over });
 
 describe('resolveEffectiveAccess', () => {
   it('seeds from project defaults and shows three-line summary', () => {
-    const e = resolveEffectiveAccess({
-      projectDefaults: defaults,
-      ceiling,
-      capabilities: verified,
-    });
+    const e = resolve();
     expect(e.policy).toEqual(defaults);
-    expect(e.source).toBe('project-default');
     expect(e.summary.requested).toContain('workspace');
     expect(e.summary.verifiedOnThisMachine).toContain('verified');
   });
-  it('applies task override within ceiling', () => {
-    const e = resolveEffectiveAccess({
-      projectDefaults: defaults,
-      taskOverride: { accessMode: 'read-only' },
-      ceiling,
-      capabilities: verified,
+  it('clamps workspace under a planned-files ceiling (narrower, not superset)', () => {
+    const e = resolve({
+      ceiling: { ...ceiling, maxAccessMode: 'planned-files', accessMode: 'planned-files' },
     });
-    expect(e.policy.accessMode).toBe('read-only');
-    expect(e.source).toBe('task-override');
+    expect(e.policy.accessMode).toBe('planned-files');
   });
-  it('clamps expansion above ceiling', () => {
-    const e = resolveEffectiveAccess({
-      projectDefaults: defaults,
-      taskOverride: { accessMode: 'full-access' },
-      ceiling: { ...ceiling, maxAccessMode: 'workspace', accessMode: 'workspace' },
-      capabilities: verified,
-    });
-    expect(e.policy.accessMode).toBe('workspace');
-    expect(e.reasons.join(' ')).toContain('ceiling');
-  });
-  it('forces reviewer read-only', () => {
-    const e = resolveEffectiveAccess({
-      projectDefaults: defaults,
-      ceiling,
-      capabilities: verified,
-      role: 'reviewer',
-    });
-    expect(e.policy.accessMode).toBe('read-only');
-  });
-  it('pauses (no downgrade) when OS boundary missing', () => {
-    const e = resolveEffectiveAccess({ projectDefaults: defaults, ceiling, capabilities: missing });
-    expect(e.status).toBe('paused');
-    expect(e.policy.containment).toBe('contained');
-    expect(evaluateOperation(e, { kind: 'read', target: 'a.ts' }).decision).toBe('pause');
-  });
-  it('full-access without evidence pauses, with evidence is ready and discloses no containment', () => {
-    expect(
-      resolveEffectiveAccess({
-        projectDefaults: {
-          accessMode: 'full-access',
-          approval: 'request-confirmation',
-          containment: 'none',
-        },
-        ceiling,
-        capabilities: missing,
-      }).status,
-    ).toBe('paused');
-    const e = resolveEffectiveAccess({
+  it('intersects containment independently and clamps full-access, never rewrites containment to none', () => {
+    const e = resolve({
       projectDefaults: {
-        accessMode: 'full-access',
+        accessMode: 'read-only',
         approval: 'request-confirmation',
         containment: 'none',
       },
-      ceiling,
-      capabilities: verified,
-    });
-    expect(e.status).toBe('ready');
-    expect(e.policy.containment).toBe('none');
-  });
-  it('workspace with containment none coerces to contained', () => {
-    const e = resolveEffectiveAccess({
-      projectDefaults: defaults,
-      taskOverride: { containment: 'none' },
-      ceiling,
-      capabilities: verified,
+      taskOverride: { accessMode: 'full-access', containment: 'contained' },
+      ceiling: {
+        ...ceiling,
+        containment: 'contained',
+        accessMode: 'full-access',
+        maxAccessMode: 'full-access',
+      },
     });
     expect(e.policy.containment).toBe('contained');
+    expect(e.policy.accessMode).toBe('workspace');
+  });
+  it('refuses unsupported inputs before coercion', () => {
+    const e = resolve({ taskOverride: { containment: 'partial' as never } });
+    expect(e.status).toBe('refused');
+    expect(e.policy.containment).toBe('partial');
+    expect(evaluateOperation(e, { kind: 'read', target: 'x' }).decision).toBe('deny');
+  });
+  it('flags expansions beyond project defaults for review', () => {
+    const e = resolve({ taskOverride: { accessMode: 'full-access', containment: 'none' } });
+    expect(e.requiresReview).toBe(true);
+  });
+  it('pauses when containment is requested but not verified', () => {
+    expect(resolve({ capabilities: missing }).status).toBe('paused');
+  });
+  it('pauses workspace scope with containment none', () => {
+    const e = resolve({
+      projectDefaults: {
+        accessMode: 'workspace',
+        approval: 'request-confirmation',
+        containment: 'none',
+      },
+    });
+    expect(e.status).toBe('paused');
+  });
+  it('reviewer is always read-only', () => {
+    expect(resolve({ role: 'reviewer' }).policy.accessMode).toBe('read-only');
   });
 });
 
 describe('evaluateOperation', () => {
-  const ready = () =>
-    resolveEffectiveAccess({ projectDefaults: defaults, ceiling, capabilities: verified });
-  it('read-only denies write and command', () => {
-    const e = resolveEffectiveAccess({
-      projectDefaults: { accessMode: 'read-only', approval: 'never-ask', containment: 'contained' },
-      ceiling,
-      capabilities: verified,
-    });
-    expect(evaluateOperation(e, { kind: 'write', target: 'a.ts' }).decision).toBe('deny');
-    expect(
-      evaluateOperation(e, { kind: 'command', target: 'npm test', approved: true }).decision,
-    ).toBe('deny');
-  });
-  it('planned-files restricts writes to planned set', () => {
-    const e = resolveEffectiveAccess({
+  const ready = resolve();
+  it('denies writes under read-only', () => {
+    const e = resolve({
       projectDefaults: {
-        accessMode: 'planned-files',
+        accessMode: 'read-only',
         approval: 'request-confirmation',
         containment: 'contained',
       },
-      ceiling,
-      capabilities: verified,
     });
     expect(
-      evaluateOperation(e, { kind: 'write', target: 'a.ts', plannedTargets: ['a.ts'] }).decision,
-    ).toBe('allow');
-    expect(
-      evaluateOperation(e, { kind: 'write', target: 'b.ts', plannedTargets: ['a.ts'] }).decision,
-    ).toBe('deny');
-    expect(
-      evaluateOperation(e, { kind: 'read', target: 'b.ts', plannedTargets: ['a.ts'] }).decision,
+      evaluateOperation(e, {
+        kind: 'write',
+        target: 'a.ts',
+        approved: true,
+        grant: grant('a.ts', 'write'),
+      }).decision,
     ).toBe('deny');
   });
-  it('request-confirmation pauses unapproved command, allows approved', () => {
-    expect(evaluateOperation(ready(), { kind: 'command', target: 'x' }).decision).toBe('pause');
+  it('denies planned-files writes outside the plan', () => {
+    const e = resolve({ taskOverride: { accessMode: 'planned-files' } });
     expect(
-      evaluateOperation(ready(), { kind: 'command', target: 'x', approved: true }).decision,
-    ).toBe('allow');
+      evaluateOperation(e, {
+        kind: 'write',
+        target: 'other.ts',
+        plannedTargets: ['a.ts'],
+        approved: true,
+        grant: grant('other.ts', 'write'),
+      }).decision,
+    ).toBe('deny');
   });
-  it('never-ask denies unapproved, automatic-review allows approved', () => {
-    const e = resolveEffectiveAccess({
-      projectDefaults: { ...defaults, approval: 'never-ask' },
-      ceiling,
-      capabilities: verified,
-    });
-    expect(evaluateOperation(e, { kind: 'command', target: 'x' }).decision).toBe('deny');
-    const auto = resolveEffectiveAccess({
-      projectDefaults: { ...defaults, approval: 'automatic-review' },
-      ceiling,
-      capabilities: verified,
-    });
-    expect(evaluateOperation(auto, { kind: 'command', target: 'x', approved: true }).decision).toBe(
-      'allow',
-    );
+  it('pauses unapproved planned write under request-confirmation', () => {
+    const e = resolve({ taskOverride: { accessMode: 'planned-files' } });
+    expect(
+      evaluateOperation(e, {
+        kind: 'write',
+        target: 'a.ts',
+        plannedTargets: ['a.ts'],
+        grant: grant('a.ts', 'write'),
+      }).decision,
+    ).toBe('pause');
   });
-  it('contained denies network; full-access requires opt-in and exact grant', () => {
-    expect(evaluateOperation(ready(), { kind: 'network', target: 'https://x' }).decision).toBe(
-      'deny',
-    );
-    const full = resolveEffectiveAccess({
+  it('denies automatic-review command without approval and evidence', () => {
+    const e = resolve({ taskOverride: { approval: 'automatic-review' } });
+    const v = evaluateOperation(e, {
+      kind: 'command',
+      target: 'node test',
+      approved: false,
+      grant: grant('node test', 'command'),
+    });
+    expect(v.decision).toBe('pause');
+  });
+  it('allows automatic-review command with approval, evidence, plan and exact grant', () => {
+    const e = resolve({ taskOverride: { approval: 'automatic-review' } });
+    const v = evaluateOperation(e, {
+      kind: 'command',
+      target: 'node test',
+      plannedTargets: ['node test'],
+      approved: true,
+      reviewEvidence: true,
+      grant: grant('node test', 'command'),
+    });
+    expect(v.decision).toBe('allow');
+  });
+  it('denies full-access network and write without explicit opt-in', () => {
+    const e = resolve({ taskOverride: { accessMode: 'full-access', containment: 'none' } });
+    expect(
+      evaluateOperation(e, {
+        kind: 'network',
+        target: 'https://x',
+        approved: true,
+        grant: grant('https://x', 'network'),
+      }).decision,
+    ).toBe('deny');
+    expect(
+      evaluateOperation(e, {
+        kind: 'write',
+        target: 'a.ts',
+        approved: true,
+        grant: grant('a.ts', 'write'),
+      }).decision,
+    ).toBe('deny');
+  });
+  it('pauses on missing grant and denies on mismatched grant', () => {
+    expect(
+      evaluateOperation(ready, { kind: 'command', target: 'node test', approved: true }).decision,
+    ).toBe('pause');
+    expect(
+      evaluateOperation(ready, {
+        kind: 'command',
+        target: 'node test',
+        approved: true,
+        grant: grant('other', 'command'),
+      }).decision,
+    ).toBe('deny');
+  });
+  it('refuses invalid accessMode and approval before coercion', () => {
+    expect(resolve({ taskOverride: { accessMode: 'anywhere' as never } }).status).toBe('refused');
+    expect(resolve({ taskOverride: { approval: 'trust-me' as never } }).status).toBe('refused');
+  });
+  it('raises containment to a stricter ceiling', () => {
+    const e = resolve({
       projectDefaults: {
-        accessMode: 'full-access',
+        accessMode: 'read-only',
         approval: 'request-confirmation',
         containment: 'none',
       },
-      ceiling,
-      capabilities: verified,
+      ceiling: { ...ceiling, containment: 'contained' },
     });
-    expect(evaluateOperation(full, { kind: 'command', target: 'x', approved: true }).decision).toBe(
-      'deny',
-    );
+    expect(e.policy.containment).toBe('contained');
+  });
+  it('pauses full-access without verified evidence', () => {
+    const e = resolve({
+      taskOverride: { accessMode: 'full-access', containment: 'none' },
+      capabilities: { ...verified, evidenceRef: null },
+    });
+    expect(e.status).toBe('paused');
+  });
+  it('denies unapproved under never-ask', () => {
+    const e = resolve({ taskOverride: { approval: 'never-ask' } });
+    expect(
+      evaluateOperation(e, { kind: 'write', target: 'a.ts', grant: grant('a.ts', 'write') })
+        .decision,
+    ).toBe('deny');
+  });
+  it('denies read outside planned set and automatic-review outside plan', () => {
+    const planned = resolve({ taskOverride: { accessMode: 'planned-files' } });
+    expect(
+      evaluateOperation(planned, { kind: 'read', target: 'other.ts', plannedTargets: ['a.ts'] })
+        .decision,
+    ).toBe('deny');
+    const auto = resolve({ taskOverride: { approval: 'automatic-review' } });
+    expect(
+      evaluateOperation(auto, {
+        kind: 'command',
+        target: 'node test',
+        plannedTargets: ['other'],
+        approved: true,
+        reviewEvidence: true,
+        grant: grant('node test', 'command'),
+      }).decision,
+    ).toBe('deny');
+  });
+  it('allows full-access network and write with opt-in and exact grant; denies network for non-full scope', () => {
+    const full = resolve({ taskOverride: { accessMode: 'full-access', containment: 'none' } });
+    expect(
+      evaluateOperation(full, {
+        kind: 'network',
+        target: 'https://x',
+        approved: true,
+        explicitOptIn: true,
+        grant: grant('https://x', 'network'),
+      }).decision,
+    ).toBe('allow');
+    expect(
+      evaluateOperation(full, {
+        kind: 'write',
+        target: 'a.ts',
+        approved: true,
+        explicitOptIn: true,
+        grant: grant('a.ts', 'write'),
+      }).decision,
+    ).toBe('allow');
     expect(
       evaluateOperation(full, {
         kind: 'command',
-        target: 'x',
+        target: 'node test',
         approved: true,
-        explicitOptIn: true,
-        grant: { target: 'y', kind: 'command' },
+        grant: grant('node test', 'command'),
       }).decision,
     ).toBe('deny');
     expect(
-      evaluateOperation(full, {
+      evaluateOperation(ready, {
+        kind: 'network',
+        target: 'https://x',
+        grant: grant('https://x', 'network'),
+      }).decision,
+    ).toBe('deny');
+  });
+  it('denies commands under read-only and allows approved granted commands', () => {
+    const ro = resolve({
+      projectDefaults: {
+        accessMode: 'read-only',
+        approval: 'request-confirmation',
+        containment: 'contained',
+      },
+    });
+    expect(
+      evaluateOperation(ro, {
         kind: 'command',
         target: 'x',
         approved: true,
-        explicitOptIn: true,
-        grant: { target: 'x', kind: 'command' },
+        grant: grant('x', 'command'),
+      }).decision,
+    ).toBe('deny');
+    expect(
+      evaluateOperation(ready, {
+        kind: 'command',
+        target: 'node test',
+        approved: true,
+        grant: grant('node test', 'command'),
       }).decision,
     ).toBe('allow');
-    expect(evaluateOperation(full, { kind: 'network', target: 'https://x' }).decision).toBe(
-      'allow',
-    );
+    expect(
+      evaluateOperation(ready, {
+        kind: 'write',
+        target: 'a.ts',
+        approved: true,
+        grant: grant('a.ts', 'write'),
+      }).decision,
+    ).toBe('allow');
+    expect(evaluateOperation(ready, { kind: 'read', target: 'a.ts' }).decision).toBe('allow');
   });
-  it('default capability record fails closed', () => {
-    const r = platformCapabilityRecord('darwin');
-    expect(r.containmentAdapterVerified).toBe(false);
-    expect(r.filesystemIsolation).toBe('unavailable');
-    expect(r.evidenceRef).toBeNull();
+  it('denies network under contained policy', () => {
+    expect(
+      evaluateOperation(ready, {
+        kind: 'network',
+        target: 'https://x',
+        grant: grant('https://x', 'network'),
+      }).decision,
+    ).toBe('deny');
   });
 });
