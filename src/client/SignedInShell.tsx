@@ -15,6 +15,7 @@ import { useEffect, useState, type JSX } from 'react';
 import { Board } from './Board.js';
 import { ProviderSettings } from './ProviderSettings.js';
 import { MetricsDashboard } from './MetricsDashboard.js';
+import { CoordinatorPanel } from './CoordinatorPanel.js';
 import { logout } from './auth.js';
 
 type ApiStatus =
@@ -39,7 +40,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   // F5-4 slice 8: the shell hosts the board AND the metrics dashboard.
-  const [view, setView] = useState<'board' | 'metrics' | 'provider'>('board');
+  const [view, setView] = useState<'board' | 'metrics' | 'provider' | 'operations'>('board');
 
   useEffect(() => {
     let cancelled = false;
@@ -128,6 +129,14 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           >
             Metrics
           </button>
+          <button
+            type="button"
+            aria-pressed={view === 'operations'}
+            onClick={() => setView('operations')}
+            data-testid="view-operations"
+          >
+            Coordinator
+          </button>
         </nav>
         <button
           type="button"
@@ -162,6 +171,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         <Board />
       </div>
       {view === 'metrics' && <MetricsDashboard />}
+      {view === 'operations' && <CoordinatorPanel />}
       {view === 'provider' && <ProviderSettings />}
     </section>
   );
