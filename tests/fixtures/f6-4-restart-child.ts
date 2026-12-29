@@ -20,9 +20,11 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { createPathGuard } from '../../src/server/workspace/path-guard.js';
 import {
   executeApprovedCommand,
+  gateEffectiveAccess,
   resolveCommandDisplay,
   type CommandGateContext,
 } from '../../src/server/commands/gate.js';
+import { recordExpansionReview } from '../../src/server/access/store.js';
 import type {
   ContainedLaunchRequest,
   SuspendedStartAdapter,
@@ -237,6 +239,16 @@ recordCommandApproval(
   app,
   { runId, commandId: 'cmd-restart-1', display, targetPlanRevision: revision.revision },
   deps,
+);
+
+// Unrestricted expansion requires a recorded review for the exact
+// effective policy (the grant + acknowledgment do not substitute).
+recordExpansionReview(
+  app,
+  runId,
+  gateEffectiveAccess(ctx, 'unrestricted').policy,
+  'f6-4-fixture',
+  FIXED_NOW,
 );
 
 // Fire the production gate WITHOUT awaiting. The gate persists the

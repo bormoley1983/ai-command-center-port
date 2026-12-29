@@ -70,11 +70,13 @@ import {
 import {
   containmentStatus,
   executeApprovedCommand,
+  gateEffectiveAccess,
   payloadDigest,
   resolveCommandDisplay,
   resolveCommandExecutable,
   type CommandGateContext,
 } from '../../src/server/commands/gate.js';
+import { recordExpansionReview } from '../../src/server/access/store.js';
 import {
   clearOwnershipRegistry,
   getOwnership,
@@ -692,6 +694,18 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
   });
 });
 
+/** Legacy unrestricted (no stored policy) still requires a recorded
+ *  expansion review for the exact effective policy. */
+function reviewUnrestricted(ctx: CommandGateContext): void {
+  recordExpansionReview(
+    ctx.app,
+    ctx.runId,
+    gateEffectiveAccess(ctx, 'unrestricted').policy,
+    'owner',
+    new Date('2026-12-07T12:00:00.000Z'),
+  );
+}
+
 describe('executeApprovedCommand — unrestricted path', () => {
   it('requires the explicit per-call opt-in (a contained grant does not cover it)', async () => {
     seedPlan([{ id: CMD_A }]);
@@ -706,8 +720,10 @@ describe('executeApprovedCommand — unrestricted path', () => {
   it('requires a persisted risk acknowledgment', async () => {
     seedPlan([{ id: CMD_A }]);
     seedGrant(CMD_A_DEF, 'unrestricted');
+    const ctx = makeCtx();
+    reviewUnrestricted(ctx);
     await expectStatusAsync(
-      () => executeApprovedCommand(makeCtx(), { commandId: CMD_A, unrestricted: true }),
+      () => executeApprovedCommand(ctx, { commandId: CMD_A, unrestricted: true }),
       403,
       'risk acknowledgment',
     );
@@ -723,6 +739,7 @@ describe('executeApprovedCommand — unrestricted path', () => {
     const ctx = makeCtx({
       capabilities: fakeCapabilities(['process.spawn', 'process.termination']),
     });
+    reviewUnrestricted(ctx);
     const result = await executeApprovedCommand(ctx, {
       commandId: CMD_A,
       unrestricted: true,
@@ -1052,7 +1069,9 @@ describe('gate — remaining refusal + reconciliation paths', () => {
     seedPlan([{ id: CMD_A }]);
     seedGrant(CMD_A_DEF, 'unrestricted');
     const acknowledgment = 'I understand the risks';
-    const first = await executeApprovedCommand(makeCtx(), {
+    const ctx = makeCtx();
+    reviewUnrestricted(ctx);
+    const first = await executeApprovedCommand(ctx, {
       commandId: CMD_A,
       unrestricted: true,
       riskAcknowledgment: acknowledgment,

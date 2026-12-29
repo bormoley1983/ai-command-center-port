@@ -1804,6 +1804,7 @@ describe('executeRunCommand — the post-grant execution', () => {
       gateEffectiveAccess(ctx, 'unrestricted').policy,
       'owner',
       new Date('2026-12-07T12:00:00.000Z'),
+      projectId,
     );
     const result = await executeRunCommand(
       app,
@@ -1874,6 +1875,7 @@ describe('M2 access policy — production service path', () => {
       effective.policy,
       'reviewer-1',
       new Date('2026-12-07T12:00:00.000Z'),
+      projectId,
     );
     const result = await executeRunCommand(app, runId, CMD_A, {}, deps);
     expect(result.process.exitCode).toBe(0);

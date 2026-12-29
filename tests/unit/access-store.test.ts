@@ -182,6 +182,14 @@ describe('attempt-5 review identity', () => {
     recordExpansionReview(app, 5, loose, 'reviewer-2', now, digestAfter);
     expect(hasExpansionReview(app, 5, loose, digestAfter)).toBe(true);
   });
+  it('unbound events never satisfy a revision-checked gate', () => {
+    fresh();
+    setAccessPolicy(app, 'project-default', 1, tight, now);
+    const digest = policyRevisionDigest(app, 1, 5);
+    recordExpansionReview(app, 5, loose, 'reviewer-1', now); // no digest bound
+    expect(hasExpansionReview(app, 5, loose, digest)).toBe(false);
+    expect(hasExpansionReview(app, 5, loose)).toBe(true); // legacy unchecked caller
+  });
   it('loadAccessPolicyInput threads the current revision digest', () => {
     fresh();
     setAccessPolicy(app, 'project-default', 1, tight, now);

@@ -490,12 +490,11 @@ export function gateEffectiveAccess(
     revisionDigest: input?.revisionDigest,
     capabilities,
   });
-  // Legacy gate contexts carry no stored policy at all: unrestricted
-  // there is the operator's explicit launch choice (grant +
-  // acknowledgment), not a stored-default expansion.
-  if (input === undefined && mode === 'unrestricted') {
-    effective.requiresReview = false;
-  }
+  // No exemption for legacy contexts without stored policy:
+  // unrestricted still expands beyond the (synthetic) workspace
+  // default, so it requires a recorded review like any expansion.
+  // The grant / risk acknowledgment bind the command and mode, not
+  // the policy change.
   return effective;
 }
 

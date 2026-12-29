@@ -73,7 +73,6 @@ import {
   setTaskOverride,
 } from '../access/service.js';
 import type { AccessPolicy } from '../access/policy.js';
-import { policyRevisionDigest } from '../access/store.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
 import type { RoleCallDeps } from '../provider/client.js';
 import {
@@ -1866,7 +1865,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 request.body,
                 actor,
                 (opts.now ?? (() => new Date()))(),
-                policyRevisionDigest(db, run.projectId, runId),
+                run.projectId,
               ),
           },
           { now: opts.now },

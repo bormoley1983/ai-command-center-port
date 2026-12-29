@@ -51,6 +51,13 @@ const ceiling: OperatorCeiling = {
 };
 
 describe('gateEffectiveAccess', () => {
+  it('legacy unrestricted without stored policy still requires a recorded review', () => {
+    const e = gateEffectiveAccess(
+      { capabilities: report(all), containmentAdapter: adapter },
+      'unrestricted',
+    );
+    expect(e.requiresReview).toBe(true);
+  });
   it('tightening input to read-only is honored (no fixed workspace default)', () => {
     const e = gateEffectiveAccess(
       {

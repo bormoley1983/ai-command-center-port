@@ -260,11 +260,10 @@ export function hasExpansionReview(
   if (row?.kind !== 'review') {
     return false;
   }
-  // Unbound (pre-revision) events still count; events bound to a
-  // different revision than the current one never authorize.
-  return (
-    revisionDigest === undefined ||
-    row.policy_revision === null ||
-    row.policy_revision === revisionDigest
-  );
+  // When the caller knows the current revision, ONLY an event bound
+  // to exactly that revision authorizes — unbound (null) events from
+  // before revision binding must not satisfy a revision-checked gate.
+  // Callers without a digest (legacy, no stored policy) accept any
+  // latest review for the canonical policy.
+  return revisionDigest === undefined || row.policy_revision === revisionDigest;
 }
