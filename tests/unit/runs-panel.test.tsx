@@ -2186,6 +2186,7 @@ function reviewSurfaceFor(runId: number, version: number, digest: string): Revie
       checks: [],
       reviews: [],
       verifiedApproved: true,
+      snapshotOperationId: null,
     },
     proposals: [
       {

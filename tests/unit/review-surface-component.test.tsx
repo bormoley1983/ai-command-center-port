@@ -42,6 +42,7 @@ const surface: ReviewSurfaceData = {
       },
     ],
     verifiedApproved: true,
+    snapshotOperationId: null,
   },
   proposals: [
     {
@@ -114,6 +115,13 @@ vi.mock('../../src/client/runs-api.js', () => ({
   getApplicationSupport: vi
     .fn()
     .mockResolvedValue({ available: false, backendId: null, reason: 'disabled' }),
+  getOperationJournal: vi.fn().mockResolvedValue({
+    operationId: 'op-1',
+    status: 'completed',
+    paths: [{ relPath: 'a.txt', state: 'completed' }],
+    outcome: 'Changes verified',
+    gitState: 'dirty',
+  }),
 }));
 
 import { getReviewSurface } from '../../src/client/runs-api.js';
@@ -597,4 +605,40 @@ describe('ReviewSurface history entry with undefined optional fields', () => {
     expect(container.textContent).toContain('Review cycles: 0 of 0');
     expect(container.textContent).toContain('[info]');
   });
+});
+
+it('shows application journal evidence when the proposal has a snapshot operation', async () => {
+  const withJournal = {
+    ...surface,
+    latestProposal: { ...surface.latestProposal, snapshotOperationId: 'op-1' },
+  } as unknown as ReviewSurfaceData;
+  mocked.mockResolvedValue(withJournal);
+  await render();
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(container.querySelector('[data-testid="application-journal"]')?.textContent).toContain(
+    'Changes verified',
+  );
+  expect(container.querySelector('[data-testid="application-journal"]')?.textContent).toContain(
+    'a.txt: completed',
+  );
+  expect(container.querySelector('[data-testid="application-journal"]')?.textContent).toContain(
+    'Git state: dirty',
+  );
+});
+
+it('hides the journal panel when the journal request fails', async () => {
+  const { getOperationJournal } = await import('../../src/client/runs-api.js');
+  vi.mocked(getOperationJournal).mockRejectedValueOnce(new Error('no journal'));
+  const withJournal = {
+    ...surface,
+    latestProposal: { ...surface.latestProposal, snapshotOperationId: 'op-1' },
+  } as unknown as ReviewSurfaceData;
+  mocked.mockResolvedValue(withJournal);
+  await render();
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(container.querySelector('[data-testid="application-journal"]')).toBeNull();
 });

@@ -357,6 +357,29 @@ export function markOperationStarted(
 }
 
 /**
+ * Hold a completed operation for recovery: aggregate verification ran
+ * after the engine committed, and a mismatch must still become a
+ * durable, recoverable state rather than a completed journal.
+ */
+export function holdCompletedOperationForRecovery(
+  app: AppDatabase,
+  operationId: string,
+): OperationRecord {
+  return withWriteTransaction(app, () => {
+    const row = requireOperation(app, operationId);
+    if (row.status !== 'completed') {
+      throw invalidOperationError(
+        `operation ${operationId} is ${row.status}; only a completed operation can be held for recovery`,
+      );
+    }
+    app
+      .statement(`UPDATE operations SET status = 'recovery_required' WHERE id = ?`)
+      .run(operationId);
+    return toOperation(requireOperation(app, operationId));
+  });
+}
+
+/**
  * Mark the operation COMPLETED (started -> completed) with the output
  * and/or reconciliation status. Illegal transitions are typed 400s.
  */

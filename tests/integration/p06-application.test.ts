@@ -11,6 +11,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { execSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -19,7 +21,11 @@ import {
   storeProposedContent,
   type ContentStoreOptions,
 } from '../../src/server/workspace/content-store.js';
-import { checkpointOperationPath, recordApplyPlan } from '../../src/server/workspace/operations.js';
+import {
+  checkpointOperationPath,
+  getOperation,
+  recordApplyPlan,
+} from '../../src/server/workspace/operations.js';
 import { acquireReservation, releaseReservation } from '../../src/server/workspace/reservations.js';
 import { SafeApplyBackend } from '../../src/server/workspace/safe-apply-backend.js';
 import { applyOperation, type ApplyBackend } from '../../src/server/workspace/apply.js';
@@ -78,16 +84,35 @@ function seedAuthorizedOperation(digest = 'c'.repeat(64)): string {
   const proposalId = randomUUID();
   app
     .prepare(
-      `INSERT INTO proposals (id, run_id, project_id, plan_revision_id, status, base_digest, proposal_digest, created_at, updated_at) VALUES (?, ?, ?, ?, 'awaiting_acceptance', ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      `INSERT INTO proposals (id, run_id, project_id, plan_revision_id, status, base_digest, proposal_digest, created_at, updated_at) VALUES (?, ?, ?, ?, 'accepted', ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
     )
     .run(proposalId, runId, projectId, revId, 'd'.repeat(64), digest);
-  acquireReservation(app, { projectId, runId });
-  const id = randomUUID();
   app
     .prepare(
-      `INSERT INTO operations (id, kind, run_id, project_id, status, decision_id, proposal_digest, intent_at) VALUES (?, 'file_apply', ?, ?, 'intent', 'decision-1', ?, '2026-01-01T00:00:00.000Z')`,
+      `INSERT INTO proposal_operations (proposal_id, ordinal, operation_id, rel_path, base_identity, proposed_identity) VALUES (?, 0, ?, 'a.txt', NULL, NULL)`,
     )
-    .run(id, runId, projectId, digest);
+    .run(proposalId, randomUUID());
+  const reservation = acquireReservation(app, { projectId, runId });
+  const id = randomUUID();
+  const identity = JSON.stringify({
+    flow: 'F6',
+    kind: 'file_apply',
+    runId,
+    projectId,
+    proposalId,
+    proposalDigest: digest,
+    verifiedReviewId: 'review-1',
+    decisionId: 'decision-1',
+    planRevisionId: revId,
+    reservationId: reservation.id,
+    policy: 'f6-1-acceptance',
+    policyDigest: 'policy-fixture',
+  });
+  app
+    .prepare(
+      `INSERT INTO operations (id, kind, run_id, project_id, reservation_id, plan_revision_id, status, decision_id, proposal_digest, authorized_input_identity, intent_at) VALUES (?, 'file_apply', ?, ?, ?, ?, 'intent', 'decision-1', ?, ?, '2026-01-01T00:00:00.000Z')`,
+    )
+    .run(id, runId, projectId, reservation.id, revId, digest, identity);
   return id;
 }
 
@@ -636,7 +661,7 @@ describe('P06 remediation guards', () => {
       }),
     ).toThrow();
   });
-  it('promotes a pending postimage with journaled preimage evidence and restores it on recovery', () => {
+  it('holds a pending postimage with journaled preimage instead of restoring over it', () => {
     const staged = storeProposedContent(app, 'original\n', contentOptions());
     writeFileSync(join(workspaceRoot, 'a.txt'), 'applied\n');
     const op = seedOperation('started');
@@ -655,11 +680,157 @@ describe('P06 remediation guards', () => {
       preimageDigest: staged.digest,
       preimageMode: 0o100644,
     });
-    const result = recoverApplication(app, op, {
+    recoverApplication(app, op, {
       backend: new SafeApplyBackend(),
       contentOptions: contentOptions(),
     });
-    expect(result.paths).toEqual([{ relPath: 'a.txt', rollbackState: 'restored' }]);
-    expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('original\n');
+    // Unwitnessed write: bytes untouched, durable uncertain hold.
+    expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('applied\n');
+    expect(getOperationJournal(app, op).paths).toEqual([{ relPath: 'a.txt', state: 'uncertain' }]);
+  });
+
+  it('holds a pending delete whose target is absent instead of restoring it', () => {
+    const op = seedOperation('started');
+    seedPath(op, 'gone.txt');
+    recordApplyPlan(app, op, [{ relPath: 'gone.txt', operationType: 'delete', orderIndex: 0 }]);
+    recoverApplication(app, op, {
+      backend: new SafeApplyBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(existsSync(join(workspaceRoot, 'gone.txt'))).toBe(false);
+    expect(getOperationJournal(app, op).paths).toEqual([
+      { relPath: 'gone.txt', state: 'uncertain' },
+    ]);
+  });
+});
+
+describe('P06 authorization binding and final verification', () => {
+  it('refuses execution when the recorded reservation is released and replaced', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'orig\n');
+    const op = seedAuthorizedOperation();
+    seedPath(op, 'a.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('new\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const held = app
+      .prepare('SELECT reservation_id AS id FROM operations WHERE id = ?')
+      .get(op) as { id: number };
+    releaseReservation(app, held.id, 'revoked');
+    expect(() => verifyExecutionAuthorization(app, op)).toThrow(/recorded reservation/);
+    expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('orig\n');
+  });
+
+  it('holds a completed operation for recovery when final verification finds a mismatch', () => {
+    writeFileSync(join(workspaceRoot, 'a.txt'), 'orig\n');
+    writeFileSync(join(workspaceRoot, 'b.txt'), 'orig\n');
+    const op = seedAuthorizedOperation();
+    storeProposedContent(app, Buffer.from('new-a\n'), contentOptions());
+    storeProposedContent(app, Buffer.from('new-b\n'), contentOptions());
+    seedPath(op, 'a.txt');
+    seedPath(op, 'b.txt');
+    recordApplyPlan(app, op, [
+      {
+        relPath: 'a.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(Buffer.from('new-a\n')),
+        expectedMode: 0o100644,
+      },
+      {
+        relPath: 'b.txt',
+        operationType: 'edit',
+        orderIndex: 1,
+        expectedPostimageDigest: sha256(Buffer.from('new-b\n')),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const inner = new SafeApplyBackend();
+    let calls = 0;
+    const corrupting: ApplyBackend = {
+      id: inner.id,
+      writeFile: (input) => {
+        inner.writeFile(input);
+        calls += 1;
+        if (calls === 2) {
+          writeFileSync(join(input.rootDir, 'a.txt'), 'tampered\n');
+        }
+      },
+      removeFile: (input) => inner.removeFile(input),
+      moveFile: (input) => inner.moveFile(input),
+    };
+    let caught: unknown;
+    try {
+      executeApplication(app, op, { backend: corrupting, contentOptions: contentOptions() });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(getOperation(app, op).status).toBe('recovery_required');
+    expect(getOperationJournal(app, op).paths).toContainEqual({
+      relPath: 'a.txt',
+      state: 'uncertain',
+    });
+  });
+});
+
+describe('P06 journal Git state and binding edge cases', () => {
+  it('reports clean and dirty Git state from the live workspace', () => {
+    execSync('git init -q', { cwd: workspaceRoot });
+    execSync('git config user.email t@example.com && git config user.name t', {
+      cwd: workspaceRoot,
+    });
+    writeFileSync(join(workspaceRoot, 'tracked.txt'), 'v1\n');
+    execSync('git add . && git commit -qm init', { cwd: workspaceRoot });
+    expect(getOperationJournal(app, seedOperation()).gitState).toBe('clean');
+    writeFileSync(join(workspaceRoot, 'tracked.txt'), 'v2\n');
+    expect(getOperationJournal(app, seedOperation()).gitState).toBe('dirty');
+  });
+
+  it('verifies required absence after a delete executes', () => {
+    writeFileSync(join(workspaceRoot, 'gone.txt'), 'bye\n');
+    const op = seedAuthorizedOperation();
+    seedPath(op, 'gone.txt');
+    recordApplyPlan(app, op, [{ relPath: 'gone.txt', operationType: 'delete', orderIndex: 0 }]);
+    const result = executeApplication(app, op, {
+      backend: new SafeApplyBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.status).toBe('completed');
+    expect(existsSync(join(workspaceRoot, 'gone.txt'))).toBe(false);
+  });
+
+  it('refuses execution on malformed authorized-input identity or missing reservation', () => {
+    const planFor = (op: string) => {
+      seedPath(op, 'a.txt');
+      recordApplyPlan(app, op, [
+        {
+          relPath: 'a.txt',
+          operationType: 'edit',
+          orderIndex: 0,
+          expectedPostimageDigest: sha256(Buffer.from('new\n')),
+          expectedMode: 0o100644,
+        },
+      ]);
+    };
+    const malformed = seedAuthorizedOperation();
+    planFor(malformed);
+    app
+      .prepare('UPDATE operations SET authorized_input_identity = ? WHERE id = ?')
+      .run('{bad', malformed);
+    expect(() => verifyExecutionAuthorization(app, malformed)).toThrow(/authorized-input identity/);
+    const firstId = app
+      .prepare('SELECT reservation_id AS id FROM operations WHERE id = ?')
+      .get(malformed) as { id: number };
+    releaseReservation(app, firstId.id, 'fixture');
+    const orphan = seedAuthorizedOperation();
+    planFor(orphan);
+    app.prepare('UPDATE operations SET reservation_id = 99999 WHERE id = ?').run(orphan);
+    expect(() => verifyExecutionAuthorization(app, orphan)).toThrow(/reservation|authorized-input/);
   });
 });

@@ -437,6 +437,7 @@ export interface ReviewSurface {
       limitations: string | null;
     }>;
     verifiedApproved: boolean;
+    snapshotOperationId: string | null;
   } | null;
   proposals: Array<{
     id: string;
