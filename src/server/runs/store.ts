@@ -528,6 +528,21 @@ export function transitionRun(
     // terminal state (cap rejection, consent acceptance, cancellation,
     // failure). The resolution text records the terminal state.
     if (isTerminalRunState(input.to)) {
+      // P03: free the worker slot atomically on ANY terminal
+      // transition — reserved worker-step reservations settle and
+      // outstanding held/pending releases supersede, so cancellation
+      // (before or after Proceed, while awaiting approval) can never
+      // leak project capacity or leave an orphaned release.
+      app
+        .statement(
+          "UPDATE worker_step_reservations SET state = 'settled' WHERE run_id = ? AND state = 'reserved'",
+        )
+        .run(runId);
+      app
+        .statement(
+          "UPDATE execution_releases SET state = 'superseded' WHERE run_id = ? AND state IN ('held', 'pending')",
+        )
+        .run(runId);
       resolveOpenFlowIssues(app, runId, `run ${input.to}`, {
         actor: deps.actor,
         ...(deps.now === undefined ? {} : { now: deps.now }),
@@ -1123,6 +1138,9 @@ export interface RecordCommandApprovalInput {
    * with pre-v13 callers; NULL means "not revision-scoped".
    */
   targetPlanRevision?: number;
+  /** Originating worker-resume ledger key (migration v75), when
+   *  this approval was created by a resume-step prompt. */
+  resumeStepKey?: string;
 }
 
 /**
@@ -1164,8 +1182,8 @@ export function recordCommandApproval(
       .statement(
         `INSERT INTO command_approvals
            (run_id, command_id, status, display_json, requested_at, resolved_at,
-            target_plan_revision)
-         VALUES (?, ?, 'pending', ?, ?, NULL, ?)`,
+            target_plan_revision, resume_step_key)
+         VALUES (?, ?, 'pending', ?, ?, NULL, ?, ?)`,
       )
       .run(
         input.runId,
@@ -1173,6 +1191,7 @@ export function recordCommandApproval(
         JSON.stringify(input.display),
         now,
         input.targetPlanRevision ?? null,
+        input.resumeStepKey ?? null,
       );
     const row = app
       .statement<CommandApprovalRow>(`${COMMAND_APPROVAL_SELECT} WHERE id = ?`)

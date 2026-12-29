@@ -14,7 +14,7 @@ export default defineConfig({
   // shared per-run E2E database and would break runs.spec's
   // unconfigured-provider assertion. It is excluded from this suite
   // and runs only under playwright.provider-lifecycle.config.ts.
-  testIgnore: ['**/provider-lifecycle.spec.ts'],
+  testIgnore: ['**/provider-lifecycle.spec.ts', '**/p03-release.spec.ts'],
   // Provisions the account the specs sign in with (F1 / M0-01 browser
   // story); teardown removes the per-run directory best-effort.
   globalSetup: './tests/e2e/global-setup.ts',

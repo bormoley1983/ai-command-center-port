@@ -75,6 +75,9 @@ export interface CommandOrchestrationDeps {
   now?: () => Date;
   /** Server instance identity (ownership evidence). */
   serviceInstance?: string;
+  /** Originating worker-resume ledger key, recorded on the
+   *  approval row (migration v75). */
+  resumeStepKey?: string;
   /**
    * Injected capability report (tests, or a session-level cache). When
    * omitted, the platform probes run once per process and are cached.
@@ -84,6 +87,9 @@ export interface CommandOrchestrationDeps {
   containmentAdapter?: ContainmentAdapter;
   /** Injected suspended-start adapter (tests); default getSuspendedStartAdapter(). */
   suspendedStartAdapter?: SuspendedStartAdapter;
+  /** Re-checked inside the approval write transaction, after async
+   *  discovery: throws to refuse persisting a stale prompt. */
+  validateAuthority?: () => void;
 }
 
 export interface RunWorkspace {
@@ -275,7 +281,7 @@ export async function requestCommandApproval(
   app: AppDatabase,
   runId: number,
   commandId: string,
-  input: { expectedStateVersion: number },
+  input: { expectedStateVersion: number; resumeStepKey?: string },
   deps: CommandOrchestrationDeps,
 ): Promise<CommandApprovalRequest> {
   const ctx = await buildCommandGateContext(app, runId, deps);
@@ -286,6 +292,7 @@ export async function requestCommandApproval(
   // UI needs (Gap 2), and a stale/illegal transition leaves no record
   // behind (all-or-nothing).
   const run = withWriteTransaction(app, () => {
+    deps.validateAuthority?.();
     const transitioned = transitionRun(
       app,
       runId,
@@ -309,6 +316,7 @@ export async function requestCommandApproval(
         commandId,
         display,
         ...(current === undefined ? {} : { targetPlanRevision: current.revision }),
+        ...(input.resumeStepKey === undefined ? {} : { resumeStepKey: input.resumeStepKey }),
       },
       runDeps,
     );
@@ -410,7 +418,10 @@ export async function requestNextCommandApproval(
     app,
     runId,
     next.id,
-    { expectedStateVersion: run.stateVersion },
+    {
+      expectedStateVersion: run.stateVersion,
+      ...(deps.resumeStepKey === undefined ? {} : { resumeStepKey: deps.resumeStepKey }),
+    },
     deps,
   );
   return { requested: true, commandId: next.id, approval };

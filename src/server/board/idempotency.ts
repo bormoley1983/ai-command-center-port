@@ -94,6 +94,7 @@ interface LedgerRow {
 
 /** The async ledger row additionally reads created_at (staleness reaping). */
 interface AsyncLedgerRow {
+  resourceType: string;
   intentHash: string;
   result: string;
   createdAt: string;
@@ -230,11 +231,11 @@ export async function runIdempotentAsync<T>(
   const claim = withWriteTransaction(app, () => {
     const existing = app
       .statement<AsyncLedgerRow>(
-        'SELECT intent_hash AS intentHash, result, created_at AS createdAt FROM idempotency_keys WHERE key = ?',
+        'SELECT intent_hash AS intentHash, resource_type AS resourceType, result, created_at AS createdAt FROM idempotency_keys WHERE key = ?',
       )
       .get(key);
     if (existing !== undefined) {
-      if (existing.intentHash !== hash) {
+      if (existing.intentHash !== hash || existing.resourceType !== input.resourceType) {
         throw idempotencyConflictError();
       }
       if (existing.result !== PENDING_SENTINEL) {
@@ -254,8 +255,10 @@ export async function runIdempotentAsync<T>(
         throw idempotencyInProgressError();
       }
       app
-        .statement('DELETE FROM idempotency_keys WHERE key = ? AND result = ?')
-        .run(key, PENDING_SENTINEL);
+        .statement(
+          'DELETE FROM idempotency_keys WHERE key = ? AND result = ? AND intent_hash = ? AND resource_type = ?',
+        )
+        .run(key, PENDING_SENTINEL, hash, input.resourceType);
       // fall through: claim fresh below
     }
     app
@@ -285,8 +288,10 @@ export async function runIdempotentAsync<T>(
     // the same key + intent may apply.
     withWriteTransaction(app, () => {
       app
-        .statement('DELETE FROM idempotency_keys WHERE key = ? AND result = ?')
-        .run(key, PENDING_SENTINEL);
+        .statement(
+          'DELETE FROM idempotency_keys WHERE key = ? AND result = ? AND intent_hash = ? AND resource_type = ?',
+        )
+        .run(key, PENDING_SENTINEL, hash, input.resourceType);
     });
     throw error;
   }
@@ -294,8 +299,10 @@ export async function runIdempotentAsync<T>(
   // Phase 3: the placeholder becomes the stored result.
   withWriteTransaction(app, () => {
     app
-      .statement('UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = ?')
-      .run(JSON.stringify(result), key, PENDING_SENTINEL);
+      .statement(
+        'UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = ? AND intent_hash = ? AND resource_type = ?',
+      )
+      .run(JSON.stringify(result), key, PENDING_SENTINEL, hash, input.resourceType);
   });
   return { result, duplicate: false };
 }

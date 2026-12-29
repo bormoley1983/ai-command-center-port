@@ -223,6 +223,18 @@ export function deleteProjectRetentionHistory(
       `DELETE FROM plan_revisions WHERE run_id IN (${ids}) AND ${preservedPlanRevisionNotExists(unresolvedSched)}`,
       [...eligible, ...UNRESOLVED_SCHEDULE_STATUSES, ...UNRESOLVED_SCHEDULE_STATUSES],
     );
+    // Release children FK-reference runs (restrictive): reservations
+    // before releases, before the run rows.
+    runDelete(
+      'worker_step_reservations',
+      `DELETE FROM worker_step_reservations WHERE run_id IN (${ids}) AND state <> 'reserved'`,
+      eligible,
+    );
+    runDelete(
+      'execution_releases',
+      `DELETE FROM execution_releases WHERE run_id IN (${ids}) AND state NOT IN ('held', 'pending') AND NOT EXISTS (SELECT 1 FROM worker_step_reservations w WHERE w.release_id = execution_releases.id AND w.state = 'reserved')`,
+      eligible,
+    );
     // run rows: exactly the scope's deletable runs (protected runs keep
     // their row — preserved records FK-reference them).
     runDelete(

@@ -165,6 +165,14 @@ export interface RunDetail {
    * only (no scope escalation). Omitted otherwise.
    */
   fixCycle?: FixCycleContext;
+  nextAction?: {
+    kind: string;
+    releaseId?: number;
+    expectedRunVersion?: number;
+    state?: string;
+    stepId?: string;
+    expectedApprovalCount?: number;
+  };
 }
 
 // --- F5-2 cycle-cap options + fix-cycle delivery ----------------------------
@@ -341,6 +349,67 @@ async function mutate<T>(url: string, key: string, body: unknown): Promise<T> {
 
 export function listRuns(cardId: number): Promise<{ runs: RunRecord[] }> {
   return request(`/api/v1/runs?cardId=${String(cardId)}`, { method: 'GET' });
+}
+
+export function proceedRun(
+  runId: number,
+  releaseId: number,
+  expectedRunVersion: number,
+): Promise<{ ok: boolean; data: { run: RunRecord; duplicate: boolean }; duplicate: boolean }> {
+  return mutate(
+    `/api/v1/runs/${String(runId)}/proceed`,
+    `proceed-${String(runId)}-${String(releaseId)}-${String(expectedRunVersion)}`,
+    { releaseId, expectedRunVersion },
+  );
+}
+
+/**
+ * First worker step after Proceed: request approval for the next
+ * unresolved command in the approved plan (POST worker/commands/
+ * approval). The deterministic idempotency key binds the step to the
+ * release that authorized it, so duplicate Proceed/refresh retries
+ * replay the same ledger entry instead of invoking the worker twice.
+ * Never called before Proceed — no worker progress before release.
+ */
+export async function requestWorkerStep(
+  runId: number,
+  releaseId: number,
+): Promise<{ ok: boolean; duplicate: boolean }> {
+  const approval = await mutate<{ ok: boolean; duplicate: boolean; requested?: boolean }>(
+    `/api/v1/runs/${String(runId)}/worker/commands/approval`,
+    `worker-step-${String(runId)}-${String(releaseId)}`,
+    {},
+  );
+  // Command-free path: when no command approval is pending, the
+  // eligible service-owned step is assembling the proposal from the
+  // frozen approved plan (executing -> reviewing). Deterministic
+  // release-bound key makes duplicate retries replay, not re-invoke.
+  if (approval.requested === false) {
+    // No fabricated analysisResult: the server owns the empty-patch
+    // gate; an analysis-only run surfaces its error honestly.
+    return mutate(
+      `/api/v1/runs/${String(runId)}/worker/proposal`,
+      `worker-proposal-${String(runId)}-${String(releaseId)}`,
+      {},
+    );
+  }
+  return approval;
+}
+
+/** Progression-aware resume via the server-owned resume-step endpoint.
+ * Passes the server-issued stepId/expectedApprovalCount from
+ * nextAction so a delayed retry is replayed, not advanced. */
+export async function resumeWorkerStep(
+  runId: number,
+  releaseId: number,
+  stepId?: string,
+  expectedApprovalCount?: number,
+): Promise<{ ok: boolean; duplicate: boolean }> {
+  return mutate(
+    `/api/v1/runs/${String(runId)}/worker/resume-step`,
+    `worker-resume-${String(runId)}-${String(releaseId)}-${String(expectedApprovalCount ?? 0)}`,
+    { releaseId, stepId, approvalCount: expectedApprovalCount },
+  );
 }
 
 export function getRun(runId: number): Promise<RunDetail> {
