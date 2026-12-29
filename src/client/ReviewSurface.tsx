@@ -11,6 +11,7 @@ import { getReviewSurface, type ReviewSurface as ReviewSurfaceData } from './run
 export interface ReviewSurfaceProps {
   runId: number;
   pinnedVersion: number;
+  onRefreshPin?: () => Promise<void>;
   busy: boolean;
   onAcceptAnalysis: (proposalDigest: string) => Promise<void>;
   onRejectProposal: (proposalDigest: string) => Promise<void>;
@@ -42,6 +43,7 @@ interface ProposalView {
 export function ReviewSurface({
   runId,
   pinnedVersion,
+  onRefreshPin,
   busy,
   onAcceptAnalysis,
   onRejectProposal,
@@ -116,10 +118,15 @@ export function ReviewSurface({
     selected !== null && latestProposal !== null && selected.id === latestProposal.id;
   const actions = surface?.eligibleActions ?? [];
 
+  const pinRef = useRef(pinnedVersion);
+  pinRef.current = pinnedVersion;
   const mutateThenReload = useCallback(
     async (fn: () => Promise<void>): Promise<void> => {
+      const pinAtStart = pinRef.current;
       await fn();
-      await load();
+      if (pinRef.current === pinAtStart) {
+        await load();
+      }
     },
     [load],
   );
@@ -140,9 +147,18 @@ export function ReviewSurface({
       {stale !== null && (
         <p role="alert" data-testid="review-stale">
           {stale.reason}{' '}
-          <a href={stale.readLink} data-testid="review-read-link">
-            Read current revision
-          </a>
+          <button
+            type="button"
+            data-testid="review-refresh-current"
+            onClick={() =>
+              void (async (): Promise<void> => {
+                if (onRefreshPin !== undefined) await onRefreshPin();
+                await load();
+              })()
+            }
+          >
+            Refresh current revision
+          </button>
         </p>
       )}
       {surface !== null && (

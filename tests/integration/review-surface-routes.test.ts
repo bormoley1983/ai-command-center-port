@@ -109,4 +109,21 @@ describe('P04 review surface route', () => {
     });
     await server.close();
   });
+
+  it('invalid expectedStateVersion and missing run are rejected', async () => {
+    const { server, headers } = await build();
+    const bad = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/1/review?expectedStateVersion=abc',
+      headers: headers(),
+    });
+    expect(bad.statusCode).toBe(400);
+    const missing = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/999/review',
+      headers: headers(),
+    });
+    expect(missing.statusCode).toBe(404);
+    await server.close();
+  });
 });

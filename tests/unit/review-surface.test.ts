@@ -100,7 +100,7 @@ describe('P04 review surface', () => {
     expect(buildReviewSurface(seed('awaiting_acceptance'), 1)!.receipts.decisions).toEqual([]);
   });
 
-  it('cycle-cap pause advertises cycle actions with verified changes_requested', () => {
+  it('cycle-cap pause without a verified changes_requested invocation omits accept-unresolved', () => {
     const app = seed('paused', 7, 4);
     app.statement("UPDATE runs SET resume_state = 'awaiting_plan_approval' WHERE id = 1").run();
     app.statement("UPDATE proposals SET status = 'changes_requested' WHERE id = 'p1'").run();
@@ -110,11 +110,8 @@ describe('P04 review surface', () => {
       )
       .run(NOW, JSON.stringify({ proposalId: 'p1', reviewId: 1, pausedAtVersion: 7, consumed: 4 }));
     const s = buildReviewSurface(app, 1)!;
-    expect(s.eligibleActions).toEqual([
-      'cycle-continue',
-      'cycle-reject',
-      'cycle-accept-unresolved',
-    ]);
+    // Unverified review row: the consent gate refuses accept-unresolved.
+    expect(s.eligibleActions).toEqual(['cycle-continue', 'cycle-reject']);
     app.close();
   });
 

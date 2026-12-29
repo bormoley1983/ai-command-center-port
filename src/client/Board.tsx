@@ -793,7 +793,15 @@ export function Board(): JSX.Element {
         await refreshCurrentView();
         setMutation(IDLE_MUTATION);
       } catch (error) {
-        setMutation({ busy: false, error: toErrorInfo(error), pending: { key, label, run } });
+        const stale =
+          error instanceof BoardApiError &&
+          error.status === 409 &&
+          (error.code === 'stale_version' || /stale|expected.*version/i.test(error.message));
+        setMutation({
+          busy: false,
+          error: toErrorInfo(error),
+          ...(stale ? { pending: null } : { pending: { key, label, run } }),
+        });
       }
     },
     [refreshCurrentView],

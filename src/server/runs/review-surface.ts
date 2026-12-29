@@ -191,7 +191,7 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
         actions.push('cycle-reject');
         if (
           cap.proposal !== undefined &&
-          findVerifiedChangesRequestedReview(app, cap.proposal.id) !== undefined
+          findVerifiedChangesRequestedReview(app, cap.proposal.id) !== null
         ) {
           actions.push('cycle-accept-unresolved');
         }

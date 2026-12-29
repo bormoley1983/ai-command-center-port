@@ -131,9 +131,14 @@ async function render(
         runId: 1,
         pinnedVersion: 7,
         busy: false,
-        onAcceptAnalysis: (callbacks.onAcceptAnalysis ?? vi.fn().mockResolvedValue(undefined)) as (digest: string) => Promise<void>,
-        onRejectProposal: (callbacks.onRejectProposal ?? vi.fn().mockResolvedValue(undefined)) as (digest: string) => Promise<void>,
-        onRerunReview: (callbacks.onRerunReview ?? vi.fn().mockResolvedValue(undefined)) as () => Promise<void>,
+        onAcceptAnalysis: (callbacks.onAcceptAnalysis ?? vi.fn().mockResolvedValue(undefined)) as (
+          digest: string,
+        ) => Promise<void>,
+        onRejectProposal: (callbacks.onRejectProposal ?? vi.fn().mockResolvedValue(undefined)) as (
+          digest: string,
+        ) => Promise<void>,
+        onRerunReview: (callbacks.onRerunReview ??
+          vi.fn().mockResolvedValue(undefined)) as () => Promise<void>,
       }),
     );
   });
@@ -253,9 +258,7 @@ describe('ReviewSurface', () => {
     expect(container.querySelector('[data-testid="review-stale"]')?.textContent).toContain(
       'modified since',
     );
-    expect(container.querySelector('[data-testid="review-read-link"]')?.getAttribute('href')).toBe(
-      '/api/v1/runs/1/review',
-    );
+    expect(container.querySelector('[data-testid="review-refresh-current"]')).not.toBeNull();
     expect(document.activeElement).toBe(container.querySelector('[data-testid="review-heading"]'));
   });
 });
