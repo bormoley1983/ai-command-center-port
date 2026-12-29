@@ -35,6 +35,8 @@ import {
   findVerifiedChangesRequestedReview,
 } from '../review/invocations.js';
 import { getCycleCapOptions } from '../review/cycle-decisions.js';
+import { getPendingRetrySchedule } from '../review/retry-schedule.js';
+import { getOpenFlowIssue } from '../review/flow-issues.js';
 
 export type ReviewEligibleAction =
   | 'approve-plan'
@@ -86,6 +88,14 @@ export interface ReviewSurface {
   openQuestions: ReturnType<typeof listQuestions>;
   cycle: { consumed: number; effectiveBudget: number; exhausted: boolean };
   reviewerAvailable: boolean;
+  /** Reviewer liveness from actual invocation/retry/outage records (D1c outage). */
+  reviewerStatus: {
+    state: 'available' | 'active' | 'scheduled_retry' | 'outage';
+    attemptNumber: number | null;
+    nextAttemptAt: number | null;
+    failureCode: string | null;
+    outageReason: string | null;
+  };
   /** Exact checks, route (state) and decision receipts for this run. */
   receipts: { decisions: ReturnType<typeof listDecisions>; checks: ProposalCheckRecord[] };
   eligibleActions: ReviewEligibleAction[];
@@ -159,7 +169,25 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
   const consumed = runCycleCount(app, runId);
   const effectiveBudget = runEffectiveCycleBudget(app, runId);
   const exhausted = consumed >= effectiveBudget;
-  const reviewerAvailable = getNonTerminalReviewerInvocation(app, runId) === undefined;
+  const activeReviewer = getNonTerminalReviewerInvocation(app, runId);
+  const pendingRetry = getPendingRetrySchedule(app, runId, 'reviewer');
+  const outage = getOpenFlowIssue(app, runId, 'reviewer_outage');
+  const reviewerAvailable =
+    activeReviewer === undefined && pendingRetry === undefined && outage === undefined;
+  const reviewerStatus: ReviewSurface['reviewerStatus'] = {
+    state:
+      activeReviewer !== undefined
+        ? 'active'
+        : pendingRetry !== undefined
+          ? 'scheduled_retry'
+          : outage !== undefined
+            ? 'outage'
+            : 'available',
+    attemptNumber: pendingRetry?.attemptNumber ?? null,
+    nextAttemptAt: pendingRetry?.nextAttemptAt ?? null,
+    failureCode: pendingRetry?.failureCode ?? null,
+    outageReason: outage?.reason ?? null,
+  };
   const actions: ReviewEligibleAction[] = [];
   switch (run.state) {
     case 'awaiting_plan_approval':
@@ -215,6 +243,7 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
     openQuestions: listQuestions(app, runId),
     cycle: { consumed, effectiveBudget, exhausted },
     reviewerAvailable,
+    reviewerStatus,
     receipts: { decisions: listDecisions(app, runId), checks },
     eligibleActions: actions,
     readLink: reviewReadLink(runId),

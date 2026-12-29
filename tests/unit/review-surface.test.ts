@@ -67,6 +67,29 @@ describe('P04 review surface', () => {
     app.close();
   });
 
+  it('reports scheduled reviewer retry instead of available', () => {
+    const app = seed('reviewing');
+    app
+      .statement(
+        `INSERT INTO reviewer_retry_schedule
+           (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number,
+            phase, route_alias, route_model, route_classification, operator_confirmed_local,
+            settings_revision, next_attempt_at, status, failure_code, created_at, updated_at)
+         VALUES (1, 'p1', 'digest-1', 2, 'reviewer', 2, 'retry', 'a', 'm', 'cloud', 0,
+                 1, 9000, 'scheduled', 'timeout', ?, ?)`,
+      )
+      .run(NOW, NOW);
+    const s = buildReviewSurface(app, 1)!;
+    expect(s.reviewerAvailable).toBe(false);
+    expect(s.reviewerStatus).toMatchObject({
+      state: 'scheduled_retry',
+      attemptNumber: 2,
+      nextAttemptAt: 9000,
+      failureCode: 'timeout',
+    });
+    expect(s.eligibleActions).not.toContain('rerun-review');
+  });
+
   it('offers rerun-review only while reviewer available and cycle not exhausted', () => {
     const ok = buildReviewSurface(seed('reviewing'), 1)!;
     expect(ok.eligibleActions).toContain('rerun-review');

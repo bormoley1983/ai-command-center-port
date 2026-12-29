@@ -95,6 +95,13 @@ const surface: ReviewSurfaceData = {
   openQuestions: [],
   cycle: { consumed: 1, effectiveBudget: 4, exhausted: false },
   reviewerAvailable: true,
+  reviewerStatus: {
+    state: 'available',
+    attemptNumber: null,
+    nextAttemptAt: null,
+    failureCode: null,
+    outageReason: null,
+  },
   receipts: { decisions: [], checks: [] },
   eligibleActions: ['accept-analysis', 'reject-proposal', 'rerun-review'],
   readLink: '/api/v1/runs/1/review',

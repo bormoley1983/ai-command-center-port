@@ -232,7 +232,27 @@ export function ReviewSurface({
                 Review cycles: {String(surface.cycle?.consumed ?? 0)} of{' '}
                 {String(surface.cycle?.effectiveBudget ?? 0)}
                 {surface.cycle?.exhausted === true ? ' — limit reached' : ''}
-                {surface.reviewerAvailable ? '' : ' — reviewer unavailable'}
+                {surface.reviewerStatus?.state === 'scheduled_retry' &&
+                  surface.reviewerStatus.attemptNumber !== null && (
+                    <span data-testid="review-reviewer-status">
+                      {' '}
+                      — reviewer retry attempt {String(surface.reviewerStatus.attemptNumber)}{' '}
+                      scheduled (next:{' '}
+                      {new Date(surface.reviewerStatus.nextAttemptAt ?? 0).toISOString()})
+                    </span>
+                  )}
+                {surface.reviewerStatus?.state === 'outage' && (
+                  <span data-testid="review-reviewer-status">
+                    {' '}
+                    — reviewer outage
+                    {surface.reviewerStatus.outageReason
+                      ? `: ${surface.reviewerStatus.outageReason}`
+                      : ''}
+                  </span>
+                )}
+                {surface.reviewerStatus?.state === 'active' && (
+                  <span data-testid="review-reviewer-status"> — reviewer active</span>
+                )}
               </p>
               {viewingCurrent && actions.includes('accept-analysis') && latestProposal !== null && (
                 <label>

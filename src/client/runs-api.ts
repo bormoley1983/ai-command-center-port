@@ -463,6 +463,13 @@ export interface ReviewSurface {
   openQuestions: RunQuestionRecord[];
   cycle: { consumed: number; effectiveBudget: number; exhausted: boolean };
   reviewerAvailable: boolean;
+  reviewerStatus: {
+    state: 'available' | 'active' | 'scheduled_retry' | 'outage';
+    attemptNumber: number | null;
+    nextAttemptAt: number | null;
+    failureCode: string | null;
+    outageReason: string | null;
+  };
   receipts: { decisions: RunDecisionRecord[]; checks: CycleCheckRecord[] };
   eligibleActions: string[];
   readLink: string;

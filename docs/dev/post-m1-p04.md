@@ -59,3 +59,16 @@ browser journey remains an open gate.
   absent). The stale-refusal, draft-preservation, confirmation-clear and
   refocus semantics are covered by the component and route tests; the
   browser job remains an operator/CI gate.
+
+## Remediation notes (attempt-2, HEAD after c579a3d)
+
+- Reviewer status now derives from actual records: active invocation,
+  pending reviewer retry schedule (`getPendingRetrySchedule`) and open
+  `reviewer_outage` flow issue (`getOpenFlowIssue`); the UI shows retry
+  attempt/next time/failure code or outage reason instead of a bare
+  unavailable flag.
+- Board stale-decision classification (`isStaleDecisionError`) applies to
+  both submit and retry paths; a transient failure followed by a
+  digest-conflict 409 clears the pending retry.
+- Remaining gate: two-tab Playwright journey requires browser-enabled CI
+  (no Playwright browsers installed here).
