@@ -37,6 +37,7 @@ import type {
   ResolvedCommandDisplay,
   RunDetail,
   RunQuestionRecord,
+  ReviewSurface as ReviewSurfaceData,
   RunRecord,
 } from '../../src/client/runs-api.js';
 import type {
@@ -199,6 +200,7 @@ interface RouterState {
   deferDecisionFor?: number;
   /** F5-2: per-run cycle-cap options (GET cycle-cap responses). */
   cycleCapByRun?: Record<number, CycleCapOptions>;
+  reviewSurfaceByRun?: Record<number, ReviewSurfaceData>;
 }
 
 let state: RouterState;
@@ -283,6 +285,36 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       return ok({ run: created, duplicate: false }, 201);
     }
 
+    // P04 review surface (GET /api/v1/runs/:id/review?expectedStateVersion=N).
+    const reviewMatch = url.match(
+      /^\/api\/v1\/runs\/(\d+)\/review(?:\?expectedStateVersion=(\d+))?$/,
+    );
+    if (reviewMatch !== null) {
+      const surface = state.reviewSurfaceByRun?.[Number(reviewMatch[1])];
+      if (surface === undefined) {
+        return envelope(404, { code: 'not_found', message: 'no review surface' });
+      }
+      if (reviewMatch[2] !== undefined && Number(reviewMatch[2]) !== surface.stateVersion) {
+        return ok(
+          {
+            error: 'stale_version',
+            reason: 'Run was modified since it was read',
+            readLink: `/api/v1/runs/${reviewMatch[1]}/review`,
+          },
+          409,
+        );
+      }
+      return ok(surface);
+    }
+    if (url.match(/^\/api\/v1\/runs\/\d+\/review$/) !== null && init?.method === 'POST') {
+      return ok({ dispatched: true });
+    }
+    // Acceptance (POST /api/v1/runs/:id/acceptance).
+    const acceptanceMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/acceptance$/);
+    if (acceptanceMatch !== null && init?.method === 'POST') {
+      const updated = bumpRun(Number(acceptanceMatch[1]), { state: 'accepted' });
+      return ok({ run: updated });
+    }
     // Run detail (GET /api/v1/runs/:id).
     const detailMatch = url.match(/^\/api\/v1\/runs\/(\d+)$/);
     if (detailMatch !== null) {
@@ -785,6 +817,22 @@ describe('runs panel — list + creation', () => {
 
   it('displays a failed detail load while keeping the run list available', async () => {
     seedRun(10, run({ id: 50 }));
+    state.eventPages = [
+      {
+        events: [
+          {
+            seq: 1,
+            eventId: 'evt-p04b',
+            type: 'run.transitioned',
+            version: 1,
+            occurredAt: '2026-06-01T12:00:00.000Z',
+            actor: 'owner',
+            payload: { runId: 50 },
+          },
+        ],
+        nextCursor: 1,
+      },
+    ];
     state.failures = { '/api/v1/runs/50': 500 };
     await openCard(10);
 
@@ -2120,5 +2168,169 @@ describe('runs-api wrappers (direct — endpoints without a panel control yet)',
     const headers = call.init?.headers as Record<string, string>;
     expect(headers['idempotency-key']).toBe('cyc-key-1');
     expect(headers['x-csrf-token']).toBeDefined();
+  });
+});
+
+function reviewSurfaceFor(runId: number, version: number, digest: string): ReviewSurfaceData {
+  return {
+    runId,
+    state: 'awaiting_acceptance',
+    stateVersion: version,
+    revisions: [{ revision: 1, frozen: true, superseded: false, goal: 'g' }],
+    latestProposal: {
+      id: `p-${digest}`,
+      status: 'proposed',
+      proposalDigest: digest,
+      analysisOnly: true,
+      operations: [],
+      checks: [],
+      reviews: [],
+      verifiedApproved: true,
+    },
+    proposals: [
+      {
+        id: `p-${digest}`,
+        status: 'proposed',
+        proposalDigest: digest,
+        analysisResult: 'analysis',
+        analysisOnly: true,
+        operations: [],
+        checks: [],
+        reviews: [],
+      },
+    ],
+    openQuestions: [],
+    cycle: { consumed: 1, effectiveBudget: 4, exhausted: false },
+    reviewerAvailable: true,
+    reviewerStatus: {
+      state: 'available',
+      attemptNumber: null,
+      nextAttemptAt: null,
+      failureCode: null,
+      outageReason: null,
+      priorFailures: [],
+      authorizedAlternatives: [],
+    },
+    receipts: { decisions: [], checks: [] },
+    eligibleActions: ['accept-analysis', 'reject-proposal'],
+    readLink: `/api/v1/runs/${String(runId)}/review`,
+  };
+}
+
+describe('runs panel � P04 parent refresh (two-tab stale)', () => {
+  it('refresh through the parent reads only B, clears consent, then accepts B via parent handler', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_acceptance', stateVersion: 7 }));
+    state.reviewSurfaceByRun = { 50: reviewSurfaceFor(50, 7, 'digest-A') };
+    await openCard(10);
+    await settle();
+    expect(text('review-digest')).toContain('digest-A');
+    setCheckbox('review-accept-confirm');
+    expect((byTestId('review-accept-analysis') as HTMLButtonElement).disabled).toBe(false);
+    // Second tab replaces proposal: run version and surface move to B.
+    state.reviewSurfaceByRun = { 50: reviewSurfaceFor(50, 8, 'digest-B') };
+    bumpRun(50, {});
+    state.eventPages = [
+      {
+        events: [
+          {
+            seq: 1,
+            eventId: 'evt-p04',
+            type: 'run.transitioned',
+            version: 1,
+            occurredAt: '2026-06-01T12:00:00.000Z',
+            actor: 'owner',
+            payload: { runId: 50 },
+          },
+        ],
+        nextCursor: 1,
+      },
+    ];
+    const before = calls.length;
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await settle(10);
+    const reviewCalls = calls.slice(before).filter((c) => c.url.includes('/review'));
+    expect(reviewCalls.length).toBeGreaterThan(0);
+    expect(reviewCalls.every((c) => c.url.includes('expectedStateVersion=8'))).toBe(true);
+    expect(text('review-digest')).toContain('digest-B');
+    expect((byTestId('review-accept-confirm') as HTMLInputElement).checked).toBe(false);
+    expect((byTestId('review-accept-analysis') as HTMLButtonElement).disabled).toBe(true);
+    // Parent decision handler accepts the fresh B digest.
+    setCheckbox('review-accept-confirm');
+    click('review-accept-analysis');
+    await settle(10);
+    expect(
+      calls.some((c) => c.url === '/api/v1/runs/50/acceptance' && c.init?.method === 'POST'),
+    ).toBe(true);
+    expect(text('run-state-50')).toContain('Accepted');
+  });
+
+  it('detail refresh failure keeps the current surface and does not fetch B', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_acceptance', stateVersion: 7 }));
+    state.reviewSurfaceByRun = { 50: reviewSurfaceFor(50, 7, 'digest-A') };
+    await openCard(10);
+    await settle();
+    state.reviewSurfaceByRun = { 50: reviewSurfaceFor(50, 8, 'digest-B') };
+    bumpRun(50, {});
+    state.eventPages = [
+      {
+        events: [
+          {
+            seq: 1,
+            eventId: 'evt-p04b',
+            type: 'run.transitioned',
+            version: 1,
+            occurredAt: '2026-06-01T12:00:00.000Z',
+            actor: 'owner',
+            payload: { runId: 50 },
+          },
+        ],
+        nextCursor: 1,
+      },
+    ];
+    state.failures = { '/api/v1/runs/50': 500 };
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await settle(10);
+    expect(calls.filter((c) => c.url.includes('expectedStateVersion=8'))).toHaveLength(0);
+    expect(text('review-digest')).toContain('digest-A');
+  });
+});
+
+describe('runs panel � P04 parent decision handlers', () => {
+  it('reject and rerun through the parent handlers bind the displayed digest', async () => {
+    seedRun(10, run({ id: 50, state: 'reviewing', stateVersion: 7 }));
+    state.reviewSurfaceByRun = {
+      50: {
+        ...reviewSurfaceFor(50, 7, 'digest-A'),
+        eligibleActions: ['reject-proposal', 'rerun-review'],
+      },
+    };
+    await openCard(10);
+    await settle();
+    click('review-rerun');
+    await settle(10);
+    expect(calls.some((c) => c.url === '/api/v1/runs/50/review' && c.init?.method === 'POST')).toBe(
+      true,
+    );
+    click('review-reject-proposal');
+    await settle(10);
+    const decisionCall = calls.find(
+      (c) => c.url === '/api/v1/runs/50/decisions' && c.init?.method === 'POST',
+    );
+    expect(decisionCall).toBeTruthy();
+    expect(JSON.parse(String(decisionCall?.init?.body))).toMatchObject({
+      kind: 'acceptance',
+      decision: 'reject',
+      targetDigest: 'digest-A',
+    });
   });
 });

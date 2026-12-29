@@ -173,6 +173,7 @@ async function readError(response: Response): Promise<BoardApiError> {
     body.message ?? `API returned ${response.status}`,
     body.correlationId,
     body.retryable ?? false,
+    body as unknown,
   );
 }
 

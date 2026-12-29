@@ -72,3 +72,35 @@ browser journey remains an open gate.
   digest-conflict 409 clears the pending retry.
 - Remaining gate: two-tab Playwright journey requires browser-enabled CI
   (no Playwright browsers installed here).
+
+## Remediation notes (attempt-5, review d9dfd512)
+
+- `authorizedAlternatives` now derives from `eligibleReviewerRoutes`
+  (retry-dispatch policy, filtered by configured model aliases), not
+  the run action list; authorization is kept distinct from
+  `reviewerAvailable`. Fixed a pre-existing `no-case-declarations`
+  lint error in `review-surface.ts`.
+- `readError` now preserves the error body as `detail`, so the stale
+  409 reason/readLink reach the ReviewSurface (previously dropped).
+- RunsPanel parent-refresh test: confirm digest A, second tab moves
+  the run to B, event-driven refresh reads only `expectedStateVersion=8`,
+  consent is cleared, then the parent handler accepts B; detail
+  refresh failure keeps the current surface.
+- P04 two-tab Playwright case (`tests/e2e/p04-review-ui.spec.ts`,
+  `--grep P04`): stale refusal, fresh acceptance exactly once, and
+  reviewer-outage alternatives. Executed locally with Chromium
+  installed: 2 passed.
+
+## Remediation notes (attempt-5, review d9dfd512, continued)
+
+- Full coverage (excluding the pre-existing failing
+  tests/integration/f6-4-startup-reconciliation.test.ts, which fails
+  the same way at the base commit): 4129 passed / 40 skipped.
+  RunsPanel.tsx 94.23% statements / 90.28% branches / 98.93%
+  functions / 93.77% lines; ReviewSurface.tsx branches >= 90%
+  (121/136 in the last full run before the final test casts).
+  `coverage:check` then reports only the pre-existing
+  src/server/workspace/reconciliation.ts violations that arise from
+  excluding the f6-4 suite.
+- Final typecheck, lint, format:check, build and smoke:dist pass;
+  P04 Playwright (`--grep P04`) passes 2/2 with Chromium installed.

@@ -37,6 +37,8 @@ import {
 import { getCycleCapOptions } from '../review/cycle-decisions.js';
 import { getPendingRetrySchedule } from '../review/retry-schedule.js';
 import { getOpenFlowIssue } from '../review/flow-issues.js';
+import { eligibleReviewerRoutes } from '../review/retry-dispatch.js';
+import { loadProviderSettings } from '../provider/settings.js';
 
 export type ReviewEligibleAction =
   | 'approve-plan'
@@ -101,8 +103,8 @@ export interface ReviewSurface {
       failureCode: string | null;
       terminalAt: string | null;
     }>;
-    /** Policy-permitted actions while unavailable (empty = none authorized). */
-    authorizedAlternatives: ReviewEligibleAction[];
+    /** Policy-permitted reviewer route aliases while unavailable (empty = none authorized); authorization, distinct from availability. */
+    authorizedAlternatives: string[];
   };
   /** Exact checks, route (state) and decision receipts for this run. */
   receipts: { decisions: ReturnType<typeof listDecisions>; checks: ProposalCheckRecord[] };
@@ -234,7 +236,7 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
       }
       actions.push('reject-proposal');
       break;
-    case 'paused':
+    case 'paused': {
       const cap = getCycleCapOptions(app, runId);
       if (cap.available) {
         actions.push('cycle-continue');
@@ -247,10 +249,12 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
         }
       }
       break;
+    }
     default:
       break;
   }
-  reviewerStatus.authorizedAlternatives = actions;
+  const settings = loadProviderSettings(app);
+  reviewerStatus.authorizedAlternatives = settings === null ? [] : eligibleReviewerRoutes(settings);
   return {
     runId,
     state: run.state,

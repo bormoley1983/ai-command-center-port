@@ -3,6 +3,8 @@ import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { buildReviewSurface, staleReviewResponse } from '../../src/server/runs/review-surface.js';
+import { ensureOpenFlowIssue } from '../../src/server/review/flow-issues.js';
+import { saveProviderSettings } from '../../src/server/provider/settings.js';
 
 const NOW = '2026-12-29T00:00:00.000Z';
 function seed(state: string, version = 7, cycleCount = 0) {
@@ -169,6 +171,44 @@ describe('P04 review surface', () => {
       .run(NOW);
     expect(buildReviewSurface(app, 1)!.eligibleActions).toContain('answer-question');
     app.close();
+  });
+
+  it('authorizedAlternatives come from reviewer policy filtered by configured aliases', () => {
+    const app = seed('reviewing');
+    ensureOpenFlowIssue(
+      app,
+      { runId: 1, type: 'reviewer_outage', proposalId: 'p1', reason: 'down' },
+      { actor: 'owner', now: () => new Date(NOW) },
+    );
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://x.example',
+        defaultModel: 'main',
+        models: [
+          { alias: 'main', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'alt-1', classification: 'local', operatorConfirmedLocal: true },
+        ],
+        roleOverrides: {},
+        reviewerAlternatives: ['alt-1'],
+      },
+      0,
+      { now: () => new Date(NOW) },
+    );
+    // Settings drift: stored alternatives now name aliases no longer configured.
+    app
+      .statement(
+        'UPDATE provider_settings SET reviewer_alternatives_json = \'["alt-1","removed-alias","disallowed"]\' WHERE id = 1',
+      )
+      .run();
+    // 'disallowed' is not a configured model alias -> filtered; 'removed-alias' likewise.
+    const s = buildReviewSurface(app, 1)!;
+    expect(s.reviewerStatus.state).toBe('outage');
+    expect(s.reviewerStatus.authorizedAlternatives).toEqual(['alt-1']);
+    expect(s.reviewerAvailable).toBe(false);
+    app.close();
+    const empty = buildReviewSurface(seed('reviewing'), 1)!;
+    expect(empty.reviewerStatus.authorizedAlternatives).toEqual([]);
   });
 
   it('unknown run returns null', () => {

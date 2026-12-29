@@ -115,6 +115,7 @@ vi.mock('../../src/client/runs-api.js', () => ({
 
 import { getReviewSurface } from '../../src/client/runs-api.js';
 const mocked = vi.mocked(getReviewSurface);
+const asSurface = (v: unknown): ReviewSurfaceData => v as ReviewSurfaceData;
 
 let root: Root | undefined;
 let container: HTMLDivElement;
@@ -316,5 +317,274 @@ describe('ReviewSurface', () => {
     );
     expect(container.querySelector('[data-testid="review-refresh-current"]')).not.toBeNull();
     expect(document.activeElement).toBe(container.querySelector('[data-testid="review-heading"]'));
+  });
+});
+
+describe('ReviewSurface reviewer states and failure branches', () => {
+  it('shows outage reason, prior failures and authorized alternatives', async () => {
+    mocked.mockResolvedValue(
+      asSurface({
+        ...surface,
+        reviewerStatus: {
+          state: 'outage',
+          attemptNumber: null,
+          nextAttemptAt: null,
+          failureCode: null,
+          outageReason: 'reviewer down',
+          priorFailures: [
+            {
+              invocationId: 'inv-1',
+              failureCode: 'timeout',
+              terminalAt: '2026-12-29T00:00:00.000Z',
+            },
+            { invocationId: 'inv-2', failureCode: null, terminalAt: null },
+          ],
+          authorizedAlternatives: ['alt-1'],
+        },
+      }),
+    );
+    await render();
+    expect(container.textContent).toContain('reviewer outage: reviewer down');
+    expect(container.textContent).toContain('inv-1 (timeout) at 2026-12-29T00:00:00.000Z');
+    expect(container.textContent).toContain('inv-2');
+    expect(container.textContent).toContain('Authorized alternatives: alt-1');
+  });
+
+  it('shows scheduled retry attempt and failure code', async () => {
+    mocked.mockResolvedValue(
+      asSurface({
+        ...surface,
+        reviewerStatus: {
+          state: 'scheduled_retry',
+          attemptNumber: 2,
+          nextAttemptAt: '2026-12-29T01:00:00.000Z',
+          failureCode: 'timeout',
+          outageReason: null,
+          priorFailures: [],
+          authorizedAlternatives: [],
+        },
+      }),
+    );
+    await render();
+    expect(container.textContent).toContain('reviewer retry attempt 2 scheduled');
+    expect(container.textContent).toContain('last failure: timeout');
+  });
+
+  it('shows reviewer active and exhausted cycle', async () => {
+    mocked.mockResolvedValue(
+      asSurface({
+        ...surface,
+        cycle: { consumed: 4, effectiveBudget: 4, exhausted: true },
+        reviewerStatus: { ...surface.reviewerStatus, state: 'active', attemptNumber: 1 },
+      }),
+    );
+    await render();
+    expect(container.textContent).toContain('reviewer active');
+    expect(container.textContent).toContain('limit reached');
+  });
+
+  it('non-stale load failure shows retry affordance', async () => {
+    mocked.mockRejectedValueOnce(new Error('boom'));
+    await render();
+    expect(container.querySelector('[data-testid="review-unavailable"]')).not.toBeNull();
+  });
+
+  it('stale error without readLink falls back to the canonical read link', async () => {
+    const err = new Error('stale') as Error & { detail: unknown };
+    err.detail = { reason: 'modified since' };
+    mocked.mockRejectedValueOnce(err);
+    await render();
+    expect(container.textContent).toContain('modified since');
+  });
+
+  it('selecting a superseded proposal hides current-only accept controls', async () => {
+    mocked.mockResolvedValue(surface);
+    await render();
+    await act(async () => {
+      const select = container.querySelector(
+        '[data-testid="review-proposal-picker"]',
+      ) as HTMLSelectElement;
+      select.value = 'p0';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="review-accept-analysis"]')).toBeNull();
+    expect(container.textContent).toContain('old analysis');
+  });
+});
+
+describe('ReviewSurface optional-field branches', () => {
+  it('renders without cycle, reviewer status or latest proposal', async () => {
+    mocked.mockResolvedValue(
+      asSurface({
+        ...surface,
+        latestProposal: null,
+        proposals: [],
+        cycle: undefined,
+        reviewerStatus: undefined,
+        revisions: [],
+      }),
+    );
+    await render();
+    expect(container.querySelector('[data-testid="review-surface"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="review-proposal-picker"]')).toBeNull();
+  });
+
+  it('renders null analysis result, bare operations and scheduled retry without attempt', async () => {
+    mocked.mockResolvedValue(
+      asSurface({
+        ...surface,
+        proposals: [
+          {
+            id: 'p1',
+            status: 'proposed',
+            proposalDigest: 'digest-1',
+            analysisResult: null,
+            analysisOnly: true,
+            operations: [{ relPath: 'src/a.ts' }],
+            checks: [{ id: 1, checkKind: 'lint', observedStatus: 'passed' }],
+            reviews: [
+              {
+                id: 3,
+                outcome: 'approved',
+                verified: false,
+                findings: 'not json',
+                limitations: null,
+              },
+            ],
+          },
+        ],
+        latestProposal: {
+          id: 'p1',
+          status: 'proposed',
+          proposalDigest: 'digest-1',
+          analysisOnly: true,
+          operations: [{ relPath: 'src/a.ts' }],
+          checks: [],
+          reviews: [],
+          verifiedApproved: false,
+        },
+        reviewerStatus: {
+          state: 'scheduled_retry',
+          attemptNumber: null,
+          nextAttemptAt: null,
+          failureCode: null,
+          outageReason: null,
+          priorFailures: [],
+          authorizedAlternatives: [],
+        },
+      }),
+    );
+    await render();
+    expect(container.textContent).toContain('src/a.ts');
+    expect(container.textContent).not.toContain('reviewer retry attempt');
+  });
+
+  it('renders outage without reason and with no alternatives', async () => {
+    mocked.mockResolvedValue(
+      asSurface({
+        ...surface,
+        reviewerStatus: {
+          state: 'outage',
+          attemptNumber: null,
+          nextAttemptAt: null,
+          failureCode: null,
+          outageReason: null,
+          priorFailures: [],
+          authorizedAlternatives: [],
+        },
+      }),
+    );
+    await render();
+    expect(container.textContent).toContain('reviewer outage');
+    expect(container.textContent).toContain('Authorized alternatives: none');
+  });
+});
+
+describe('ReviewSurface populated optional fields', () => {
+  it('renders frozen revision, identified operation and retry without next attempt', async () => {
+    mocked.mockResolvedValue(
+      asSurface({
+        ...surface,
+        revisions: [{ revision: 2, frozen: true, superseded: false, goal: 'new' }],
+        proposals: [
+          {
+            id: 'p1',
+            status: 'proposed',
+            proposalDigest: 'digest-1',
+            analysisOnly: true,
+            operations: [
+              { id: 1, relPath: 'src/a.ts', baseIdentity: 'abc', proposedIdentity: 'def' },
+            ],
+          },
+        ],
+        latestProposal: {
+          id: 'p1',
+          status: 'proposed',
+          proposalDigest: 'digest-1',
+          analysisOnly: true,
+          operations: [
+            { id: 1, relPath: 'src/a.ts', baseIdentity: 'abc', proposedIdentity: 'def' },
+          ],
+          checks: [],
+          reviews: [],
+          verifiedApproved: false,
+        },
+        reviewerStatus: {
+          state: 'scheduled_retry',
+          attemptNumber: 3,
+          nextAttemptAt: null,
+          failureCode: null,
+          outageReason: null,
+          priorFailures: [],
+          authorizedAlternatives: [],
+        },
+      }),
+    );
+    await render();
+    expect(container.textContent).toContain('(frozen)');
+    expect(container.textContent).toContain('abc to def');
+    expect(container.textContent).toContain('reviewer retry attempt 3 scheduled');
+  });
+});
+
+describe('ReviewSurface history entry with undefined optional fields', () => {
+  it('falls back for undefined checks, reviews, analysis and cycle', async () => {
+    mocked.mockResolvedValue(
+      asSurface({
+        ...surface,
+        cycle: undefined,
+        proposals: [
+          { id: 'p9', status: 'superseded', proposalDigest: 'digest-9', analysisOnly: true },
+          {
+            id: 'p1',
+            status: 'proposed',
+            proposalDigest: 'digest-1',
+            analysisResult: undefined,
+            analysisOnly: true,
+            operations: undefined as never,
+            checks: undefined as never,
+            reviews: [
+              {
+                id: 9,
+                outcome: 'changes_requested',
+                verified: true,
+                findings: '[{}]',
+                limitations: null,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await render();
+    const select = container.querySelector(
+      '[data-testid="review-proposal-picker"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      select.value = 'p1';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Review cycles: 0 of 0');
+    expect(container.textContent).toContain('[info]');
   });
 });
