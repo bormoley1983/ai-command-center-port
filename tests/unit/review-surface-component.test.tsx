@@ -20,7 +20,7 @@ const surface: ReviewSurfaceData = {
     proposalDigest: 'digest-1',
     analysisOnly: true,
     operations: [],
-    checks: [{ id: 1, checkKind: 'typecheck', observedStatus: 'passed' }],
+    checks: [{ id: 1, proposalId: 'p1', checkKind: 'typecheck', operationId: null, observedStatus: 'passed', observedDetail: null, source: 'recorded_execution', createdAt: '2026-12-29T00:00:00.000Z' }],
     reviews: [
       {
         id: 2,
