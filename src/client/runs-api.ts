@@ -318,6 +318,7 @@ async function readError(response: Response): Promise<BoardApiError> {
     body.message ?? `API returned ${String(response.status)}`,
     body.correlationId,
     body.retryable ?? false,
+    body,
   );
 }
 
@@ -410,6 +411,97 @@ export async function resumeWorkerStep(
     `worker-resume-${String(runId)}-${String(releaseId)}-${String(expectedApprovalCount ?? 0)}`,
     { releaseId, stepId, approvalCount: expectedApprovalCount },
   );
+}
+
+export interface ReviewSurface {
+  runId: number;
+  state: RunState;
+  stateVersion: number;
+  revisions: Array<{ revision: number; frozen: boolean; superseded: boolean; goal: string }>;
+  latestProposal: {
+    id: string;
+    status: string;
+    proposalDigest: string;
+    analysisOnly: boolean;
+    operations: Array<{
+      relPath: string;
+      baseIdentity: string | null;
+      proposedIdentity: string | null;
+    }>;
+    checks: CycleCheckRecord[];
+    reviews: Array<{
+      id: number;
+      outcome: string;
+      verified: boolean;
+      findings: string;
+      limitations: string | null;
+    }>;
+    verifiedApproved: boolean;
+  } | null;
+  proposals: Array<{
+    id: string;
+    status: string;
+    proposalDigest: string;
+    analysisResult: string | null;
+    analysisOnly: boolean;
+    operations: Array<{
+      id: number;
+      operationId: string;
+      relPath: string;
+      baseIdentity: string | null;
+      proposedIdentity: string | null;
+    }>;
+    checks: CycleCheckRecord[];
+    reviews: Array<{
+      id: number;
+      outcome: string;
+      verified: boolean;
+      findings: string;
+      limitations: string | null;
+    }>;
+  }>;
+  openQuestions: RunQuestionRecord[];
+  cycle: { consumed: number; effectiveBudget: number; exhausted: boolean };
+  reviewerAvailable: boolean;
+  reviewerStatus: {
+    state: 'available' | 'active' | 'scheduled_retry' | 'outage';
+    attemptNumber: number | null;
+    nextAttemptAt: number | null;
+    failureCode: string | null;
+    outageReason: string | null;
+    priorFailures: Array<{
+      invocationId: string;
+      failureCode: string | null;
+      terminalAt: string | null;
+    }>;
+    authorizedAlternatives: string[];
+  };
+  receipts: { decisions: RunDecisionRecord[]; checks: CycleCheckRecord[] };
+  eligibleActions: string[];
+  readLink: string;
+}
+
+export function getReviewSurface(
+  runId: number,
+  expectedStateVersion?: number,
+): Promise<ReviewSurface> {
+  const q =
+    expectedStateVersion === undefined
+      ? ''
+      : `?expectedStateVersion=${String(expectedStateVersion)}`;
+  return request(`/api/v1/runs/${String(runId)}/review${q}`, { method: 'GET' });
+}
+
+export function dispatchReview(key: string, runId: number): Promise<unknown> {
+  return mutate(`/api/v1/runs/${String(runId)}/review`, key, {});
+}
+
+export function acceptAnalysis(
+  key: string,
+  runId: number,
+  proposalDigest: string,
+): Promise<{ run: RunRecord }> {
+  return mutate(`/api/v1/runs/${String(runId)}/acceptance`, key, { proposalDigest });
 }
 
 export function getRun(runId: number): Promise<RunDetail> {

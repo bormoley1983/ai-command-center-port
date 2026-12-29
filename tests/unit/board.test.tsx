@@ -2526,6 +2526,43 @@ describe('mutation busy state (K2) and same-key retry (K4)', () => {
     expect(keys[1]).toBe(keys[0]);
     expect(byTestId('error-strip')).toBeNull();
   });
+
+  it('discards a stale digest-conflict retry after a transient failure', async () => {
+    let patchCount = 0;
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input) === '/api/v1/cards/10' && init?.method === 'PATCH') {
+        patchCount += 1;
+        if (patchCount === 1) {
+          return envelope(503, {
+            code: 'transient_failure',
+            message: 'transient',
+            correlationId: 'c1',
+            retryable: true,
+          });
+        }
+        return envelope(409, {
+          code: 'conflict',
+          message:
+            "acceptance is bound to proposal digest d-old, but the run's current proposal digest is d-new — re-review the current proposal",
+          correlationId: 'c2',
+          retryable: false,
+        });
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    click('move-in_progress');
+    await settle();
+    expect(byTestId('retry-mutation')).not.toBeNull();
+    click('retry-mutation');
+    await settle();
+    expect(patchCount).toBe(2);
+    expect(byTestId('retry-mutation')).toBeNull();
+  });
 });
 
 describe('polling status indicator (K8)', () => {

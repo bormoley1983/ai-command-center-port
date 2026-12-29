@@ -33,13 +33,16 @@
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { CommandApprovals } from './CommandApprovals.js';
+import { ReviewSurface } from './ReviewSurface.js';
 import { PendingExecution } from './PendingExecution.js';
 import {
   answerQuestion,
   applyCycleDecision,
   cancelRun,
   createRun,
+  acceptAnalysis,
   decide,
+  dispatchReview,
   executeCommand,
   getCycleCap,
   getRun,
@@ -542,6 +545,42 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     );
   };
 
+  const handleAcceptAnalysis = async (digest: string): Promise<void> => {
+    if (run === null) {
+      return;
+    }
+    await onSubmit('accept analysis', (key) =>
+      acceptAnalysis(key, run.id, digest).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+  const handleRejectProposal = async (digest: string): Promise<void> => {
+    if (run === null) {
+      return;
+    }
+    await onSubmit('reject proposal', (key) =>
+      decide(key, run.id, {
+        kind: 'acceptance',
+        decision: 'reject',
+        expectedRunVersion: run.stateVersion,
+        ...(digest !== undefined ? { targetDigest: digest } : {}),
+      }).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+  const handleRerunReview = async (): Promise<void> => {
+    if (run === null) {
+      return;
+    }
+    await onSubmit('rerun review', (key) =>
+      dispatchReview(key, run.id).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
   // --- render ----------------------------------------------------------------
 
   const run = detail?.run ?? null;
@@ -1015,6 +1054,22 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
               </div>
             )}
 
+            {detailMatches &&
+              (run.state === 'reviewing' ||
+                run.state === 'awaiting_acceptance' ||
+                run.state === 'paused') && (
+                <ReviewSurface
+                  runId={run.id}
+                  pinnedVersion={run.stateVersion}
+                  onRefreshPin={async () => {
+                    await loadDetail(run.id);
+                  }}
+                  busy={busy}
+                  onAcceptAnalysis={handleAcceptAnalysis}
+                  onRejectProposal={handleRejectProposal}
+                  onRerunReview={handleRerunReview}
+                />
+              )}
             {run.state === 'paused' && detail?.cycleCapPause !== true && (
               <button
                 type="button"

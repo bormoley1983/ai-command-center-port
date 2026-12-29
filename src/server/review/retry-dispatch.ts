@@ -253,7 +253,7 @@ export interface ProcessDueRetriesResult {
  * alias is NOT eligible (settings drift), and the fallback never targets a
  * route the settings no longer offer.
  */
-function eligibleReviewerRoutes(settings: ProviderSettings): string[] {
+export function eligibleReviewerRoutes(settings: ProviderSettings): string[] {
   const configured = new Set(settings.models.map((model) => model.alias));
   return settings.reviewerAlternatives.filter((alias) => configured.has(alias));
 }
