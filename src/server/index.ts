@@ -28,6 +28,7 @@ import { collectDefaultCliProbeEvidence } from './provider/cli/probe-evidence.js
 import { runRoutes } from './routes/runs.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { recoveryRoutes } from './routes/recovery.js';
+import { operationsRoutes } from './routes/operations.js';
 import { integrationRoutes } from './routes/integration.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
@@ -497,6 +498,11 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // F6-5 recovery view (read-only): durable recovery status behind
     // the session guard; recovery actions stay on their guarded routes.
     await server.register(recoveryRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    // P09 operations (read-only): Coordinator active/waiting/recovery view.
+    await server.register(operationsRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

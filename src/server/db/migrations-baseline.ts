@@ -63,6 +63,7 @@ import { executionReleasesMigration } from './migrations-execution-releases.js';
 import { workerStepReservationsMigration } from './migrations-worker-step-reservations.js';
 import { approvalResumeKeyMigration } from './migrations-approval-resume-key.js';
 import { workerStepRootIdentityMigration } from './migrations-worker-step-root-identity.js';
+import { operationsAccountingMigration } from './migrations-operations-accounting.js';
 import { workerStepClaimMigration } from './migrations-worker-step-claim.js';
 import {
   teamExecutionMigration,
@@ -163,4 +164,5 @@ export const allMigrations: readonly Migration[] = [
   workerStepClaimMigration,
   approvalResumeKeyMigration,
   workerStepRootIdentityMigration,
+  operationsAccountingMigration,
 ];
