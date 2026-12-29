@@ -8,7 +8,8 @@ import { ReviewSurface } from '../../src/client/ReviewSurface.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const surface = {
+import type { ReviewSurface as ReviewSurfaceData } from '../../src/client/runs-api.js';
+const surface: ReviewSurfaceData = {
   runId: 1,
   state: 'awaiting_acceptance',
   stateVersion: 7,
