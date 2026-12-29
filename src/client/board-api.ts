@@ -120,6 +120,7 @@ export class BoardApiError extends Error {
   readonly code: string;
   readonly correlationId: string | undefined;
   readonly retryable: boolean;
+  readonly detail?: unknown;
 
   constructor(
     status: number,
@@ -127,6 +128,7 @@ export class BoardApiError extends Error {
     message: string,
     correlationId: string | undefined,
     retryable: boolean,
+    detail?: unknown,
   ) {
     super(message);
     this.name = 'BoardApiError';
@@ -134,6 +136,7 @@ export class BoardApiError extends Error {
     this.code = code;
     this.correlationId = correlationId;
     this.retryable = retryable;
+    this.detail = detail;
   }
 }
 

@@ -109,6 +109,7 @@ import {
   type CycleDecision,
 } from '../review/cycle-decisions.js';
 import { cycleDecisionError, DispatchBridgeConflictError } from '../review/errors.js';
+import { buildReviewSurface, staleReviewResponse } from '../runs/review-surface.js';
 import {
   claimRelease,
   getLatestRelease,
@@ -1295,6 +1296,33 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         afterSeq: request.query.after ?? 0,
         limit: request.query.limit,
       });
+    },
+  );
+
+  // --- GET /api/v1/runs/:id/review: P04 D1c review surface ----------------
+  // Authenticated, server-computed eligible actions + findings/checks/
+  // receipts. ?expectedStateVersion= pins the read: a stale pin returns
+  // 409 with a reason and a fresh read link (never a stale surface).
+  server.get<{ Params: { id: string }; Querystring: { expectedStateVersion?: string } }>(
+    '/api/v1/runs/:id/review',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      const id = parseIdParam(request.params.id);
+      const surface = buildReviewSurface(db, id);
+      if (surface === null) {
+        throw runNotFoundError(id);
+      }
+      const expected = request.query.expectedStateVersion;
+      if (expected !== undefined) {
+        const parsed = Number(expected);
+        if (!Number.isInteger(parsed)) {
+          throw invalidRunInputError('expectedStateVersion must be an integer');
+        }
+        if (parsed !== surface.stateVersion) {
+          return reply.code(409).send(staleReviewResponse(id, parsed, surface.stateVersion));
+        }
+      }
+      return surface;
     },
   );
 
