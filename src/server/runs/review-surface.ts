@@ -95,6 +95,8 @@ export interface ReviewSurface {
     nextAttemptAt: number | null;
     failureCode: string | null;
     outageReason: string | null;
+    /** Prior retry attempts for this role, oldest first (failure history). */
+    priorFailures: Array<{ attemptNumber: number; status: string; failureCode: string | null }>;
   };
   /** Exact checks, route (state) and decision receipts for this run. */
   receipts: { decisions: ReturnType<typeof listDecisions>; checks: ProposalCheckRecord[] };
@@ -174,6 +176,11 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
   const outage = getOpenFlowIssue(app, runId, 'reviewer_outage');
   const reviewerAvailable =
     activeReviewer === undefined && pendingRetry === undefined && outage === undefined;
+  const priorFailures = app
+    .statement<{ attemptNumber: number; status: string; failureCode: string | null }>(
+      "SELECT attempt_number AS attemptNumber, status, failure_code AS failureCode FROM reviewer_retry_schedule WHERE run_id = ? AND role = 'reviewer' ORDER BY attempt_number, id",
+    )
+    .all(runId);
   const reviewerStatus: ReviewSurface['reviewerStatus'] = {
     state:
       activeReviewer !== undefined
@@ -187,6 +194,7 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
     nextAttemptAt: pendingRetry?.nextAttemptAt ?? null,
     failureCode: pendingRetry?.failureCode ?? null,
     outageReason: outage?.reason ?? null,
+    priorFailures,
   };
   const actions: ReviewEligibleAction[] = [];
   switch (run.state) {

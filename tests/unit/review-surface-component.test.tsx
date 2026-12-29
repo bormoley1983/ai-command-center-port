@@ -101,6 +101,7 @@ const surface: ReviewSurfaceData = {
     nextAttemptAt: null,
     failureCode: null,
     outageReason: null,
+    priorFailures: [],
   },
   receipts: { decisions: [], checks: [] },
   eligibleActions: ['accept-analysis', 'reject-proposal', 'rerun-review'],
@@ -127,6 +128,7 @@ async function render(
     onAcceptAnalysis?: ReturnType<typeof vi.fn>;
     onRejectProposal?: ReturnType<typeof vi.fn>;
     onRerunReview?: ReturnType<typeof vi.fn>;
+    onRefreshPin?: ReturnType<typeof vi.fn>;
   } = {},
 ): Promise<void> {
   container = document.createElement('div');
@@ -137,7 +139,8 @@ async function render(
       createElement(ReviewSurface, {
         runId: 1,
         pinnedVersion: 7,
-        onRefreshPin: vi.fn().mockResolvedValue(undefined),
+        onRefreshPin: (callbacks.onRefreshPin ??
+          vi.fn().mockResolvedValue(undefined)) as () => Promise<void>,
         busy: false,
         onAcceptAnalysis: (callbacks.onAcceptAnalysis ?? vi.fn().mockResolvedValue(undefined)) as (
           digest: string,
@@ -255,6 +258,49 @@ describe('ReviewSurface', () => {
     expect(container.querySelector('[data-testid="review-digest"]')?.textContent).toBe(
       'Digest: digest-0',
     );
+  });
+
+  it('refresh click calls parent once and fresh pin requires new consent', async () => {
+    const onRefreshPin = vi.fn().mockResolvedValue(undefined);
+    mocked.mockRejectedValueOnce(
+      Object.assign(new Error('stale'), {
+        detail: { reason: 'modified since read', readLink: '/api/v1/runs/1/review' },
+      }),
+    );
+    await render({ onRefreshPin });
+    expect(container.querySelector('[data-testid="review-refresh-current"]')).not.toBeNull();
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="review-refresh-current"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(onRefreshPin).toHaveBeenCalledTimes(1);
+    mocked.mockResolvedValue({
+      ...surface,
+      stateVersion: 8,
+      latestProposal: { ...surface.latestProposal!, proposalDigest: 'digest-2' },
+    });
+    await act(async () => {
+      root!.render(
+        createElement(ReviewSurface, {
+          runId: 1,
+          pinnedVersion: 8,
+          onRefreshPin,
+          busy: false,
+          onAcceptAnalysis: vi.fn().mockResolvedValue(undefined),
+          onRejectProposal: vi.fn().mockResolvedValue(undefined),
+          onRerunReview: vi.fn().mockResolvedValue(undefined),
+        }),
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocked.mock.calls.at(-1)?.[1]).toBe(8);
+    expect(
+      (container.querySelector('[data-testid="review-accept-analysis"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
   });
 
   it('stale pin shows reason, read link and focuses heading', async () => {

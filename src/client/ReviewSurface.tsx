@@ -245,6 +245,20 @@ export function ReviewSurface({
                       )
                     </span>
                   )}
+                {surface.reviewerStatus?.state === 'outage' &&
+                  surface.reviewerStatus.priorFailures.length > 0 && (
+                    <span data-testid="review-reviewer-prior-failures">
+                      {' '}
+                      Prior failures:{' '}
+                      {surface.reviewerStatus.priorFailures
+                        .map(
+                          (f) =>
+                            `attempt ${String(f.attemptNumber)} (${f.status}${f.failureCode ? `, ${f.failureCode}` : ''})`,
+                        )
+                        .join('; ')}
+                      .
+                    </span>
+                  )}
                 {surface.reviewerStatus?.state === 'outage' && (
                   <span data-testid="review-reviewer-status">
                     {' '}

@@ -469,6 +469,7 @@ export interface ReviewSurface {
     nextAttemptAt: number | null;
     failureCode: string | null;
     outageReason: string | null;
+    priorFailures: Array<{ attemptNumber: number; status: string; failureCode: string | null }>;
   };
   receipts: { decisions: RunDecisionRecord[]; checks: CycleCheckRecord[] };
   eligibleActions: string[];
