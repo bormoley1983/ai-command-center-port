@@ -93,11 +93,8 @@ describe('P04 review surface', () => {
       'approve-command',
       'deny-command',
     ]);
-    expect(buildReviewSurface(seed('paused'), 1)!.eligibleActions).toEqual([
-      'cycle-continue',
-      'cycle-reject',
-      'cycle-accept-unresolved',
-    ]);
+    // Ordinary pause: cycle actions gated by getCycleCapOptions — not advertised.
+    expect(buildReviewSurface(seed('paused'), 1)!.eligibleActions).toEqual([]);
     expect(buildReviewSurface(seed('draft'), 1)!.eligibleActions).toEqual([]);
     expect(buildReviewSurface(seed('awaiting_answer'), 1)!.eligibleActions).toEqual([]);
     expect(buildReviewSurface(seed('awaiting_acceptance'), 1)!.receipts.decisions).toEqual([]);

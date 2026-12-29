@@ -20,7 +20,18 @@ const surface: ReviewSurfaceData = {
     proposalDigest: 'digest-1',
     analysisOnly: true,
     operations: [],
-    checks: [{ id: 1, proposalId: 'p1', checkKind: 'typecheck', operationId: null, observedStatus: 'passed', observedDetail: null, source: 'recorded_execution', createdAt: '2026-12-29T00:00:00.000Z' }],
+    checks: [
+      {
+        id: 1,
+        proposalId: 'p1',
+        checkKind: 'typecheck',
+        operationId: null,
+        observedStatus: 'passed',
+        observedDetail: null,
+        source: 'recorded_execution',
+        createdAt: '2026-12-29T00:00:00.000Z',
+      },
+    ],
     reviews: [
       {
         id: 2,
@@ -32,6 +43,55 @@ const surface: ReviewSurfaceData = {
     ],
     verifiedApproved: true,
   },
+  proposals: [
+    {
+      id: 'p0',
+      status: 'superseded',
+      proposalDigest: 'digest-0',
+      analysisResult: 'old analysis',
+      analysisOnly: true,
+      operations: [],
+      checks: [],
+      reviews: [
+        {
+          id: 1,
+          outcome: 'changes_requested',
+          verified: true,
+          findings: JSON.stringify([{ severity: 'major', message: 'old finding' }]),
+          limitations: 'limited',
+        },
+      ],
+    },
+    {
+      id: 'p1',
+      status: 'proposed',
+      proposalDigest: 'digest-1',
+      analysisResult: 'fresh analysis',
+      analysisOnly: true,
+      operations: [],
+      checks: [
+        {
+          id: 1,
+          proposalId: 'p1',
+          checkKind: 'typecheck',
+          operationId: null,
+          observedStatus: 'passed',
+          observedDetail: null,
+          source: 'recorded_execution',
+          createdAt: '2026-12-29T00:00:00.000Z',
+        },
+      ],
+      reviews: [
+        {
+          id: 2,
+          outcome: 'approved',
+          verified: true,
+          findings: JSON.stringify([{ severity: 'minor', message: 'ok' }]),
+          limitations: null,
+        },
+      ],
+    },
+  ],
   openQuestions: [],
   cycle: { consumed: 1, effectiveBudget: 4, exhausted: false },
   reviewerAvailable: true,
@@ -90,6 +150,48 @@ describe('ReviewSurface', () => {
       ).click();
     });
     expect(btn.disabled).toBe(false);
+  });
+
+  it('confirmation for A does not carry to B on rerender', async () => {
+    mocked.mockResolvedValue(surface);
+    await render();
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="review-accept-confirm"]') as HTMLInputElement
+      ).click();
+    });
+    expect(
+      (container.querySelector('[data-testid="review-accept-analysis"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+    mocked.mockResolvedValueOnce({
+      ...surface,
+      stateVersion: 8,
+      latestProposal: { ...surface.latestProposal!, proposalDigest: 'digest-2' },
+      proposals: surface.proposals.map((pr) => ({
+        ...pr,
+        proposalDigest: pr.id === 'p1' ? 'digest-2' : pr.proposalDigest,
+      })),
+    });
+    await act(async () => {
+      root!.render(
+        createElement(ReviewSurface, {
+          runId: 1,
+          pinnedVersion: 8,
+          busy: false,
+          onAcceptAnalysis: vi.fn().mockResolvedValue(undefined),
+          onRejectProposal: vi.fn().mockResolvedValue(undefined),
+          onRerunReview: vi.fn().mockResolvedValue(undefined),
+        }),
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      (container.querySelector('[data-testid="review-accept-analysis"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
   });
 
   it('stale pin shows reason, read link and focuses heading', async () => {

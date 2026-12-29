@@ -438,6 +438,28 @@ export interface ReviewSurface {
     }>;
     verifiedApproved: boolean;
   } | null;
+  proposals: Array<{
+    id: string;
+    status: string;
+    proposalDigest: string;
+    analysisResult: string | null;
+    analysisOnly: boolean;
+    operations: Array<{
+      id: number;
+      operationId: string;
+      relPath: string;
+      baseIdentity: string | null;
+      proposedIdentity: string | null;
+    }>;
+    checks: CycleCheckRecord[];
+    reviews: Array<{
+      id: number;
+      outcome: string;
+      verified: boolean;
+      findings: string;
+      limitations: string | null;
+    }>;
+  }>;
   openQuestions: RunQuestionRecord[];
   cycle: { consumed: number; effectiveBudget: number; exhausted: boolean };
   reviewerAvailable: boolean;

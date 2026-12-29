@@ -555,11 +555,10 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
       }),
     );
   };
-  const handleRejectProposal = async (): Promise<void> => {
-    if (run === null || detail === null) {
+  const handleRejectProposal = async (digest: string): Promise<void> => {
+    if (run === null) {
       return;
     }
-    const digest = detail.fixCycle?.proposalDigest;
     await onSubmit('reject proposal', (key) =>
       decide(key, run.id, {
         kind: 'acceptance',

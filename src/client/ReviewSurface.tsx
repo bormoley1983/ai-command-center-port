@@ -1,23 +1,42 @@
 /**
- * P04 D1c review surface. Renders ONLY server-computed eligible
- * actions. A stale pin (409 from GET /review?expectedStateVersion=)
- * preserves the user's draft answer (this component never owns it),
- * clears the separate acceptance confirmation, shows the server's
- * reason + fresh read link, and returns focus to the changed heading.
- * Final acceptance is a separate, explicit user confirmation — never
- * inferred from a checkmark carried over from a previous revision.
+ * P04 D1c review surface. Renders only server-computed eligible
+ * actions. Acceptance confirmation is bound to the exact
+ * run/version/digest tuple; any refresh to a new revision requires
+ * fresh consent. A stale 409 preserves the parent-owned draft,
+ * clears confirmation, drops the old surface, and focuses the heading.
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { getReviewSurface, type ReviewSurface as ReviewSurfaceData } from './runs-api.js';
 
 export interface ReviewSurfaceProps {
   runId: number;
-  /** Run version pinned by the caller; the fetch is bound to it. */
   pinnedVersion: number;
   busy: boolean;
   onAcceptAnalysis: (proposalDigest: string) => Promise<void>;
-  onRejectProposal: () => Promise<void>;
+  onRejectProposal: (proposalDigest: string) => Promise<void>;
   onRerunReview: () => Promise<void>;
+}
+
+interface ProposalView {
+  id: string;
+  status: string;
+  proposalDigest: string;
+  analysisOnly: boolean;
+  operations: Array<{
+    id?: number;
+    relPath: string;
+    baseIdentity: string | null;
+    proposedIdentity: string | null;
+  }>;
+  checks: Array<{ id: number; checkKind: string; observedStatus: string }>;
+  reviews: Array<{
+    id: number;
+    outcome: string;
+    verified: boolean;
+    findings: string;
+    limitations: string | null;
+  }>;
+  analysisResult?: string | null;
 }
 
 export function ReviewSurface({
@@ -31,10 +50,11 @@ export function ReviewSurface({
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [surface, setSurface] = useState<ReviewSurfaceData | null>(null);
   const [stale, setStale] = useState<{ reason: string; readLink: string } | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
+  const [confirmedKey, setConfirmedKey] = useState<string | null>(null);
+  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
   const genRef = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<void> => {
     const gen = ++genRef.current;
     try {
       const next = await getReviewSurface(runId, pinnedVersion);
@@ -45,12 +65,12 @@ export function ReviewSurface({
     } catch (error) {
       const body = (error as { detail?: { reason?: string; readLink?: string } }).detail;
       if (genRef.current === gen && body?.reason !== undefined) {
-        // Stale: keep any draft owned by the parent, drop confirmations.
         setStale({
           reason: body.reason,
           readLink: body.readLink ?? `/api/v1/runs/${String(runId)}/review`,
         });
-        setConfirmed(false);
+        setConfirmedKey(null);
+        setSurface(null);
         headingRef.current?.focus();
       }
     }
@@ -63,8 +83,18 @@ export function ReviewSurface({
   const confirmKey = surface
     ? `${String(surface.runId)}:${String(surface.stateVersion)}:${surface.latestProposal?.proposalDigest ?? ''}`
     : '';
+  const confirmed = confirmedKey !== null && confirmedKey === confirmKey;
   const canAccept =
     (surface?.eligibleActions ?? []).includes('accept-analysis') && confirmed && confirmKey !== '';
+  const history = (surface?.proposals ?? []) as unknown as ProposalView[];
+  const selected: ProposalView | null =
+    history.find((pr) => pr.id === selectedProposalId) ??
+    (surface?.latestProposal as unknown as ProposalView | null) ??
+    null;
+  const latestProposal = surface?.latestProposal ?? null;
+  const viewingCurrent =
+    selected !== null && latestProposal !== null && selected.id === latestProposal.id;
+  const actions = surface?.eligibleActions ?? [];
 
   return (
     <section aria-label="Review" data-testid="review-surface">
@@ -90,23 +120,48 @@ export function ReviewSurface({
               </li>
             ))}
           </ul>
-          {surface.latestProposal !== null && surface.latestProposal !== undefined && (
+          {selected !== null && (
             <>
-              <p data-testid="review-digest">Digest: {surface.latestProposal.proposalDigest}</p>
+              <label>
+                Proposal{' '}
+                <select
+                  data-testid="review-proposal-picker"
+                  value={selected.id}
+                  onChange={(e) => setSelectedProposalId(e.target.value)}
+                >
+                  {history.map((pr) => (
+                    <option key={pr.id} value={pr.id}>
+                      {pr.proposalDigest}
+                      {pr.id === surface.latestProposal?.id ? ' (current)' : ' (superseded)'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p data-testid="review-digest">Digest: {selected.proposalDigest}</p>
+              {selected.analysisResult !== undefined && selected.analysisResult !== null && (
+                <p data-testid="review-analysis">{selected.analysisResult}</p>
+              )}
+              <ul data-testid="review-operations">
+                {(selected.operations ?? []).map((op, i) => (
+                  <li key={String(op.id ?? i)}>
+                    {op.relPath}: {op.baseIdentity ?? 'new'} to {op.proposedIdentity ?? 'removed'}
+                  </li>
+                ))}
+              </ul>
               <ul data-testid="review-checks">
-                {(surface.latestProposal.checks ?? []).map((c) => (
+                {(selected.checks ?? []).map((c) => (
                   <li key={c.id} data-testid={`review-check-${String(c.id)}`}>
                     {c.checkKind}: {c.observedStatus}
                   </li>
                 ))}
               </ul>
               <ul data-testid="review-findings">
-                {(surface.latestProposal.reviews ?? []).flatMap((r) => {
+                {(selected.reviews ?? []).flatMap((r) => {
                   let parsed: Array<{ severity?: string; message?: string }> = [];
                   try {
                     parsed = JSON.parse(r.findings) as typeof parsed;
                   } catch {
-                    /* opaque findings stay hidden */
+                    /* opaque */
                   }
                   return parsed.map((f, i) => (
                     <li
@@ -118,45 +173,56 @@ export function ReviewSurface({
                   ));
                 })}
               </ul>
+              <ul data-testid="review-review-outcomes">
+                {(selected.reviews ?? []).map((r) => (
+                  <li key={r.id}>
+                    Review {String(r.id)}: {r.outcome} (verified: {String(r.verified)})
+                    {r.limitations ? ` — limitations: ${r.limitations}` : ''}
+                  </li>
+                ))}
+              </ul>
               <p data-testid="review-cycle">
                 Review cycles: {String(surface.cycle?.consumed ?? 0)} of{' '}
                 {String(surface.cycle?.effectiveBudget ?? 0)}
                 {surface.cycle?.exhausted === true ? ' — limit reached' : ''}
                 {surface.reviewerAvailable ? '' : ' — reviewer unavailable'}
               </p>
-              {(surface.eligibleActions ?? []).includes('accept-analysis') && (
+              {viewingCurrent && actions.includes('accept-analysis') && latestProposal !== null && (
                 <label>
                   <input
                     type="checkbox"
                     checked={confirmed}
-                    onChange={(e) => setConfirmed(e.target.checked)}
+                    onChange={(e) => setConfirmedKey(e.target.checked ? confirmKey : null)}
                     data-testid="review-accept-confirm"
                   />{' '}
-                  I separately confirm acceptance of digest {surface.latestProposal.proposalDigest}
+                  I separately confirm acceptance of digest {latestProposal.proposalDigest}
                 </label>
               )}
               <div className="decision-controls">
-                {(surface.eligibleActions ?? []).includes('accept-analysis') && (
-                  <button
-                    type="button"
-                    disabled={busy || !canAccept}
-                    onClick={() => void onAcceptAnalysis(surface.latestProposal!.proposalDigest)}
-                    data-testid="review-accept-analysis"
-                  >
-                    Accept analysis
-                  </button>
-                )}
-                {(surface.eligibleActions ?? []).includes('reject-proposal') && (
+                {viewingCurrent &&
+                  surface !== null &&
+                  latestProposal !== null &&
+                  actions.includes('accept-analysis') && (
+                    <button
+                      type="button"
+                      disabled={busy || !canAccept}
+                      onClick={() => void onAcceptAnalysis(latestProposal.proposalDigest)}
+                      data-testid="review-accept-analysis"
+                    >
+                      Accept analysis
+                    </button>
+                  )}
+                {viewingCurrent && actions.includes('reject-proposal') && (
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => void onRejectProposal()}
+                    onClick={() => void onRejectProposal(selected.proposalDigest)}
                     data-testid="review-reject-proposal"
                   >
                     Reject proposal
                   </button>
                 )}
-                {(surface.eligibleActions ?? []).includes('rerun-review') && (
+                {viewingCurrent && actions.includes('rerun-review') && (
                   <button
                     type="button"
                     disabled={busy}

@@ -31,6 +31,7 @@ import {
 } from '../proposals/store.js';
 import { findVerifiedApprovedReview } from '../review/invocations.js';
 import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
+import { getCycleCapOptions } from '../review/cycle-decisions.js';
 
 export type ReviewEligibleAction =
   | 'approve-plan'
@@ -68,6 +69,17 @@ export interface ReviewSurface {
     reviews: ReviewRecord[];
     verifiedApproved: boolean;
   } | null;
+  /** All proposals, oldest first � selectable history; only the latest is actionable. */
+  proposals: Array<{
+    id: string;
+    status: string;
+    proposalDigest: string;
+    analysisResult: string | null;
+    analysisOnly: boolean;
+    operations: ProposalOperationRecord[];
+    checks: ProposalCheckRecord[];
+    reviews: ReviewRecord[];
+  }>;
   openQuestions: ReturnType<typeof listQuestions>;
   cycle: { consumed: number; effectiveBudget: number; exhausted: boolean };
   reviewerAvailable: boolean;
@@ -110,6 +122,19 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
   const revisionsRaw = listPlanRevisions(app, runId);
   const latestRevision = Math.max(0, ...revisionsRaw.map((r) => r.revision));
   const proposals = listProposals(app, { runId });
+  const proposalHistory = proposals.map((pr) => {
+    const ops = listProposalOperations(app, pr.id);
+    return {
+      id: pr.id,
+      status: pr.status,
+      proposalDigest: pr.proposalDigest,
+      analysisResult: pr.analysisResult,
+      analysisOnly: ops.length === 0,
+      operations: ops,
+      checks: listChecks(app, pr.id),
+      reviews: listReviews(app, pr.id),
+    };
+  });
   const latest = proposals[proposals.length - 1] ?? null;
   let latestProposal: ReviewSurface['latestProposal'] = null;
   let checks: ProposalCheckRecord[] = [];
@@ -157,7 +182,11 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
       actions.push('reject-proposal');
       break;
     case 'paused':
-      actions.push('cycle-continue', 'cycle-reject', 'cycle-accept-unresolved');
+      if (getCycleCapOptions(app, runId).available) {
+        actions.push('cycle-continue');
+        actions.push('cycle-reject');
+        actions.push('cycle-accept-unresolved');
+      }
       break;
     default:
       break;
@@ -172,6 +201,7 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
       superseded: r.revision < latestRevision,
       goal: r.goal,
     })),
+    proposals: proposalHistory,
     latestProposal,
     openQuestions: listQuestions(app, runId),
     cycle: { consumed, effectiveBudget, exhausted },

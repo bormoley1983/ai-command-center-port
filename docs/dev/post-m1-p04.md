@@ -42,3 +42,20 @@ browser journey remains an open gate.
 `tests/unit/review-surface.test.ts`,
 `tests/unit/review-surface-component.test.tsx`,
 `tests/integration/review-surface-routes.test.ts` (7 tests).
+
+## Review remediation (t20, request a64467d6-802d-447a-b682-ca58be4bee98)
+
+- Confirmation is now bound to the run/version/digest tuple; a refresh to a
+  new revision requires fresh consent (same-mount rerender test).
+- Stale GET clears confirmation and drops the old surface; rejection is
+  bound to the displayed proposal digest.
+- Proposal history is selectable; each proposal shows its own analysis
+  result, operations, checks and reviewer outcomes/limitations; only the
+  current proposal exposes actions.
+- Paused cycle actions are gated by `getCycleCapOptions`; ordinary pauses
+  advertise no cycle actions.
+- Limitation: no live two-tab Playwright journey was run — no Playwright
+  browsers are installed in this environment (`~/.cache/ms-playwright`
+  absent). The stale-refusal, draft-preservation, confirmation-clear and
+  refocus semantics are covered by the component and route tests; the
+  browser job remains an operator/CI gate.
