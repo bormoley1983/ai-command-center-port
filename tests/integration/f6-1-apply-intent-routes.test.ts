@@ -37,6 +37,7 @@ import {
 } from '../../src/server/auth/credentials.js';
 import { authRoutes } from '../../src/server/routes/auth.js';
 import { runRoutes } from '../../src/server/routes/runs.js';
+import { SafeApplyBackend } from '../../src/server/workspace/safe-apply-backend.js';
 import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { SESSION_COOKIE_NAME } from '../../src/server/auth/sessions.js';
 import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
@@ -118,6 +119,23 @@ async function buildServer(): Promise<FastifyInstance> {
     cookieSecure: false,
   });
   await server.register(runRoutes, { db: app });
+  await server.ready();
+  return server;
+}
+
+async function buildServerWithBackend(): Promise<FastifyInstance> {
+  const server = Fastify({ logger: false });
+  await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
+  server.setErrorHandler((error, _request, reply) => {
+    const mapping = mapErrorToEnvelope(error);
+    return sendError(reply, mapping.statusCode, mapping.code, mapping.message, mapping.retryable);
+  });
+  await server.register(authRoutes, {
+    db: app,
+    rateLimiter: new LoginRateLimiter(),
+    cookieSecure: false,
+  });
+  await server.register(runRoutes, { db: app, applyBackend: new SafeApplyBackend() });
   await server.ready();
   return server;
 }
@@ -231,6 +249,62 @@ describe('POST /api/v1/runs/:id/apply-intent — route guards', () => {
     });
     expect(res.statusCode).toBe(404);
     expect(res.body).toContain('not found');
+    await server.close();
+  });
+});
+
+describe('P06 application-support gate', () => {
+  it('reports production writes unavailable for an authenticated session', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/application-support',
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ available: false, backendId: null });
+    await server.close();
+  });
+
+  it('returns 404 for an unknown operation journal', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: '/api/v1/operations/nope/journal',
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+});
+
+describe('P06 operation routes with injected backend', () => {
+  it('reports availability and refuses unknown operations through the apply route', async () => {
+    await makeAccount();
+    const server = await buildServerWithBackend();
+    const jar = await signIn(server);
+    const support = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/application-support',
+      headers: headersWith(jar),
+    });
+    expect(support.json()).toMatchObject({ available: true, backendId: 'safe-apply-backend' });
+    const missingCsrf = await server.inject({
+      method: 'POST',
+      url: '/api/v1/operations/nope/apply',
+      headers: headersWith(jar),
+    });
+    expect(missingCsrf.statusCode).toBe(403);
+    const unknown = await server.inject({
+      method: 'POST',
+      url: '/api/v1/operations/nope/apply',
+      headers: headersWith(jar, { 'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '' }),
+    });
+    expect(unknown.statusCode).toBeGreaterThanOrEqual(400);
     await server.close();
   });
 });

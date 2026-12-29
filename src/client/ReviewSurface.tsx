@@ -6,7 +6,13 @@
  * clears confirmation, drops the old surface, and focuses the heading.
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
-import { getReviewSurface, type ReviewSurface as ReviewSurfaceData } from './runs-api.js';
+import {
+  getApplicationSupport,
+  getOperationJournal,
+  type OperationJournal,
+  getReviewSurface,
+  type ReviewSurface as ReviewSurfaceData,
+} from './runs-api.js';
 
 export interface ReviewSurfaceProps {
   runId: number;
@@ -38,6 +44,7 @@ interface ProposalView {
     limitations: string | null;
   }>;
   analysisResult?: string | null;
+  snapshotOperationId?: string | null;
 }
 
 export function ReviewSurface({
@@ -56,6 +63,8 @@ export function ReviewSurface({
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
+  const [applicationUnavailable, setApplicationUnavailable] = useState(false);
+  const [journal, setJournal] = useState<OperationJournal | null>(null);
   const genRef = useRef(0);
 
   const load = useCallback(async (): Promise<void> => {
@@ -92,7 +101,21 @@ export function ReviewSurface({
 
   useEffect(() => {
     void load();
+    void getApplicationSupport()
+      .then((support) => setApplicationUnavailable(!support.available))
+      .catch(() => setApplicationUnavailable(true));
   }, [load]);
+
+  const journalOperationId = surface?.latestProposal?.snapshotOperationId ?? null;
+  useEffect(() => {
+    if (journalOperationId === null) {
+      setJournal(null);
+      return;
+    }
+    void getOperationJournal(journalOperationId)
+      .then(setJournal)
+      .catch(() => setJournal(null));
+  }, [journalOperationId]);
 
   const confirmKey = surface
     ? `${String(surface.runId)}:${String(surface.stateVersion)}:${surface.latestProposal?.proposalDigest ?? ''}`
@@ -154,6 +177,27 @@ export function ReviewSurface({
           >
             Refresh current revision
           </button>
+        </p>
+      )}
+      {journal !== null && (
+        <div data-testid="application-journal" role="status">
+          <p>
+            Application journal: {journal.outcome} (operation status {journal.status})
+          </p>
+          <ul>
+            {journal.paths.map((path) => (
+              <li key={path.relPath}>
+                {path.relPath}: {path.state}
+              </li>
+            ))}
+          </ul>
+          <p>Git state: {journal.gitState ?? 'unknown'}</p>
+        </div>
+      )}
+      {applicationUnavailable && (
+        <p role="status" data-testid="application-unavailable">
+          No write support — production writes are disabled on this runtime. Analysis can be
+          accepted or rejected; no files will be changed.
         </p>
       )}
       {surface !== null && (

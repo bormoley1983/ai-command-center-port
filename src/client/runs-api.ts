@@ -437,6 +437,7 @@ export interface ReviewSurface {
       limitations: string | null;
     }>;
     verifiedApproved: boolean;
+    snapshotOperationId: string | null;
   } | null;
   proposals: Array<{
     id: string;
@@ -490,6 +491,30 @@ export function getReviewSurface(
       ? ''
       : `?expectedStateVersion=${String(expectedStateVersion)}`;
   return request(`/api/v1/runs/${String(runId)}/review${q}`, { method: 'GET' });
+}
+
+export interface ApplicationSupport {
+  available: boolean;
+  backendId: string | null;
+  reason: string;
+}
+
+export function getApplicationSupport(): Promise<ApplicationSupport> {
+  return request('/api/v1/runs/application-support', { method: 'GET' });
+}
+
+export interface OperationJournal {
+  operationId: string;
+  status: string;
+  paths: { relPath: string; state: string }[];
+  outcome: string;
+  gitState: string | null;
+}
+
+export function getOperationJournal(operationId: string): Promise<OperationJournal> {
+  return request(`/api/v1/operations/${encodeURIComponent(operationId)}/journal`, {
+    method: 'GET',
+  });
 }
 
 export function dispatchReview(key: string, runId: number): Promise<unknown> {

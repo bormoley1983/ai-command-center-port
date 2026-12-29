@@ -75,6 +75,7 @@ export interface ReviewSurface {
     checks: ProposalCheckRecord[];
     reviews: ReviewRecord[];
     verifiedApproved: boolean;
+    snapshotOperationId: string | null;
   } | null;
   /** All proposals, oldest first � selectable history; only the latest is actionable. */
   proposals: Array<{
@@ -174,6 +175,7 @@ export function buildReviewSurface(app: AppDatabase, runId: number): ReviewSurfa
       checks: proposalChecks,
       reviews: listReviews(app, latest.id),
       verifiedApproved: findVerifiedApprovedReview(app, latest.id) !== null,
+      snapshotOperationId: latest.snapshotOperationId,
     };
   }
   const consumed = runCycleCount(app, runId);
