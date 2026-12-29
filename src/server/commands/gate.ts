@@ -112,6 +112,7 @@ import {
   type PlatformCapabilityRecord,
   type Role,
 } from '../access/policy.js';
+import { hasExpansionReview } from '../access/store.js';
 
 // ---------------------------------------------------------------------------
 // Context + containment status
@@ -423,17 +424,21 @@ export function capabilitiesFromReport(
   const sup = (id: string): boolean =>
     ctx.capabilities.results.some((r) => r.id === id && r.status === 'supported');
   const adapterVerified = mode === 'contained' && ctx.containmentAdapter?.verified === true;
+  // Network restriction and write proof have no host probe, so only a
+  // verified adapter's own independently verified claims can assert
+  // them — never canonical identity, never the adapter flag alone.
+  const claims = adapterVerified ? ctx.containmentAdapter!.verifiedClaims : undefined;
   return platformCapabilityRecord(ctx.capabilities.platform, {
     containmentAdapterVerified: adapterVerified,
     filesystemIsolation:
       adapterVerified && sup('fs.canonical-identity') ? 'supported' : 'unavailable',
-    networkRestriction: 'unavailable', // no network-restriction probe exists
+    networkRestriction: claims?.networkRestriction === 'supported' ? 'supported' : 'unavailable',
     processOwnership:
       sup('process.spawn') && sup('process.termination') ? 'supported' : 'unavailable',
     descendantTermination:
       adapterVerified && sup('process.group-termination') ? 'supported' : 'unavailable',
     linkHandling: sup('fs.symlinks') && sup('fs.reparse-detection') ? 'supported' : 'unavailable',
-    writeProof: adapterVerified && sup('fs.canonical-identity') ? 'supported' : 'unavailable',
+    writeProof: claims?.writeProof === 'supported' ? 'supported' : 'unavailable',
     evidenceRef: mode === 'unrestricted' ? 'gate:unrestricted-opt-in' : null,
   });
 }
@@ -680,6 +685,12 @@ export async function executeApprovedCommand(
     approved: true,
     explicitOptIn: mode === 'unrestricted',
     grant: { target: `${executable} ${command.arguments.join(' ')}`, kind: 'command' },
+    // Unrestricted launch carries its own explicit authority (separate
+    // grant + risk acknowledgment checked below); a stored expansion
+    // review is required for every other mode.
+    expansionReviewed: effective.requiresReview
+      ? mode === 'unrestricted' || hasExpansionReview(ctx.app, ctx.runId, effective.policy)
+      : true,
   });
   if (verdict.decision !== 'allow') {
     throw commandContainmentUnavailableError(

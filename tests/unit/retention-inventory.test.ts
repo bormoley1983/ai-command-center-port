@@ -101,6 +101,8 @@ const EXPECTED_TABLES = [
   'task_launches',
   'scheduler_budget_accounts',
   'scheduler_budget_ledger',
+  'access_policies',
+  'access_expansion_reviews',
 ];
 
 let app: AppDatabase;
@@ -124,7 +126,7 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 76 inventoried tables — no more, no less', () => {
+  it('creates exactly the 77 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 

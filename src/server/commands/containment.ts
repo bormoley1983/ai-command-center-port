@@ -35,6 +35,7 @@
  * comes back.
  */
 import type { ChildProcess } from 'node:child_process';
+import type { PlatformCapabilityRecord } from '../access/policy.js';
 
 /** The launch request a containment adapter fulfills. */
 export interface ContainedLaunchRequest {
@@ -57,6 +58,13 @@ export interface ContainmentAdapter {
   readonly id: string;
   /** True only when the adapter's isolation is verified on this host. */
   readonly verified: boolean;
+  /** Independent boundary claims this adapter itself verifies on this
+   *  host (network restriction, write proof). Host probes still prove
+   *  filesystem/process claims; a verified adapter may only assert
+   *  claims no probe exists for. */
+  readonly verifiedClaims?: Partial<
+    Pick<PlatformCapabilityRecord, 'networkRestriction' | 'writeProof'>
+  >;
   /** Human-readable isolation description (safe to show in the UI). */
   readonly description: string;
   /** Spawn the child INSIDE the containment (required for contained launches). */

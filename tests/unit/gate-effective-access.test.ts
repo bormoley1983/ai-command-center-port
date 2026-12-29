@@ -88,3 +88,35 @@ describe('gateEffectiveAccess', () => {
     ).toBe('unavailable');
   });
 });
+
+describe('capability independence (attempt 3)', () => {
+  it('verified adapter without verifiedClaims stays paused (network + write proof unproven)', () => {
+    const e = gateEffectiveAccess(
+      { capabilities: report(all), containmentAdapter: adapter },
+      'contained',
+    );
+    expect(e.status).toBe('paused');
+  });
+  it('verifiedClaims for network+writeProof makes containment ready', () => {
+    const claimed = {
+      verified: true,
+      verifiedClaims: {
+        networkRestriction: 'supported' as const,
+        writeProof: 'supported' as const,
+      },
+    } as never;
+    const e = gateEffectiveAccess(
+      { capabilities: report(all), containmentAdapter: claimed },
+      'contained',
+    );
+    expect(e.status).toBe('ready');
+  });
+  it('canonical identity alone never proves write proof', () => {
+    const caps = capabilitiesFromReport(
+      { capabilities: report(all), containmentAdapter: adapter },
+      'contained',
+    );
+    expect(caps.filesystemIsolation).toBe('supported');
+    expect(caps.writeProof).toBe('unavailable');
+  });
+});

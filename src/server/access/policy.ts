@@ -74,6 +74,8 @@ export interface OperationRequest {
   approved?: boolean;
   /** Recorded automatic-review evidence (reviewer provenance). */
   reviewEvidence?: boolean;
+  /** A recorded review bound to the expanded effective policy. */
+  expansionReviewed?: boolean;
 }
 
 export type Evaluation =
@@ -113,12 +115,20 @@ export function platformCapabilityRecord(
   };
 }
 
+/** Containment is ready only when EVERY requested boundary has
+ *  independent evidence: verified adapter + filesystem isolation +
+ *  network restriction + process ownership + descendant termination
+ *  + link handling + write proof. One probe never stands in for
+ *  another. */
 function containmentReady(caps: PlatformCapabilityRecord): boolean {
   return (
     caps.containmentAdapterVerified === true &&
     caps.filesystemIsolation === 'supported' &&
+    caps.networkRestriction === 'supported' &&
     caps.processOwnership === 'supported' &&
-    caps.descendantTermination === 'supported'
+    caps.descendantTermination === 'supported' &&
+    caps.linkHandling === 'supported' &&
+    caps.writeProof === 'supported'
   );
 }
 
@@ -133,6 +143,9 @@ function invalidFields(p: unknown): string[] {
   }
   if (!CONTAINMENT_LEVELS.includes(o.containment as ContainmentLevel)) {
     bad.push(`containment=${String(o.containment)}`);
+  }
+  if ('maxAccessMode' in o && !ACCESS_MODES.includes(o.maxAccessMode as AccessMode)) {
+    bad.push(`maxAccessMode=${String(o.maxAccessMode)}`);
   }
   return bad;
 }
@@ -153,6 +166,9 @@ export function resolveEffectiveAccess(input: {
   const reasons: string[] = [];
   // Refuse unsupported inputs BEFORE any coercion/clamping.
   const bad = [...invalidFields(requested), ...invalidFields(input.ceiling)];
+  if (input.role !== undefined && !['worker', 'reviewer', 'assistant'].includes(input.role)) {
+    bad.push(`role=${String(input.role)}`);
+  }
   if (bad.length > 0) {
     return {
       status: 'refused',
@@ -185,6 +201,13 @@ export function resolveEffectiveAccess(input: {
       policy.accessMode = bound;
       reasons.push(`scope clamped to ceiling '${bound}'`);
     }
+  }
+  // Approval: intersect independently against the operator ceiling
+  // (stricter approval wins — never-ask/automatic-review cannot slip
+  // past a request-confirmation ceiling).
+  if (APPROVAL_LOOSENESS[policy.approval] > APPROVAL_LOOSENESS[input.ceiling.approval]) {
+    policy.approval = input.ceiling.approval;
+    reasons.push(`approval tightened to ceiling '${input.ceiling.approval}'`);
   }
   // Containment: intersect independently (stricter of request and ceiling).
   if (CONTAINMENT_RANK[policy.containment] < CONTAINMENT_RANK[input.ceiling.containment]) {
@@ -280,8 +303,11 @@ function approvalCheck(effective: EffectiveAccess, op: OperationRequest): Evalua
         reason: 'automatic-review requires approval and recorded review evidence',
       };
     }
-    if (op.plannedTargets && !op.plannedTargets.includes(op.target)) {
-      return { decision: 'deny', reason: 'automatic-review only covers actions inside the plan' };
+    if (!(op.plannedTargets ?? []).includes(op.target)) {
+      return {
+        decision: 'deny',
+        reason: 'automatic-review requires positive plan membership for the target',
+      };
     }
   }
   return null;
@@ -298,12 +324,15 @@ export function evaluateOperation(effective: EffectiveAccess, op: OperationReque
     };
   }
   const p = effective.policy;
+  if (effective.requiresReview && !op.expansionReviewed) {
+    return {
+      decision: 'pause',
+      reason:
+        'effective policy expands beyond project defaults; a recorded review bound to the expanded policy is required before execution',
+    };
+  }
   if (op.kind === 'read') {
-    if (
-      p.accessMode === 'planned-files' &&
-      op.plannedTargets &&
-      !op.plannedTargets.includes(op.target)
-    ) {
+    if (p.accessMode === 'planned-files' && !(op.plannedTargets ?? []).includes(op.target)) {
       return { decision: 'deny', reason: `read target '${op.target}' is outside the planned set` };
     }
     return { decision: 'allow', reason: `read within ${p.accessMode}` };
@@ -340,6 +369,10 @@ export function evaluateOperation(effective: EffectiveAccess, op: OperationReque
     }
     if (!op.explicitOptIn) {
       return { decision: 'deny', reason: 'full-access network access requires explicit opt-in' };
+    }
+    const a = approvalCheck(effective, op);
+    if (a) {
+      return a;
     }
     const g = grantCheck(op);
     if (g) {

@@ -154,6 +154,7 @@ describe('evaluateOperation', () => {
       approved: true,
       reviewEvidence: true,
       grant: grant('node test', 'command'),
+      expansionReviewed: true,
     });
     expect(v.decision).toBe('allow');
   });
@@ -165,6 +166,7 @@ describe('evaluateOperation', () => {
         target: 'https://x',
         approved: true,
         grant: grant('https://x', 'network'),
+        expansionReviewed: true,
       }).decision,
     ).toBe('deny');
     expect(
@@ -173,6 +175,7 @@ describe('evaluateOperation', () => {
         target: 'a.ts',
         approved: true,
         grant: grant('a.ts', 'write'),
+        expansionReviewed: true,
       }).decision,
     ).toBe('deny');
   });
@@ -212,10 +215,17 @@ describe('evaluateOperation', () => {
     expect(e.status).toBe('paused');
   });
   it('denies unapproved under never-ask', () => {
-    const e = resolve({ taskOverride: { approval: 'never-ask' } });
+    const e = resolve({
+      taskOverride: { approval: 'never-ask' },
+      ceiling: { ...ceiling, approval: 'never-ask' },
+    });
     expect(
-      evaluateOperation(e, { kind: 'write', target: 'a.ts', grant: grant('a.ts', 'write') })
-        .decision,
+      evaluateOperation(e, {
+        kind: 'write',
+        target: 'a.ts',
+        grant: grant('a.ts', 'write'),
+        expansionReviewed: true,
+      }).decision,
     ).toBe('deny');
   });
   it('denies read outside planned set and automatic-review outside plan', () => {
@@ -224,7 +234,10 @@ describe('evaluateOperation', () => {
       evaluateOperation(planned, { kind: 'read', target: 'other.ts', plannedTargets: ['a.ts'] })
         .decision,
     ).toBe('deny');
-    const auto = resolve({ taskOverride: { approval: 'automatic-review' } });
+    const auto = resolve({
+      taskOverride: { approval: 'automatic-review' },
+      ceiling: { ...ceiling, approval: 'automatic-review' },
+    });
     expect(
       evaluateOperation(auto, {
         kind: 'command',
@@ -233,6 +246,7 @@ describe('evaluateOperation', () => {
         approved: true,
         reviewEvidence: true,
         grant: grant('node test', 'command'),
+        expansionReviewed: true,
       }).decision,
     ).toBe('deny');
   });
@@ -245,6 +259,7 @@ describe('evaluateOperation', () => {
         approved: true,
         explicitOptIn: true,
         grant: grant('https://x', 'network'),
+        expansionReviewed: true,
       }).decision,
     ).toBe('allow');
     expect(
@@ -254,6 +269,7 @@ describe('evaluateOperation', () => {
         approved: true,
         explicitOptIn: true,
         grant: grant('a.ts', 'write'),
+        expansionReviewed: true,
       }).decision,
     ).toBe('allow');
     expect(
@@ -262,6 +278,7 @@ describe('evaluateOperation', () => {
         target: 'node test',
         approved: true,
         grant: grant('node test', 'command'),
+        expansionReviewed: true,
       }).decision,
     ).toBe('deny');
     expect(
@@ -314,5 +331,90 @@ describe('evaluateOperation', () => {
         grant: grant('https://x', 'network'),
       }).decision,
     ).toBe('deny');
+  });
+});
+
+describe('attempt-3 strictness', () => {
+  it('intersects the approval ceiling (never-ask cannot slip past request-confirmation)', () => {
+    const e = resolve({ taskOverride: { approval: 'never-ask' } });
+    expect(e.policy.approval).toBe('request-confirmation');
+  });
+  it('refuses invalid maxAccessMode and role before coercion', () => {
+    expect(resolve({ ceiling: { ...ceiling, maxAccessMode: 'everywhere' as never } }).status).toBe(
+      'refused',
+    );
+    expect(resolve({ role: 'superuser' as never }).status).toBe('refused');
+  });
+  it('pauses expanded policies until a recorded review is bound to them', () => {
+    const e = resolve({ taskOverride: { accessMode: 'full-access' } });
+    expect(e.requiresReview).toBe(true);
+    expect(evaluateOperation(e, { kind: 'read', target: 'a.ts', approved: true }).decision).toBe(
+      'pause',
+    );
+    expect(
+      evaluateOperation(e, {
+        kind: 'read',
+        target: 'a.ts',
+        approved: true,
+        expansionReviewed: true,
+      }).decision,
+    ).toBe('allow');
+  });
+  it('automatic-review requires positive plan membership', () => {
+    const e = resolve({
+      projectDefaults: {
+        accessMode: 'workspace',
+        approval: 'automatic-review',
+        containment: 'contained',
+      },
+      ceiling: {
+        accessMode: 'full-access',
+        approval: 'automatic-review',
+        containment: 'none',
+        maxAccessMode: 'full-access',
+      },
+    });
+    const base = {
+      kind: 'command' as const,
+      target: 'node test',
+      approved: true,
+      reviewEvidence: true,
+      grant: grant('node test', 'command'),
+    };
+    expect(evaluateOperation(e, base).decision).toBe('deny');
+    expect(evaluateOperation(e, { ...base, plannedTargets: ['node test'] }).decision).toBe('allow');
+  });
+  it('planned-files reads deny when the plan set is absent', () => {
+    const e = resolve({
+      projectDefaults: {
+        accessMode: 'planned-files',
+        approval: 'request-confirmation',
+        containment: 'contained',
+      },
+    });
+    expect(evaluateOperation(e, { kind: 'read', target: 'a.ts' }).decision).toBe('deny');
+  });
+  it('full-access network still requires approval under request-confirmation', () => {
+    const e = resolve({
+      projectDefaults: {
+        accessMode: 'full-access',
+        approval: 'request-confirmation',
+        containment: 'none',
+      },
+      ceiling: {
+        accessMode: 'full-access',
+        approval: 'request-confirmation',
+        containment: 'none',
+        maxAccessMode: 'full-access',
+      },
+    });
+    const base = {
+      kind: 'network' as const,
+      target: 'https://x',
+      explicitOptIn: true,
+      grant: grant('https://x', 'network'),
+    };
+    expect(evaluateOperation(e, { ...base, approved: false }).decision).toBe('pause');
+    expect(evaluateOperation(e, { ...base, approved: true }).decision).toBe('allow');
   });
 });

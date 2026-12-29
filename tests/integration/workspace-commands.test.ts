@@ -185,6 +185,7 @@ const PROCESS_CAPS = ['process.spawn', 'process.termination', 'process.group-ter
 const FAKE_ADAPTER: ContainmentAdapter = {
   id: 'test-fake-containment',
   verified: true,
+  verifiedClaims: { networkRestriction: 'supported', writeProof: 'supported' },
   description: 'test double (wiring only; not a containment claim)',
   // The imported spawn is the conditionally-mocked module spawn: fake
   // mode returns the fake child; real mode spawns for real.
