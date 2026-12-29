@@ -4,6 +4,10 @@ import {
   fetchDraft,
   fetchHistory,
   saveDraft,
+  fetchQueuedMessages,
+  enqueueMessage,
+  withdrawQueuedMessage,
+  type QueuedMessage,
   type ConversationEntry,
   type DraftRecord,
 } from './conversation-api.js';
@@ -27,9 +31,17 @@ export function ConversationPanel({
   const [revision, setRevision] = useState(0);
   const [status, setStatus] = useState<DraftStatus>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [queued, setQueued] = useState<QueuedMessage[]>([]);
   const revisionRef = useRef(0);
   const textRef = useRef('');
 
+  const loadQueued = useCallback(async () => {
+    try {
+      setQueued((await fetchQueuedMessages(projectId, cardId)).messages ?? []);
+    } catch {
+      /* queue shown on next load */
+    }
+  }, [projectId, cardId]);
   const loadHistory = useCallback(async () => {
     try {
       setEntries((await fetchHistory(projectId, cardId)).entries ?? []);
@@ -63,11 +75,12 @@ export function ConversationPanel({
         }
       }
       await loadHistory();
+      await loadQueued();
     })();
     return (): void => {
       cancelled = true;
     };
-  }, [projectId, cardId, purpose, loadHistory]);
+  }, [projectId, cardId, purpose, loadHistory, loadQueued]);
 
   useEffect(() => {
     if (status !== 'unsaved') {
@@ -131,6 +144,52 @@ export function ConversationPanel({
         }}
       />
       <p>Revision {String(revision)}</p>
+      <button
+        type="button"
+        onClick={() => {
+          void enqueueMessage(
+            projectId,
+            cardId,
+            textRef.current,
+            `queue-${String(Date.now())}-${String(Math.random())}`,
+            purpose,
+            revisionRef.current,
+          )
+            .then(async () => {
+              setText('');
+              textRef.current = '';
+              setRevision(0);
+              revisionRef.current = 0;
+              await loadQueued();
+            })
+            .catch(() => setError('Could not queue message.'));
+        }}
+        disabled={text.trim().length === 0}
+      >
+        Queue follow-up
+      </button>
+      <ul aria-label="Queued messages">
+        {queued.map((m) => (
+          <li key={m.id}>
+            <span>
+              #{String(m.seq)} {m.status}
+            </span>{' '}
+            <p>{m.body}</p>
+            {m.status === 'queued' && (
+              <button
+                type="button"
+                onClick={() => {
+                  void withdrawQueuedMessage(projectId, cardId, m.id)
+                    .then(() => void loadQueued())
+                    .catch(() => setError('Could not withdraw queued message.'));
+                }}
+              >
+                Withdraw
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

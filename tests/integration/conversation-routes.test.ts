@@ -211,3 +211,118 @@ describe('conversation routes', () => {
     await server.close();
   });
 });
+describe('queued message routes', () => {
+  it('queues, lists, withdraws, claims, delivers and reconciles via HTTP', async () => {
+    const { project, card } = seed();
+    const { server, cookieHeader, csrf } = await build();
+    const h = () => ({ cookie: cookieHeader(), 'x-csrf-token': csrf() });
+    const post = (url: string, payload?: object, key?: string) =>
+      server.inject({
+        method: 'POST',
+        url,
+        payload,
+        headers: { ...h(), ...(key ? { 'idempotency-key': key } : {}) },
+      });
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages`, { projectId: project.id, body: 'one' }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await server.inject({
+          method: 'GET',
+          url: `/api/v1/cards/${card.id}/messages`,
+          headers: { cookie: cookieHeader() },
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect((await post(`/api/v1/cards/${card.id}/messages/claim-next`)).statusCode).toBe(400);
+    expect((await post(`/api/v1/cards/${card.id}/messages/1/withdraw`)).statusCode).toBe(400);
+    const first = await post(
+      `/api/v1/cards/${card.id}/messages`,
+      { projectId: project.id, body: 'one' },
+      'rk1',
+    );
+    expect(first.statusCode).toBe(201);
+    const mid = (first.json() as { message: { id: number } }).message.id;
+    expect(
+      (
+        await post(
+          `/api/v1/cards/${card.id}/messages`,
+          { projectId: project.id, body: 'changed' },
+          'rk1',
+        )
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages`, { projectId: 999999, body: 'leak' }, 'rk2'))
+        .statusCode,
+    ).toBe(404);
+    const list = await server.inject({
+      method: 'GET',
+      url: `/api/v1/cards/${card.id}/messages?projectId=${project.id}`,
+      headers: { cookie: cookieHeader() },
+    });
+    expect((list.json() as { messages: unknown[] }).messages).toHaveLength(1);
+    expect(
+      (
+        await server.inject({
+          method: 'GET',
+          url: `/api/v1/cards/${card.id}/messages?projectId=999999`,
+          headers: { cookie: cookieHeader() },
+        })
+      ).statusCode,
+    ).toBe(404);
+    const claim = await post(
+      `/api/v1/cards/${card.id}/messages/claim-next?projectId=${project.id}`,
+    );
+    expect((claim.json() as { message: { id: number } }).message.id).toBe(mid);
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages/${mid}/withdraw?projectId=${project.id}`))
+        .statusCode,
+    ).toBe(409);
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages/${mid}/uncertain?projectId=${project.id}`))
+        .statusCode,
+    ).toBe(200);
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages/${mid}/reclaim?projectId=${project.id}`))
+        .statusCode,
+    ).toBe(200);
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages/${mid}/deliver?projectId=${project.id}`))
+        .statusCode,
+    ).toBe(200);
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages/${mid}/deliver?projectId=${project.id}`))
+        .statusCode,
+    ).toBe(200);
+    const withDraft = await post(
+      `/api/v1/cards/${card.id}/messages`,
+      { projectId: project.id, body: 'with purpose', purpose: 'follow-up' },
+      'rk4',
+    );
+    expect(withDraft.statusCode).toBe(201);
+    const wd = (withDraft.json() as { message: { id: number } }).message.id;
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages/${wd}/withdraw?projectId=${project.id}`))
+        .statusCode,
+    ).toBe(200);
+    expect(
+      (await post(`/api/v1/cards/${card.id}/messages/${wd}/withdraw?projectId=${project.id}`))
+        .statusCode,
+    ).toBe(409);
+    const emptyClaim = await post(
+      `/api/v1/cards/${card.id}/messages/claim-next?projectId=${project.id}`,
+    );
+    expect((emptyClaim.json() as { message: unknown }).message).toBeNull();
+    const history = await server.inject({
+      method: 'GET',
+      url: `/api/v1/cards/${card.id}/history?projectId=${project.id}`,
+      headers: { cookie: cookieHeader() },
+    });
+    expect(
+      (history.json() as { entries: Array<{ body: string }> }).entries.map((e) => e.body),
+    ).toEqual(['one']);
+  });
+});

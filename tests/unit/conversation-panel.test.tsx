@@ -9,7 +9,15 @@ import * as api from '../../src/client/conversation-api.js';
 
 vi.mock('../../src/client/conversation-api.js', async (orig) => {
   const actual = await orig<typeof import('../../src/client/conversation-api.js')>();
-  return { ...actual, fetchHistory: vi.fn(), fetchDraft: vi.fn(), saveDraft: vi.fn() };
+  return {
+    ...actual,
+    fetchHistory: vi.fn(),
+    fetchDraft: vi.fn(),
+    saveDraft: vi.fn(),
+    fetchQueuedMessages: vi.fn(),
+    enqueueMessage: vi.fn(),
+    withdrawQueuedMessage: vi.fn(),
+  };
 });
 
 let container: HTMLDivElement;
@@ -42,6 +50,65 @@ beforeEach(() => {
     ],
     hasMore: false,
     nextBeforeSeq: null,
+  });
+  vi.mocked(api.fetchQueuedMessages).mockResolvedValue({
+    messages: [
+      {
+        id: 7,
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        seq: 1,
+        body: 'pending',
+        deliveryKind: 'queued',
+        status: 'queued',
+        clientIntent: 'q1',
+        draftPurpose: null,
+        draftRevision: null,
+        historyEntryId: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        claimedAt: null,
+        deliveredAt: null,
+      },
+    ],
+  });
+  vi.mocked(api.enqueueMessage).mockResolvedValue({
+    message: {
+      id: 8,
+      user: 'owner',
+      projectId: 1,
+      cardId: 2,
+      seq: 2,
+      body: 'typed',
+      deliveryKind: 'queued',
+      status: 'queued',
+      clientIntent: 'q2',
+      draftPurpose: 'follow-up',
+      draftRevision: 3,
+      historyEntryId: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      claimedAt: null,
+      deliveredAt: null,
+    },
+  });
+  vi.mocked(api.withdrawQueuedMessage).mockResolvedValue({
+    message: {
+      id: 7,
+      user: 'owner',
+      projectId: 1,
+      cardId: 2,
+      seq: 1,
+      body: 'pending',
+      deliveryKind: 'queued',
+      status: 'withdrawn',
+      clientIntent: 'q1',
+      draftPurpose: null,
+      draftRevision: null,
+      historyEntryId: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      claimedAt: null,
+      deliveredAt: null,
+    },
   });
   vi.mocked(api.saveDraft).mockResolvedValue({
     draft: {
@@ -192,5 +259,54 @@ describe('ConversationPanel', () => {
       await new Promise((r) => setTimeout(r, 0));
     });
     expect(container.querySelector('textarea')).toBeNull();
+  });
+});
+
+describe('ConversationPanel queue', () => {
+  it('shows pending queue and queues/withdraws via API', async () => {
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    expect(container.textContent).toContain('pending');
+    const buttons = [...container.querySelectorAll('button')];
+    await act(async () => {
+      buttons.find((b) => b.textContent === 'Withdraw')?.click();
+      await flush();
+    });
+    expect(vi.mocked(api.withdrawQueuedMessage)).toHaveBeenCalledWith(1, 2, 7);
+  });
+});
+describe('ConversationPanel queue submission', () => {
+  it('queues typed draft text with purpose and revision', async () => {
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'queued text');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(vi.mocked(api.enqueueMessage)).toHaveBeenCalledWith(
+      1,
+      2,
+      'queued text',
+      expect.stringContaining('queue-'),
+      'follow-up',
+      3,
+    );
   });
 });

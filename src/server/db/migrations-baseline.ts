@@ -65,6 +65,7 @@ import { approvalResumeKeyMigration } from './migrations-approval-resume-key.js'
 import { workerStepRootIdentityMigration } from './migrations-worker-step-root-identity.js';
 import { operationsAccountingMigration } from './migrations-operations-accounting.js';
 import { conversationMigration } from './migrations-conversation.js';
+import { queuedMessagesMigration } from './migrations-queued-messages.js';
 import { workerStepClaimMigration } from './migrations-worker-step-claim.js';
 import {
   teamExecutionMigration,
@@ -167,4 +168,5 @@ export const allMigrations: readonly Migration[] = [
   workerStepRootIdentityMigration,
   operationsAccountingMigration,
   conversationMigration,
+  queuedMessagesMigration,
 ];

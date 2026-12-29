@@ -15,6 +15,16 @@ import {
   listHistory,
   saveDraft,
 } from '../conversation/store.js';
+import {
+  claimNextQueuedMessage,
+  deliverClaimedMessage,
+  enqueueMessage,
+  listQueuedMessages,
+  reclaimUncertainMessage,
+  markQueuedMessageUncertain,
+  withdrawQueuedMessage,
+  type QueuedMessage,
+} from '../conversation/queue.js';
 
 export interface ConversationRoutesOptions {
   db: AppDatabase;
@@ -171,5 +181,154 @@ export async function conversationRoutes(
         }),
       };
     },
+  );
+
+  interface MsgParams {
+    Params: { cardId: string; messageId: string };
+    Querystring: { projectId?: string };
+  }
+  server.get<MsgParams>(
+    '/api/v1/cards/:cardId/messages',
+    { preHandler: guard },
+    async (request) => {
+      const projectId = parseQueryInt(request.query.projectId, 'projectId');
+      if (projectId === undefined) {
+        throw invalidConversationError('projectId query parameter is required.');
+      }
+      return {
+        messages: listQueuedMessages(db, {
+          user: actor(request),
+          projectId,
+          cardId: parseId(request.params.cardId),
+        }),
+      };
+    },
+  );
+  server.post<
+    MsgParams & {
+      Body: {
+        projectId: number;
+        body: string;
+        deliveryKind?: string;
+        purpose?: string;
+        expectedDraftRevision?: number;
+      };
+    }
+  >('/api/v1/cards/:cardId/messages', { preHandler: guard }, async (request, reply) => {
+    assertCsrf(request);
+    const key = request.headers['idempotency-key'];
+    if (typeof key !== 'string' || key === '') {
+      throw invalidConversationError('idempotency-key header is required.');
+    }
+    const user = actor(request);
+    const before = listQueuedMessagesSafe(
+      db,
+      user,
+      request.body.projectId,
+      parseId(request.params.cardId),
+    );
+    const message: QueuedMessage = enqueueMessage(
+      db,
+      {
+        user,
+        projectId: request.body.projectId,
+        cardId: parseId(request.params.cardId),
+        body: request.body.body,
+        clientIntent: key,
+        deliveryKind: request.body.deliveryKind,
+        purpose: request.body.purpose,
+        expectedDraftRevision: request.body.expectedDraftRevision,
+      },
+      { actor: user, now: options.now },
+    );
+    return reply.code(before.some((m) => m.id === message.id) ? 200 : 201).send({ message });
+  });
+  function listQueuedMessagesSafe(
+    db: AppDatabase,
+    user: string,
+    projectId: number,
+    cardId: number,
+  ): QueuedMessage[] {
+    try {
+      return listQueuedMessages(db, { user, projectId, cardId });
+    } catch {
+      return [];
+    }
+  }
+  server.post<MsgParams & { Querystring: { projectId?: string } }>(
+    '/api/v1/cards/:cardId/messages/claim-next',
+    { preHandler: guard },
+    async (request) => {
+      assertCsrf(request);
+      const user = actor(request);
+      const projectId = parseQueryInt(request.query.projectId, 'projectId');
+      if (projectId === undefined) {
+        throw invalidConversationError('projectId query parameter is required.');
+      }
+      return {
+        message: claimNextQueuedMessage(
+          db,
+          { user, projectId, cardId: parseId(request.params.cardId) },
+          { actor: user, now: options.now },
+        ),
+      };
+    },
+  );
+  const byId = (
+    request: {
+      params: { cardId: string; messageId: string };
+      query: { projectId?: string };
+      headers: Record<string, unknown>;
+      cookies: Record<string, string | undefined>;
+    },
+    fn: (user: string, projectId: number, cardId: number, messageId: number) => unknown,
+  ): unknown => {
+    assertCsrf(request);
+    const user = actor(request);
+    const projectId = parseQueryInt(request.query.projectId, 'projectId');
+    if (projectId === undefined) {
+      throw invalidConversationError('projectId query parameter is required.');
+    }
+    return fn(user, projectId, parseId(request.params.cardId), parseId(request.params.messageId));
+  };
+  server.post<MsgParams>(
+    '/api/v1/cards/:cardId/messages/:messageId/withdraw',
+    { preHandler: guard },
+    async (request) =>
+      byId(request, (u, p, c, m) => ({
+        message: withdrawQueuedMessage(db, { user: u, projectId: p, cardId: c, messageId: m }),
+      })),
+  );
+  server.post<MsgParams>(
+    '/api/v1/cards/:cardId/messages/:messageId/deliver',
+    { preHandler: guard },
+    async (request) =>
+      byId(request, (u, p, c, m) => ({
+        message: deliverClaimedMessage(
+          db,
+          { user: u, projectId: p, cardId: c, messageId: m },
+          { actor: u, now: options.now },
+        ),
+      })),
+  );
+  server.post<MsgParams>(
+    '/api/v1/cards/:cardId/messages/:messageId/uncertain',
+    { preHandler: guard },
+    async (request) =>
+      byId(request, (u, p, c, m) => ({
+        message: markQueuedMessageUncertain(db, { user: u, projectId: p, cardId: c, messageId: m }),
+      })),
+  );
+  server.post<MsgParams>(
+    '/api/v1/cards/:cardId/messages/:messageId/reclaim',
+    { preHandler: guard },
+    async (request) =>
+      byId(request, (u, p, c, m) => ({
+        message: reclaimUncertainMessage(
+          db,
+          { user: u, projectId: p, cardId: c, messageId: m },
+          { actor: u, now: options.now },
+        ),
+      })),
   );
 }

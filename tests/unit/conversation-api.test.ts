@@ -66,3 +66,21 @@ describe('conversation-api', () => {
     await expect(fetchDraft(1, 2, 'follow-up')).rejects.toBeInstanceOf(ConversationApiError);
   });
 });
+import {
+  fetchQueuedMessages,
+  enqueueMessage,
+  withdrawQueuedMessage,
+} from '../../src/client/conversation-api.js';
+describe('queued message client', () => {
+  it('calls messages endpoints with CSRF and idempotency key', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ messages: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchQueuedMessages(1, 2);
+    expect(fetchMock.mock.calls[0]?.[0]).toContain('/api/v1/cards/2/messages?projectId=1');
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ message: { id: 1 } }) });
+    await enqueueMessage(1, 2, 'hi', 'intent-1', 'follow-up', 3);
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toMatchObject({ 'idempotency-key': 'intent-1' });
+    await withdrawQueuedMessage(1, 2, 9);
+    expect(fetchMock.mock.calls[2]?.[0]).toContain('/withdraw?projectId=1');
+  });
+});
