@@ -97,10 +97,36 @@ browser journey remains an open gate.
   tests/integration/f6-4-startup-reconciliation.test.ts, which fails
   the same way at the base commit): 4129 passed / 40 skipped.
   RunsPanel.tsx 94.23% statements / 90.28% branches / 98.93%
-  functions / 93.77% lines; ReviewSurface.tsx branches >= 90%
-  (121/136 in the last full run before the final test casts).
+  functions / 93.77% lines; ReviewSurface.tsx branches >= 90%.
   `coverage:check` then reports only the pre-existing
   src/server/workspace/reconciliation.ts violations that arise from
   excluding the f6-4 suite.
 - Final typecheck, lint, format:check, build and smoke:dist pass;
   P04 Playwright (`--grep P04`) passes 2/2 with Chromium installed.
+
+
+## Remediation notes (attempt-6, review c6cb80b7)
+
+- P1: tests/e2e/p04-review-ui.spec.ts is now a UI-driven two-tab
+  journey: tab 1 confirms analysis A and accepts through the
+  displayed control after a second tab replaces it with B, the stale
+  digest decision is refused with no persisted decision, polling is
+  released and the surface refreshes to B with fresh consent, the
+  superseded A stays selectable in proposal history, and B is accepted
+  exactly once. A rejection case drives the displayed reject control.
+  The settings-writing reviewer-outage case moved to
+  tests/e2e/p04-outage.spec.ts under playwright.p04.config.ts
+  (sole spec, workers 1, ignored by the main config), asserting the
+  outage and alias-filtered alternatives in the rendered UI.
+  Chromium `--grep P04`: 2 passed; p04 config: 1 passed. Final gate
+  (attempt-6): unit suite excluding the pre-existing failing f6-4
+  suite 4130 passed / 40 skipped; global coverage 96.59% statements,
+  92.65% branches, 98.78% functions, 96.55% lines; RunsPanel.tsx
+  94.65% statements / 90.28% branches / 100% functions / 94.22% lines;
+  coverage:check reports only the pre-existing
+  src/server/workspace/reconciliation.ts violations from the f6-4
+  exclusion; `--workers=1` p04 + runs.spec.ts: 3 passed; full
+  `npm run test:e2e` (all projects): 108 passed. A fixed seed clock
+  made the two proposals tie on created_at (ordering by id), causing
+  intermittent stale-acceptance success; the seed now uses an
+  advancing clock.

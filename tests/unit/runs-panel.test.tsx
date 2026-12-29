@@ -2334,3 +2334,63 @@ describe('runs panel � P04 parent decision handlers', () => {
     });
   });
 });
+
+describe('runs panel � P04 stale conflict via parent refresh-current', () => {
+  it('stale alert focuses heading; refresh-current reads only the new pin and accepts B', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_acceptance', stateVersion: 7 }));
+    state.reviewSurfaceByRun = { 50: reviewSurfaceFor(50, 7, 'digest-A') };
+    await openCard(10);
+    await settle();
+    setCheckbox('review-accept-confirm');
+    expect((byTestId('review-accept-analysis') as HTMLButtonElement).disabled).toBe(false);
+    // Second tab advances the server beyond the parent detail version.
+    state.reviewSurfaceByRun = { 50: reviewSurfaceFor(50, 9, 'digest-B') };
+    bumpRun(50, {});
+    state.eventPages = [
+      {
+        events: [
+          {
+            seq: 1,
+            eventId: 'evt-p04-stale',
+            type: 'run.transitioned',
+            version: 1,
+            occurredAt: '2026-06-01T12:00:00.000Z',
+            actor: 'owner',
+            payload: { runId: 50 },
+          },
+        ],
+        nextCursor: 1,
+      },
+    ];
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await settle(10);
+    expect(text('review-stale')).toContain('Run was modified since it was read');
+    expect(document.activeElement).toBe(byTestId('review-heading'));
+    expect(byTestId('review-accept-confirm')).toBeNull();
+    // Refresh-current reloads the detail to the server version; surface is B.
+    bumpRun(50, {});
+    state.reviewSurfaceByRun = { 50: reviewSurfaceFor(50, 9, 'digest-B') };
+    const before = calls.length;
+    click('review-refresh-current');
+    await settle(10);
+    const reviewCalls = calls.slice(before).filter((c) => c.url.includes('/review'));
+    expect(reviewCalls.length).toBeGreaterThan(0);
+    expect(reviewCalls.every((c) => c.url.includes('expectedStateVersion=9'))).toBe(true);
+    expect(text('review-digest')).toContain('digest-B');
+    setCheckbox('review-accept-confirm');
+    click('review-accept-analysis');
+    await settle(10);
+    const acceptance = calls.find(
+      (c) => c.url === '/api/v1/runs/50/acceptance' && c.init?.method === 'POST',
+    );
+    expect(acceptance).toBeTruthy();
+    expect(JSON.parse(String(acceptance?.init?.body))).toMatchObject({
+      proposalDigest: 'digest-B',
+    });
+  });
+});

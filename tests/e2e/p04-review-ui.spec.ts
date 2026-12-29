@@ -1,16 +1,27 @@
 /**
- * P04 (D1c) two-tab browser journey.
+ * P04 (D1c) two-tab browser journey, driven through the displayed UI.
  *
- * Tab 1 reads the review surface for a run in `executing`. A second
- * tab then replaces the proposal (production `submitRunProposal`,
- * verified review, transition to `awaiting_acceptance` — the same
- * production stores the review-acceptance fixture uses, driven
- * between tab actions). Tab 1's pinned read is refused as stale with
- * a reason and a fresh read link; the fresh surface shows the new
- * proposal while prior history is preserved; tab 1 confirms and
- * accepts the fresh analysis exactly once (a duplicate acceptance is
- * refused). A second case asserts reviewer-outage alternatives come
- * from policy filtered by configured aliases.
+ * Delivery acceptance (docs/post-m1-design/delivery.md, P04 row): a
+ * second tab replaces a proposal during inspection; the stale
+ * decision is rejected, prior history is preserved, and the fresh
+ * analysis is accepted exactly once.
+ *
+ * Tab 1 inspects analysis A and confirms it. A second tab (same
+ * signed-in context) replaces A with B through the production stores
+ * (submitRunProposal + verified review + transitions, as in
+ * review-acceptance.spec.ts). Tab 1's events polling is held so the
+ * surface stays pinned to A; tab 1 clicks the displayed Accept
+ * control for A and the stale digest decision is refused with no
+ * persisted decision. Polling is released, the surface refreshes to
+ * B with fresh (unchecked) consent, the superseded A remains
+ * selectable in the proposal history, and tab 1 confirms and accepts
+ * B exactly once.
+ *
+ * A second case drives rejection through the displayed control.
+ *
+ * The reviewer-outage case writes provider settings and lives in
+ * p04-outage.spec.ts under playwright.p04.config.ts, so it never
+ * touches the shared default E2E database.
  */
 import { expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
@@ -19,8 +30,8 @@ import { signIn } from './helpers.js';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import {
   createRun,
-  freezePlanRevision,
   getRun,
+  freezePlanRevision,
   savePlanRevision,
   transitionRun,
 } from '../../src/server/runs/store.js';
@@ -32,12 +43,23 @@ import {
   completeReviewerInvocation,
   recordVerifiedReview,
 } from '../../src/server/review/invocations.js';
-import { ensureOpenFlowIssue } from '../../src/server/review/flow-issues.js';
-import { saveProviderSettings } from '../../src/server/provider/settings.js';
-import { CSRF_COOKIE_NAME } from '../../src/shared/auth-contract.js';
-import { CSRF_HEADER_NAME } from '../../src/server/auth/csrf.js';
 
-const DEPS = { now: (): Date => new Date('2026-12-16T12:00:00.000Z'), actor: 'owner' };
+// Advancing clock: proposal ordering in listProposals ties on
+// created_at then id, so a fixed timestamp would make the "latest"
+// proposal nondeterministic between the two tabs' proposals.
+let clockMs = Date.parse('2026-12-16T12:00:00.000Z');
+const DEPS = {
+  now: (): Date => new Date((clockMs += 1000)),
+  actor: 'owner',
+};
+
+interface Seeded {
+  runId: number;
+  cardId: number;
+  alias: string;
+  proposalId: string;
+  proposalDigest: string;
+}
 
 function basePlan(): PlanRevisionInput {
   return {
@@ -59,61 +81,14 @@ function basePlan(): PlanRevisionInput {
   };
 }
 
-function seedExecuting(suffix: string): { runId: number; stateVersion: number } {
+/** Submit an analysis proposal, verify it, and move to awaiting_acceptance. Requires state `executing`. */
+function submitAndVerify(
+  runId: number,
+  summary: string,
+): { proposalId: string; proposalDigest: string } {
   const app: AppDatabase = openDatabase({ path: E2E_DB_PATH });
   try {
-    const projectId = Number(
-      app
-        .statement(
-          'INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES (?, ?, 0, ?, 1)',
-        )
-        .run(`e2e-p04-${suffix}`, `/tmp/e2e-p04-${suffix}`, DEPS.now().toISOString())
-        .lastInsertRowid,
-    );
-    const cardId = Number(
-      app
-        .statement(
-          "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'P04 e2e', '', 'open', 1, ?, ?)",
-        )
-        .run(projectId, DEPS.now().toISOString(), DEPS.now().toISOString()).lastInsertRowid,
-    );
-    let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
-    run = transitionRun(
-      app,
-      run.id,
-      { to: 'planning', expectedStateVersion: run.stateVersion },
-      DEPS,
-    );
-    const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
-    freezePlanRevision(app, run.id, revision.revision, DEPS);
-    run = transitionRun(
-      app,
-      run.id,
-      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
-      DEPS,
-    );
-    run = transitionRun(
-      app,
-      run.id,
-      { to: 'executing', expectedStateVersion: run.stateVersion },
-      DEPS,
-    );
-    return { runId: run.id, stateVersion: run.stateVersion };
-  } finally {
-    app.close();
-  }
-}
-
-/** Second tab: submit a fresh analysis proposal, verify it, and move to awaiting_acceptance. */
-function replaceProposal(suffix: string, runId: number): { proposalDigest: string } {
-  const app: AppDatabase = openDatabase({ path: E2E_DB_PATH });
-  try {
-    const proposal = submitRunProposal(
-      app,
-      runId,
-      { analysisResult: { summary: `fresh ${suffix}` } },
-      DEPS,
-    ).proposal;
+    const proposal = submitRunProposal(app, runId, { analysisResult: { summary } }, DEPS).proposal;
     const stored = listProposals(app, { runId }).find((row) => row.id === proposal.id)!;
     const invocation = claimReviewerInvocation(
       app,
@@ -160,118 +135,170 @@ function replaceProposal(suffix: string, runId: number): { proposalDigest: strin
       },
       DEPS,
     );
-    return { proposalDigest: proposal.proposalDigest };
+    return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };
   } finally {
     app.close();
   }
 }
 
-async function csrf(page: Page): Promise<string> {
-  const cookies = await page.context().cookies();
-  return cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value ?? '';
+/** Seed a run in `awaiting_acceptance` with one verified analysis proposal. */
+function seedAwaitingAcceptance(suffix: string, summary: string): Seeded {
+  const app: AppDatabase = openDatabase({ path: E2E_DB_PATH });
+  try {
+    const alias = `e2e-p04-${suffix}`;
+    const projectId = Number(
+      app
+        .statement(
+          'INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES (?, ?, 0, ?, 1)',
+        )
+        .run(alias, `/tmp/${alias}`, DEPS.now().toISOString()).lastInsertRowid,
+    );
+    const cardId = Number(
+      app
+        .statement(
+          "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'P04 e2e', '', 'open', 1, ?, ?)",
+        )
+        .run(projectId, DEPS.now().toISOString(), DEPS.now().toISOString()).lastInsertRowid,
+    );
+    let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, run.id, revision.revision, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const { proposalId, proposalDigest } = submitAndVerify(run.id, summary);
+    return { runId: run.id, cardId, alias, proposalId, proposalDigest };
+  } finally {
+    app.close();
+  }
 }
 
-test('P04 two-tab: stale confirmation refused, fresh analysis accepted once', async ({
+/** Second tab replaces the current proposal: back to executing, then a fresh verified proposal. */
+function replaceProposal(
+  runId: number,
+  summary: string,
+): { proposalId: string; proposalDigest: string } {
+  const app: AppDatabase = openDatabase({ path: E2E_DB_PATH });
+  try {
+    const current = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'executing',
+        expectedStateVersion: current.stateVersion,
+        reason: 'replacement attempt',
+      },
+      DEPS,
+    );
+    return submitAndVerify(runId, summary);
+  } finally {
+    app.close();
+  }
+}
+
+async function openRun(page: Page, seeded: Seeded): Promise<void> {
+  await page.getByTestId('project-select').selectOption({ label: seeded.alias });
+  await page.getByTestId(`card-${seeded.cardId}`).click();
+  await page.getByTestId(`run-${seeded.runId}`).click();
+  await expect(page.getByTestId('review-digest')).toContainText(seeded.proposalDigest, {
+    timeout: 15_000,
+  });
+}
+
+async function proposals(page: Page, runId: number): Promise<Array<Record<string, unknown>>> {
+  const res = await page.request.get(`/api/v1/runs/${runId}/proposals`);
+  expect(res.status()).toBe(200);
+  return ((await res.json()) as { proposals: Array<Record<string, unknown>> }).proposals;
+}
+
+test('P04 two-tab: stale acceptance refused, history preserved, fresh analysis accepted once', async ({
   context,
 }) => {
   const suffix = randomUUID().slice(0, 8);
-  const seeded = seedExecuting(suffix);
+  const seeded = seedAwaitingAcceptance(suffix, `analysis A ${suffix}`);
   const tab1 = await context.newPage();
   await signIn(tab1);
+  // Hold tab 1's event polling from the start so its surface stays
+  // pinned to A while the second tab replaces the proposal.
+  let holdEvents = true;
+  await tab1.route('**/api/v1/events**', async (route) => {
+    if (holdEvents) {
+      await route.abort();
+    } else {
+      await route.continue();
+    }
+  });
+  await openRun(tab1, seeded);
+  // Confirm analysis A through the displayed consent control.
+  await tab1.getByTestId('review-accept-confirm').check();
+  await expect(tab1.getByTestId('review-accept-analysis')).toBeEnabled();
+
   const tab2 = await context.newPage(); // shares the signed-in context (second tab)
+  await tab2.goto('/');
+  await expect(tab2.getByTestId('shell-header')).toBeVisible({ timeout: 15_000 });
+  await openRun(tab2, seeded);
+  const replacement = replaceProposal(seeded.runId, `analysis B ${suffix}`);
+  expect(replacement.proposalDigest).not.toBe(seeded.proposalDigest);
 
-  const first = await tab1.request.get(
-    `/api/v1/runs/${seeded.runId}/review?expectedStateVersion=${seeded.stateVersion}`,
-  );
-  expect(first.status()).toBe(200);
-  const firstBody = (await first.json()) as { latestProposal: unknown };
-  expect(firstBody.latestProposal).toBeNull();
+  // Tab 1 still shows A; clicking the displayed Accept submits A's
+  // digest and the server refuses the stale decision.
+  await expect(tab1.getByTestId('review-digest')).toContainText(seeded.proposalDigest);
+  await tab1.getByTestId('review-accept-analysis').click();
+  await expect(tab1.getByTestId('error-strip')).toBeVisible({ timeout: 15_000 });
+  const afterStale = await proposals(tab1, seeded.runId);
+  expect(afterStale.find((p) => p.id === replacement.proposalId)?.status).not.toBe('accepted');
+  expect(afterStale.filter((p) => p.status === 'accepted')).toHaveLength(0);
 
-  const { proposalDigest } = replaceProposal(suffix, seeded.runId);
-
-  const stale = await tab1.request.get(
-    `/api/v1/runs/${seeded.runId}/review?expectedStateVersion=${seeded.stateVersion}`,
-  );
-  expect(stale.status()).toBe(409);
-  const staleBody = (await stale.json()) as { error: string; reason: string; readLink: string };
-  expect(staleBody.error).toBe('stale_version');
-  expect(staleBody.reason).toContain('modified since');
-  expect(staleBody.readLink).toBe(`/api/v1/runs/${seeded.runId}/review`);
-
-  const fresh = await tab1.request.get(staleBody.readLink);
-  expect(fresh.status()).toBe(200);
-  const freshBody = (await fresh.json()) as {
-    latestProposal: { proposalDigest: string };
-    eligibleActions: string[];
-  };
-  expect(freshBody.latestProposal.proposalDigest).toBe(proposalDigest);
-  expect(freshBody.eligibleActions).toContain('accept-analysis');
-
-  const headers = { [CSRF_HEADER_NAME]: await csrf(tab1), 'idempotency-key': randomUUID() };
-  const accepted = await tab1.request.post(`/api/v1/runs/${seeded.runId}/acceptance`, {
-    data: { proposalDigest },
-    headers,
+  // Release polling: the surface refreshes to B, consent is fresh.
+  holdEvents = false;
+  await expect(tab1.getByTestId('review-digest')).toContainText(replacement.proposalDigest, {
+    timeout: 15_000,
   });
-  expect(accepted.status()).toBeLessThan(300);
-  const duplicate = await tab2.request.post(`/api/v1/runs/${seeded.runId}/acceptance`, {
-    data: { proposalDigest },
-    headers: { [CSRF_HEADER_NAME]: await csrf(tab2), 'idempotency-key': randomUUID() },
-  });
-  expect(duplicate.status()).toBeGreaterThanOrEqual(400);
-  const app: AppDatabase = openDatabase({ path: E2E_DB_PATH });
-  try {
-    const count = app
-      .statement<{ c: number }>(
-        "SELECT COUNT(*) AS c FROM proposals WHERE run_id = ? AND status = 'accepted'",
-      )
-      .get(seeded.runId)!.c;
-    expect(count).toBe(1);
-  } finally {
-    app.close();
-  }
+  await expect(tab1.getByTestId('review-accept-confirm')).not.toBeChecked();
+
+  // Prior history is preserved: A remains selectable and its analysis
+  // is still visible.
+  await tab1.getByTestId('review-proposal-picker').selectOption({ value: seeded.proposalId });
+  await expect(tab1.getByTestId('review-digest')).toContainText(seeded.proposalDigest);
+  await expect(tab1.getByTestId('review-analysis')).toContainText(`analysis A ${suffix}`);
+  await expect(tab1.getByTestId('review-accept-analysis')).toHaveCount(0);
+
+  // Back to B, new consent, accept exactly once.
+  await tab1.getByTestId('review-proposal-picker').selectOption({ value: replacement.proposalId });
+  await tab1.getByTestId('review-accept-confirm').check();
+  await tab1.getByTestId('review-accept-analysis').click();
+  await expect(tab1.getByTestId('run-detail-state')).toHaveText('Accepted', { timeout: 15_000 });
+  const final = await proposals(tab1, seeded.runId);
+  const accepted = final.filter((p) => p.status === 'accepted');
+  expect(accepted).toHaveLength(1);
+  expect(accepted[0]?.id).toBe(replacement.proposalId);
 });
 
-test('P04 reviewer outage: authorized alternatives filtered by configured aliases', async ({
+test('P04 rejection through the displayed control returns the run to executing', async ({
   page,
 }) => {
   const suffix = randomUUID().slice(0, 8);
-  const seeded = seedExecuting(suffix);
-  const app: AppDatabase = openDatabase({ path: E2E_DB_PATH });
-  try {
-    ensureOpenFlowIssue(
-      app,
-      { runId: seeded.runId, type: 'reviewer_outage', reason: 'down' },
-      { actor: 'owner', now: () => new Date() },
-    );
-    saveProviderSettings(
-      app,
-      {
-        endpoint: 'https://x.example',
-        defaultModel: 'main',
-        models: [
-          { alias: 'main', classification: 'local', operatorConfirmedLocal: true },
-          { alias: 'alt-1', classification: 'local', operatorConfirmedLocal: true },
-        ],
-        roleOverrides: {},
-        reviewerAlternatives: ['alt-1'],
-      },
-      0,
-      { now: () => new Date() },
-    );
-    app
-      .statement(
-        'UPDATE provider_settings SET reviewer_alternatives_json = \'["alt-1","removed-alias"]\' WHERE id = 1',
-      )
-      .run();
-  } finally {
-    app.close();
-  }
+  const seeded = seedAwaitingAcceptance(suffix, `analysis reject ${suffix}`);
   await signIn(page);
-  const res = await page.request.get(`/api/v1/runs/${seeded.runId}/review`);
-  expect(res.status()).toBe(200);
-  const body = (await res.json()) as {
-    reviewerStatus: { state: string; authorizedAlternatives: string[] };
-  };
-  expect(body.reviewerStatus.state).toBe('outage');
-  expect(body.reviewerStatus.authorizedAlternatives).toEqual(['alt-1']);
+  await openRun(page, seeded);
+  await page.getByTestId('review-accept-confirm').check();
+  await page.getByTestId('review-reject-proposal').click();
+  // Acceptance rejection returns the run to executing for a new attempt.
+  await expect(page.getByTestId('run-detail-state')).toHaveText('Executing', { timeout: 15_000 });
 });
