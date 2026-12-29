@@ -238,7 +238,11 @@ export function ReviewSurface({
                       {' '}
                       — reviewer retry attempt {String(surface.reviewerStatus.attemptNumber)}{' '}
                       scheduled (next:{' '}
-                      {new Date(surface.reviewerStatus.nextAttemptAt ?? 0).toISOString()})
+                      {new Date(surface.reviewerStatus.nextAttemptAt ?? 0).toISOString()}
+                      {surface.reviewerStatus.failureCode
+                        ? `, last failure: ${surface.reviewerStatus.failureCode}`
+                        : ''}
+                      )
                     </span>
                   )}
                 {surface.reviewerStatus?.state === 'outage' && (
