@@ -253,7 +253,7 @@ export function ReviewSurface({
                       {surface.reviewerStatus.priorFailures
                         .map(
                           (f) =>
-                            `attempt ${String(f.attemptNumber)} (${f.status}${f.failureCode ? `, ${f.failureCode}` : ''})`,
+                            `${f.invocationId}${f.failureCode ? ` (${f.failureCode})` : ''}${f.terminalAt ? ` at ${f.terminalAt}` : ''}`,
                         )
                         .join('; ')}
                       .
@@ -266,6 +266,15 @@ export function ReviewSurface({
                     {surface.reviewerStatus.outageReason
                       ? `: ${surface.reviewerStatus.outageReason}`
                       : ''}
+                  </span>
+                )}
+                {surface.reviewerStatus?.state === 'outage' && (
+                  <span data-testid="review-reviewer-alternatives">
+                    {' '}
+                    Authorized alternatives:{' '}
+                    {surface.reviewerStatus.authorizedAlternatives.length > 0
+                      ? surface.reviewerStatus.authorizedAlternatives.join(', ')
+                      : 'none'}
                   </span>
                 )}
                 {surface.reviewerStatus?.state === 'active' && (

@@ -102,6 +102,7 @@ const surface: ReviewSurfaceData = {
     failureCode: null,
     outageReason: null,
     priorFailures: [],
+    authorizedAlternatives: [],
   },
   receipts: { decisions: [], checks: [] },
   eligibleActions: ['accept-analysis', 'reject-proposal', 'rerun-review'],

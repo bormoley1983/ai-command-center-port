@@ -90,6 +90,28 @@ describe('P04 review surface', () => {
     expect(s.eligibleActions).not.toContain('rerun-review');
   });
 
+  it('scopes prior failures to failed invocations of the reviewed proposal', () => {
+    const app = seed('reviewing');
+    const cols =
+      '(id, run_id, proposal_id, proposal_digest, plan_revision_id, role, route_alias, route_model, route_classification, operator_confirmed_local, settings_revision, probe_evidence, status, failure_code, failure_reason, result, dispatched_at, terminal_at, service_instance)';
+    const vals =
+      "VALUES (?, 1, ?, 'digest-1', 2, 'reviewer', 'a', 'm', 'cloud', 0, 1, NULL, 'failed', ?, NULL, NULL, ?, ?, 'svc')";
+    app
+      .statement(`INSERT INTO reviewer_invocations ${cols} ${vals}`)
+      .run('inv-old', 'p0', 'auth', NOW, NOW);
+    app
+      .statement(`INSERT INTO reviewer_invocations ${cols} ${vals}`)
+      .run('inv-1', 'p1', 'timeout', NOW, NOW);
+    app
+      .statement(`INSERT INTO reviewer_invocations ${cols} ${vals}`)
+      .run('inv-2', 'p1', 'timeout', NOW, NOW);
+    const s = buildReviewSurface(app, 1)!;
+    expect(s.reviewerStatus.priorFailures).toEqual([
+      { invocationId: 'inv-1', failureCode: 'timeout', terminalAt: NOW },
+      { invocationId: 'inv-2', failureCode: 'timeout', terminalAt: NOW },
+    ]);
+  });
+
   it('offers rerun-review only while reviewer available and cycle not exhausted', () => {
     const ok = buildReviewSurface(seed('reviewing'), 1)!;
     expect(ok.eligibleActions).toContain('rerun-review');
