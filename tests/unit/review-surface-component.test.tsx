@@ -111,6 +111,9 @@ const surface: ReviewSurfaceData = {
 
 vi.mock('../../src/client/runs-api.js', () => ({
   getReviewSurface: vi.fn(),
+  getApplicationSupport: vi
+    .fn()
+    .mockResolvedValue({ available: false, backendId: null, reason: 'disabled' }),
 }));
 
 import { getReviewSurface } from '../../src/client/runs-api.js';

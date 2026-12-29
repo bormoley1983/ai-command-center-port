@@ -492,6 +492,16 @@ export function getReviewSurface(
   return request(`/api/v1/runs/${String(runId)}/review${q}`, { method: 'GET' });
 }
 
+export interface ApplicationSupport {
+  available: boolean;
+  backendId: string | null;
+  reason: string;
+}
+
+export function getApplicationSupport(): Promise<ApplicationSupport> {
+  return request('/api/v1/runs/application-support', { method: 'GET' });
+}
+
 export function dispatchReview(key: string, runId: number): Promise<unknown> {
   return mutate(`/api/v1/runs/${String(runId)}/review`, key, {});
 }

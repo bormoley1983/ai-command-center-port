@@ -6,7 +6,11 @@
  * clears confirmation, drops the old surface, and focuses the heading.
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
-import { getReviewSurface, type ReviewSurface as ReviewSurfaceData } from './runs-api.js';
+import {
+  getApplicationSupport,
+  getReviewSurface,
+  type ReviewSurface as ReviewSurfaceData,
+} from './runs-api.js';
 
 export interface ReviewSurfaceProps {
   runId: number;
@@ -56,6 +60,7 @@ export function ReviewSurface({
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
+  const [applicationUnavailable, setApplicationUnavailable] = useState(false);
   const genRef = useRef(0);
 
   const load = useCallback(async (): Promise<void> => {
@@ -92,6 +97,9 @@ export function ReviewSurface({
 
   useEffect(() => {
     void load();
+    void getApplicationSupport()
+      .then((support) => setApplicationUnavailable(!support.available))
+      .catch(() => setApplicationUnavailable(true));
   }, [load]);
 
   const confirmKey = surface
@@ -154,6 +162,12 @@ export function ReviewSurface({
           >
             Refresh current revision
           </button>
+        </p>
+      )}
+      {applicationUnavailable && (
+        <p role="status" data-testid="application-unavailable">
+          No write support — production writes are disabled on this runtime. Analysis can be
+          accepted or rejected; no files will be changed.
         </p>
       )}
       {surface !== null && (

@@ -75,7 +75,13 @@ import {
   acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
-import { applyIntent } from '../runs/apply-intent.js';
+import {
+  assessApplicationSupport,
+  executeApplication,
+  recoverApplication,
+  requestApplicationIntent,
+} from '../runs/application.js';
+import type { ApplyBackend } from '../workspace/apply.js';
 import { WRITE_KINDS } from '../runs/plan-schema.js';
 import {
   cancelActiveReviewerReview,
@@ -168,6 +174,8 @@ export interface RunRoutesOptions {
   probeDeps?: ProbeDeps;
   /** Injected capability report (tests: flip authority during discovery). */
   capabilities?: import('../capabilities/index.js').CapabilityReport;
+  /** Test-only injected apply backend; production leaves unset so getApplyBackend() (null) fails closed. */
+  applyBackend?: ApplyBackend;
   /**
    * Content-store private-data directory override (tests; production
    * derives it from the database — an in-memory test database has no
@@ -1016,6 +1024,8 @@ function defaultRunWorkspaceRoot(): string {
 
 export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions): Promise<void> {
   const { db } = opts;
+  const backendDeps = (): { backend: ApplyBackend } | Record<string, never> =>
+    opts.applyBackend !== undefined ? { backend: opts.applyBackend } : {};
   const sessionDeps: SessionDeps = opts.sessionDeps ?? {};
   const guard = requireSession(db, sessionDeps);
 
@@ -3814,19 +3824,52 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             expectedRunVersion: body.expectedRunVersion,
           },
           apply: () =>
-            applyIntent(
+            requestApplicationIntent(
               db,
               {
                 runId,
                 proposalDigest: body.proposalDigest,
                 expectedRunVersion: body.expectedRunVersion,
               },
-              { actor, now: opts.now },
+              {
+                actor,
+                now: opts.now,
+                ...backendDeps(),
+              },
             ),
         },
         { now: opts.now },
       );
       return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // P06 D1d: capability block (backend registry only; probes never authorize).
+  server.get('/api/v1/runs/application-support', { preHandler: guard }, async (_request, reply) => {
+    return reply.code(200).send(assessApplicationSupport(backendDeps()));
+  });
+  server.post<{ Params: { id: string } }>(
+    '/api/v1/operations/:id/apply',
+    { preHandler: guard },
+    async (request, reply) => {
+      assertCsrf(request);
+      return reply.code(200).send(
+        executeApplication(db, decodeURIComponent(request.params.id), {
+          ...backendDeps(),
+        }),
+      );
+    },
+  );
+  server.post<{ Params: { id: string } }>(
+    '/api/v1/operations/:id/rollback',
+    { preHandler: guard },
+    async (request, reply) => {
+      assertCsrf(request);
+      return reply.code(200).send(
+        recoverApplication(db, decodeURIComponent(request.params.id), {
+          ...backendDeps(),
+        }),
+      );
     },
   );
 
