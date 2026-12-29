@@ -6,6 +6,7 @@ import {
   saveDraft,
   fetchQueuedMessages,
   enqueueMessage,
+  discardDraft,
   withdrawQueuedMessage,
   type QueuedMessage,
   type ConversationEntry,
@@ -34,6 +35,10 @@ export function ConversationPanel({
   const [queued, setQueued] = useState<QueuedMessage[]>([]);
   const revisionRef = useRef(0);
   const textRef = useRef('');
+  // Bumped when a queue submission takes ownership of the composer: any
+  // autosave timer or in-flight save started before the bump must not
+  // resurrect the queued text as a durable draft.
+  const draftGenerationRef = useRef(0);
 
   const loadQueued = useCallback(async () => {
     try {
@@ -86,15 +91,22 @@ export function ConversationPanel({
     if (status !== 'unsaved') {
       return;
     }
+    const generation = draftGenerationRef.current;
     const timer = setTimeout(() => {
       setStatus('saving');
       void saveDraft(projectId, cardId, purpose, textRef.current, revisionRef.current)
         .then(({ draft }) => {
+          if (draftGenerationRef.current !== generation) {
+            return;
+          }
           revisionRef.current = draft.revision;
           setRevision(draft.revision);
           setStatus('saved');
         })
         .catch((e: unknown) => {
+          if (draftGenerationRef.current !== generation) {
+            return;
+          }
           setStatus(
             e instanceof ConversationApiError && e.status === 409 ? 'changed-elsewhere' : 'unsaved',
           );
@@ -147,22 +159,49 @@ export function ConversationPanel({
       <button
         type="button"
         onClick={() => {
+          const submittedBody = textRef.current;
+          const submittedRevision = revisionRef.current;
+          // Take ownership immediately: bump the generation so any
+          // in-flight autosave is ignored, and drop to idle so the
+          // pending autosave timer is cleared by its effect cleanup.
+          draftGenerationRef.current += 1;
+          setStatus('idle');
           void enqueueMessage(
             projectId,
             cardId,
-            textRef.current,
+            submittedBody,
             `queue-${String(Date.now())}-${String(Math.random())}`,
             purpose,
-            revisionRef.current,
+            submittedRevision,
           )
             .then(async () => {
               setText('');
               textRef.current = '';
               setRevision(0);
               revisionRef.current = 0;
+              setStatus('idle');
+              // Reconcile: a draft save that landed after the enqueue
+              // transaction would have recreated the queued text; discard
+              // only that exact body while the composer is still empty
+              // (newer typing is preserved).
+              try {
+                const { draft } = await fetchDraft(projectId, cardId, purpose);
+                if (draft !== null && draft.body === submittedBody && textRef.current === '') {
+                  await discardDraft(projectId, cardId, purpose);
+                  setRevision(0);
+                  revisionRef.current = 0;
+                }
+              } catch {
+                /* draft reconciliation is best-effort; queue is durable */
+              }
               await loadQueued();
             })
-            .catch(() => setError('Could not queue message.'));
+            .catch(() => {
+              if (textRef.current === submittedBody) {
+                setStatus('unsaved');
+              }
+              setError('Could not queue message.');
+            });
         }}
         disabled={text.trim().length === 0}
       >

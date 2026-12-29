@@ -17,6 +17,7 @@ vi.mock('../../src/client/conversation-api.js', async (orig) => {
     fetchQueuedMessages: vi.fn(),
     enqueueMessage: vi.fn(),
     withdrawQueuedMessage: vi.fn(),
+    discardDraft: vi.fn(),
   };
 });
 
@@ -308,5 +309,211 @@ describe('ConversationPanel queue submission', () => {
       'follow-up',
       3,
     );
+  });
+});
+describe('ConversationPanel queue/autosave race', () => {
+  it('cancels pending autosave on queue and discards a draft recreated with the queued body', async () => {
+    vi.mocked(api.discardDraft).mockResolvedValue({ discarded: true });
+    // Second fetchDraft (queue reconciliation) reports a draft holding the
+    // queued text, as if an in-flight save landed after enqueue.
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'saved',
+        revision: 3,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'queued text',
+        revision: 4,
+        updatedAt: '2026-01-01T00:00:01.000Z',
+      },
+    });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'queued text');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(vi.mocked(api.enqueueMessage)).toHaveBeenCalledWith(
+      1,
+      2,
+      'queued text',
+      expect.stringContaining('queue-'),
+      'follow-up',
+      3,
+    );
+    expect(vi.mocked(api.discardDraft)).toHaveBeenCalledWith(1, 2, 'follow-up');
+    // Wait past the autosave interval: the cancelled timer must not save
+    // an empty (or stale) draft after queuing.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(vi.mocked(api.saveDraft)).not.toHaveBeenCalledWith(
+      1,
+      2,
+      'follow-up',
+      '',
+      expect.anything(),
+    );
+    expect(textarea.value).toBe('');
+  });
+});
+describe('ConversationPanel queue failure paths', () => {
+  it('restores unsaved state when enqueue fails and tolerates reconcile failure', async () => {
+    vi.mocked(api.enqueueMessage).mockRejectedValueOnce(new Error('down'));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'keep me');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(textarea.value).toBe('keep me');
+    expect(container.textContent).toContain('Could not queue message.');
+    // Now enqueue succeeds but reconcile fetchDraft fails: queue still loads.
+    vi.mocked(api.fetchDraft).mockRejectedValueOnce(new Error('down'));
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(textarea.value).toBe('');
+  });
+});
+describe('ConversationPanel queue reconcile mismatch', () => {
+  it('preserves a newer draft whose body differs from the queued text', async () => {
+    vi.mocked(api.discardDraft).mockResolvedValue({ discarded: true });
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'saved',
+        revision: 3,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'newer typing',
+        revision: 4,
+        updatedAt: '2026-01-01T00:00:01.000Z',
+      },
+    });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'queued text');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(vi.mocked(api.discardDraft)).not.toHaveBeenCalled();
+  });
+});
+describe('ConversationPanel stale autosave', () => {
+  it('ignores an autosave that resolves after queue submission took ownership', async () => {
+    let resolveSave: (value: Awaited<ReturnType<typeof api.saveDraft>>) => void = () => undefined;
+    vi.mocked(api.saveDraft).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'in-flight');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(container.textContent).toContain('Saving');
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    await act(async () => {
+      resolveSave({
+        draft: {
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          purpose: 'follow-up',
+          body: 'in-flight',
+          revision: 4,
+          updatedAt: '2026-01-01T00:00:01.000Z',
+        },
+      });
+      await flush();
+    });
+    expect(textarea.value).toBe('');
+    expect(container.textContent).not.toContain('Saved');
   });
 });
