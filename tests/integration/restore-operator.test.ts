@@ -4,12 +4,12 @@
  * and roll back on failure.
  */
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
@@ -37,13 +37,39 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function seed(path: string, marker: string, upToVersion?: number): void {
+// Fixture templates are migrated once per file (in beforeAll) and copied per
+// seed() call. Re-running the full ~85-migration chain twice for every test
+// made this file take >5s under full-suite parallel load on CI runners.
+let templateDir: string;
+let fullTemplate: string;
+let v2Template: string;
+
+function buildTemplate(name: string, upToVersion?: number): string {
+  const path = join(templateDir, name);
   const db = openDatabase({ path });
   runMigrations(
     db,
     upToVersion ? allMigrations.filter((m) => m.version <= upToVersion) : allMigrations,
   );
   db.statement('CREATE TABLE IF NOT EXISTS drill (k TEXT PRIMARY KEY, v TEXT)').run();
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); // single-file template for cpSync
+  db.close();
+  return path;
+}
+
+beforeAll(() => {
+  templateDir = mkdtempSync(join(tmpdir(), 'restore-operator-templates-'));
+  fullTemplate = buildTemplate('full.sqlite');
+  v2Template = buildTemplate('v2.sqlite', 2);
+});
+
+afterAll(() => {
+  rmSync(templateDir, { recursive: true, force: true });
+});
+
+function seed(path: string, marker: string, upToVersion?: number): void {
+  cpSync(upToVersion ? v2Template : fullTemplate, path);
+  const db = openDatabase({ path });
   db.statement('INSERT OR REPLACE INTO drill (k, v) VALUES (?, ?)').run('marker', marker);
   db.close();
 }
@@ -172,6 +198,8 @@ describe('restore-operator', () => {
     rmSync(retainedDir, { recursive: true, force: true });
   });
 
+  // Measured 1401-2089ms isolated (two tsx subprocess boots); exceeds the
+  // 5s default under full-suite parallel load on CI runners (run 52786425886).
   it('CLI: restores via the published command and refuses a corrupt backup', async () => {
     seed(dbPath, 'live');
     seed(backupPath, 'cli-backup');
@@ -194,5 +222,5 @@ describe('restore-operator', () => {
       ),
     ).rejects.toMatchObject({ code: 1 });
     expect(markerOf(dbPath)).toBe('live-again');
-  });
+  }, 20000);
 });

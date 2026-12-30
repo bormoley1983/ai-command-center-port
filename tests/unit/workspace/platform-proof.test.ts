@@ -515,11 +515,27 @@ describe('P05 enablement gate', () => {
       },
     };
     const ws = mkdtempSync(join(tmpdir(), 'p05-clobber-unrel-'));
+    // This test only asserts the swap check; inject the restart stub
+    // instead of running the full SQLite restart proof, which pushed
+    // the test past the 5s timeout under full-suite load (CI run
+    // 52790864169; same fix as 83653e8 for the sibling hook test).
+    const restartRunner = () => ({
+      classification: 'confirmed-postimage' as const,
+      preimageClassification: 'confirmed-preimage' as const,
+      divergentClassification: 'uncertain' as const,
+      deleteTombstone: 'confirmed-postimage' as const,
+      deleteTombstoneEvidence: 'stub',
+      noOpClassification: 'confirmed-preimage' as const,
+      omittedPathClassification: 'uncertain' as const,
+      tombstoneRecreation: 'uncertain' as const,
+      tombstoneRecreationBlocked: true,
+    });
     try {
       const byId = Object.fromEntries(
-        collectPlatformProof(ws, clobberUnrelated, { probe: injectedAvailableProbe }).checks.map(
-          (c) => [c.id, c.passed],
-        ),
+        collectPlatformProof(ws, clobberUnrelated, {
+          probe: injectedAvailableProbe,
+          restartRunner,
+        }).checks.map((c) => [c.id, c.passed]),
       );
       expect(byId['edit-target-swap-rejected']).toBe(false);
     } finally {

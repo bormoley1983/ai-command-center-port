@@ -86,6 +86,7 @@ import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 import { attachmentsMigration } from './migrations-attachments.js';
 import { preferencesMigration } from './migrations-preferences.js';
+import { retentionSurfacesMigration } from './migrations-retention-surfaces.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -179,4 +180,5 @@ export const allMigrations: readonly Migration[] = [
   accessRevisionsMigration,
   attachmentsMigration,
   preferencesMigration,
+  retentionSurfacesMigration,
 ];
