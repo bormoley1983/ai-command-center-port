@@ -228,13 +228,18 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // callback swallows errors so a transient failure cannot kill the
     // process.
     cleanupStagedAttachments(ownedDb);
-    stagedCleanupTimer = setInterval(() => {
-      try {
-        if (ownedDb !== null) { cleanupStagedAttachments(ownedDb); }
-      } catch (e) {
-        console.error(`staged attachment cleanup failed: ${(e as Error).message}`);
-      }
-    }, 60 * 60 * 1000);
+    stagedCleanupTimer = setInterval(
+      () => {
+        try {
+          if (ownedDb !== null) {
+            cleanupStagedAttachments(ownedDb);
+          }
+        } catch (e) {
+          console.error(`staged attachment cleanup failed: ${(e as Error).message}`);
+        }
+      },
+      60 * 60 * 1000,
+    );
     stagedCleanupTimer.unref();
     // Ownership lease: recovery with abandonAll is refused while a
     // fresh lease is held by another process.

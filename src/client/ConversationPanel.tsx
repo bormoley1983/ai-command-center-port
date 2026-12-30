@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { AttachmentList } from './AttachmentList.js';
-import { fetchAttachments, uploadAttachmentFile, type ComposerAttachment } from './attachments-api.js';
+import {
+  fetchAttachments,
+  uploadAttachmentFile,
+  type ComposerAttachment,
+} from './attachments-api.js';
 import {
   ConversationApiError,
   fetchDraft,
@@ -44,21 +48,26 @@ export function ConversationPanel({
   // resurrect the queued text as a durable draft.
   const draftGenerationRef = useRef(0);
 
-  const addDroppedOrPasted = useCallback(async (files: File[]) => {
-    for (const file of files) {
-      try {
-        const rec = await uploadAttachmentFile(projectId, cardId, file);
-        setAttachments((prev) => [...prev, { ...rec, uploadState: 'ready' as const }]);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Upload failed.');
+  const addDroppedOrPasted = useCallback(
+    async (files: File[]) => {
+      for (const file of files) {
+        try {
+          const rec = await uploadAttachmentFile(projectId, cardId, file);
+          setAttachments((prev) => [...prev, { ...rec, uploadState: 'ready' as const }]);
+        } catch (e) {
+          setError(e instanceof Error ? e.message : 'Upload failed.');
+        }
       }
-    }
-  }, [projectId, cardId]);
+    },
+    [projectId, cardId],
+  );
   const loadAttachments = useCallback(async () => {
     try {
       const { attachments: loaded } = await fetchAttachments(projectId, cardId);
       setAttachments(loaded.map((a) => ({ ...a, uploadState: 'ready' as const })));
-    } catch { /* shown on next load */ }
+    } catch {
+      /* shown on next load */
+    }
   }, [projectId, cardId]);
   const loadQueued = useCallback(async () => {
     try {
@@ -167,15 +176,31 @@ export function ConversationPanel({
                   : ''}
         </span>
       </label>
-      <AttachmentList projectId={projectId} cardId={cardId} attachments={attachments} onChange={setAttachments} onError={setError} />
-      {confirmationNeeded && <p role="status">Attachment-only submission queued: confirm what should be analyzed before it is used.</p>}
+      <AttachmentList
+        projectId={projectId}
+        cardId={cardId}
+        attachments={attachments}
+        onChange={setAttachments}
+        onError={setError}
+      />
+      {confirmationNeeded && (
+        <p role="status">
+          Attachment-only submission queued: confirm what should be analyzed before it is used.
+        </p>
+      )}
       <textarea
         aria-label="Draft"
         onPaste={(ev) => {
           const files = Array.from(ev.clipboardData?.files ?? []);
-          if (files.length > 0) { ev.preventDefault(); void addDroppedOrPasted(files); }
+          if (files.length > 0) {
+            ev.preventDefault();
+            void addDroppedOrPasted(files);
+          }
         }}
-        onDrop={(ev) => { ev.preventDefault(); void addDroppedOrPasted(Array.from(ev.dataTransfer.files)); }}
+        onDrop={(ev) => {
+          ev.preventDefault();
+          void addDroppedOrPasted(Array.from(ev.dataTransfer.files));
+        }}
         onDragOver={(ev) => ev.preventDefault()}
         value={text}
         onChange={(ev) => {
@@ -203,7 +228,10 @@ export function ConversationPanel({
             `queue-${String(Date.now())}-${String(Math.random())}`,
             purpose,
             submittedRevision,
-            ((): number[] | undefined => { const ids = attachments.filter((a) => a.uploadState === 'ready').map((a) => a.id); return ids.length > 0 ? ids : undefined; })(),
+            ((): number[] | undefined => {
+              const ids = attachments.filter((a) => a.uploadState === 'ready').map((a) => a.id);
+              return ids.length > 0 ? ids : undefined;
+            })(),
           )
             .then(async (result) => {
               setConfirmationNeeded(result.requiresConfirmation === true);

@@ -246,10 +246,17 @@ export async function conversationRoutes(
     );
     const attachments =
       request.body.attachmentIds !== undefined && request.body.attachmentIds.length > 0
-        ? attachToMessage(db, { user, projectId: request.body.projectId, cardId: parseId(request.params.cardId), messageId: message.id, attachmentIds: request.body.attachmentIds })
+        ? attachToMessage(db, {
+            user,
+            projectId: request.body.projectId,
+            cardId: parseId(request.params.cardId),
+            messageId: message.id,
+            attachmentIds: request.body.attachmentIds,
+          })
         : [];
     return reply.code(before.some((m) => m.id === message.id) ? 200 : 201).send({
-      message, attachments,
+      message,
+      attachments,
       requiresConfirmation: request.body.body.trim().length === 0 && attachments.length > 0,
     });
   });

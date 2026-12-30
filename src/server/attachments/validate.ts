@@ -34,19 +34,34 @@ function unsupported(msg: string): never {
 }
 
 export function sniffAttachment(bytes: Uint8Array, _declared?: string): Sniffed {
-  if (bytes.length === 0) {return { kind: 'unknown', mediaType: 'application/octet-stream' };}
+  if (bytes.length === 0) {
+    return { kind: 'unknown', mediaType: 'application/octet-stream' };
+  }
   if (
     bytes.length >= 24 &&
-    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
   ) {
     const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return { kind: 'image', mediaType: 'image/png', width: v.getUint32(16), height: v.getUint32(20) };
+    return {
+      kind: 'image',
+      mediaType: 'image/png',
+      width: v.getUint32(16),
+      height: v.getUint32(20),
+    };
   }
   if (bytes.length >= 11 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     // SOF0/SOF2: FF C0/C2, length(2), precision(1), height(2), width(2)
     if (bytes[3] === 0xc0 || bytes[3] === 0xc2) {
       const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      return { kind: 'image', mediaType: 'image/jpeg', height: v.getUint16(7), width: v.getUint16(9) };
+      return {
+        kind: 'image',
+        mediaType: 'image/jpeg',
+        height: v.getUint16(7),
+        width: v.getUint16(9),
+      };
     }
     return { kind: 'image', mediaType: 'image/jpeg' };
   }
@@ -54,10 +69,12 @@ export function sniffAttachment(bytes: Uint8Array, _declared?: string): Sniffed 
   // tab/newline/carriage return, and no active markup.
   try {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    const isCleanText = !text.includes('\0') && !text.startsWith('%PDF') &&
+    const isCleanText =
+      !text.includes('\0') &&
+      !text.startsWith('%PDF') &&
       Array.from(text).every((ch) => {
         const code = ch.codePointAt(0) ?? 0;
-        return code >= 0x20 && code !== 0x7f || ch === '\t' || ch === '\n' || ch === '\r';
+        return (code >= 0x20 && code !== 0x7f) || ch === '\t' || ch === '\n' || ch === '\r';
       });
     if (isCleanText) {
       return { kind: 'text', mediaType: 'text/plain' };
@@ -90,13 +107,17 @@ export function validateAttachment(
       (bytes[0] === 0x50 && bytes[1] === 0x4b) || // ZIP/archive
       (bytes[0] === 0x7f && bytes[1] === 0x45)) // ELF
   ) {
-    unsupported(`${name} is not a supported attachment format. Executables and archives are not accepted.`);
+    unsupported(
+      `${name} is not a supported attachment format. Executables and archives are not accepted.`,
+    );
   }
   if (
     sniffed.kind === 'text' &&
     /^\s*<(script|html|!doctype|svg|iframe)/i.test(new TextDecoder().decode(bytes.slice(0, 256)))
   ) {
-    unsupported(`${name} looks like active markup, which is not accepted. Attach a plain-text file instead.`);
+    unsupported(
+      `${name} looks like active markup, which is not accepted. Attach a plain-text file instead.`,
+    );
   }
   if (sniffed.kind === 'image' && sniffed.width !== undefined && sniffed.height !== undefined) {
     if (sniffed.width * sniffed.height > ATTACHMENT_LIMITS.maxDecodedPixels) {

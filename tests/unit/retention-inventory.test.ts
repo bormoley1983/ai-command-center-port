@@ -154,7 +154,10 @@ describe('retention contract — pinned category facts (ADR 0010 §3)', () => {
       'conversation_entries',
       'conversation_queued_messages',
     ]);
-    expect(names.filter((name) => name.includes('attachment'))).toEqual(['attachment_links', 'attachments']);
+    expect(names.filter((name) => name.includes('attachment'))).toEqual([
+      'attachment_links',
+      'attachments',
+    ]);
   });
 
   it('binds usage evidence to its invocation (invocation_usage FK -> reviewer_invocations)', () => {

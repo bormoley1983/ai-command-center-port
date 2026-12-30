@@ -7,6 +7,16 @@ import { createRoot, type Root } from 'react-dom/client';
 import { ConversationPanel } from '../../src/client/ConversationPanel.js';
 import * as api from '../../src/client/conversation-api.js';
 
+import * as attachmentsApi from '../../src/client/attachments-api.js';
+
+vi.mock('../../src/client/attachments-api.js', (): Record<string, unknown> => ({
+  fetchAttachments: vi.fn(),
+  uploadAttachmentFile: vi.fn(),
+  removeAttachment: vi.fn(),
+  attachmentPreviewUrl: vi.fn(() => '/preview'),
+  formatSize: (bytes: number) => `${String(bytes)} B`,
+}));
+
 vi.mock('../../src/client/conversation-api.js', async (orig) => {
   const actual = await orig<typeof import('../../src/client/conversation-api.js')>();
   return {
@@ -110,6 +120,23 @@ beforeEach(() => {
       claimedAt: null,
       deliveredAt: null,
     },
+  });
+  vi.mocked(attachmentsApi.fetchAttachments).mockResolvedValue({ attachments: [] });
+  vi.mocked(attachmentsApi.uploadAttachmentFile).mockResolvedValue({
+    id: 42,
+    user: 'owner',
+    projectId: 1,
+    cardId: 2,
+    displayName: 'dropped.txt',
+    mediaType: 'text/plain',
+    kind: 'text',
+    size: 3,
+    width: null,
+    height: null,
+    sha256: 'x',
+    state: 'staged',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    inlinePreview: true,
   });
   vi.mocked(api.saveDraft).mockResolvedValue({
     draft: {
@@ -596,5 +623,162 @@ describe('ConversationPanel typing while enqueue pending', () => {
     );
     expect(textarea.value).toBe('newer typing');
     expect(vi.mocked(api.discardDraft)).not.toHaveBeenCalled();
+  });
+
+  it('uploads dropped files and submits attachment-only queues with confirmation', async () => {
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    const file = new File(['abc'], 'dropped.txt', { type: 'text/plain' });
+    await act(async () => {
+      const drop = new Event('drop', { bubbles: true, cancelable: true });
+      Object.assign(drop, { dataTransfer: { files: [file] } });
+      textarea.dispatchEvent(drop);
+    });
+    await flush();
+    expect(attachmentsApi.uploadAttachmentFile).toHaveBeenCalledWith(1, 2, file);
+    expect(container.textContent).toContain('dropped.txt');
+    vi.mocked(api.enqueueMessage).mockResolvedValue({
+      message: {
+        id: 9,
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        seq: 3,
+        body: 'attachment brief',
+        deliveryKind: 'queued',
+        status: 'queued',
+        clientIntent: 'q3',
+        draftPurpose: 'follow-up',
+        draftRevision: null,
+        historyEntryId: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        claimedAt: null,
+        deliveredAt: null,
+      },
+      requiresConfirmation: true,
+    } as never);
+    const queueBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Queue follow-up',
+    )!;
+    expect(queueBtn.hasAttribute('disabled')).toBe(false);
+    await act(async () => {
+      queueBtn.click();
+    });
+    await flush();
+    expect(api.enqueueMessage).toHaveBeenCalledWith(
+      1,
+      2,
+      'saved',
+      expect.any(String),
+      'follow-up',
+      expect.any(Number),
+      [42],
+    );
+    expect(container.textContent).toContain('Attachment-only submission queued');
+  });
+
+  it('keeps rendering when attachment loading fails', async () => {
+    vi.mocked(attachmentsApi.fetchAttachments).mockRejectedValue(new Error('down'));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    expect(container.textContent).toContain('Conversation');
+  });
+
+  it('pastes files, tolerates drag-over, and reports non-Error upload failures', async () => {
+    vi.mocked(attachmentsApi.uploadAttachmentFile).mockRejectedValueOnce('boom');
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    expect(attachmentsApi.fetchAttachments).toHaveBeenCalledWith(1, 2);
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    const file = new File(['x'], 'pasted.txt', { type: 'text/plain' });
+    await act(async () => {
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      Object.assign(paste, { clipboardData: { files: [file] } });
+      textarea.dispatchEvent(paste);
+    });
+    await flush();
+    expect(container.textContent).toContain('Upload failed.');
+    await act(async () => {
+      textarea.dispatchEvent(new Event('dragover', { bubbles: true, cancelable: true }));
+    });
+  });
+
+  it('surfaces withdraw and enqueue failures', async () => {
+    vi.mocked(api.withdrawQueuedMessage).mockRejectedValue(new Error('nope'));
+    vi.mocked(api.enqueueMessage).mockRejectedValue(new Error('queue down'));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const withdrawBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Withdraw',
+    )!;
+    await act(async () => {
+      withdrawBtn.click();
+    });
+    await flush();
+    expect(container.textContent).toContain('Could not withdraw queued message.');
+    const queueBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Queue follow-up',
+    )!;
+    await act(async () => {
+      queueBtn.click();
+    });
+    await flush();
+    expect(container.textContent).toContain('Could not queue message.');
+  });
+
+  it('ignores a late draft response after unmount', async () => {
+    let resolveDraft!: (v: unknown) => void;
+    vi.mocked(api.fetchDraft).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveDraft = resolve;
+      }) as never,
+    );
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await act(async () => {
+      root?.unmount();
+    });
+    resolveDraft({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'late',
+        revision: 9,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    await flush();
+    expect(container.textContent).not.toContain('Could not load draft.');
+  });
+
+  it('pastes without clipboard data are a no-op', async () => {
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      textarea.dispatchEvent(new Event('paste', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(attachmentsApi.uploadAttachmentFile).not.toHaveBeenCalled();
   });
 });
