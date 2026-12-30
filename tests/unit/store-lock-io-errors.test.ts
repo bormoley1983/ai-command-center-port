@@ -1,8 +1,12 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 
 // In-memory fs where exclusive writes fail with a non-contention error
 // (EACCES) to prove such errors propagate instead of being treated as
 // a contended lock.
+const path = join(tmpdir(), randomUUID());
 const files = new Map<string, string>();
 vi.mock('node:fs', () => ({
   writeFileSync: (path: string, data: string, options?: { flag?: string }) => {
@@ -64,14 +68,14 @@ import { withStoreLock } from '../../src/server/store-lock.js';
 describe('store-lock non-contention errors', () => {
   it('propagates EACCES from the lock acquisition write', () => {
     files.clear();
-    expect(() => withStoreLock('/x/s.json', () => 'x')).toThrow(/EACCES/);
+    expect(() => withStoreLock(path, () => 'x')).toThrow(/EACCES/);
   });
 
   it('propagates EACCES from the reclaim claim write', () => {
     files.clear();
     // Pre-existing lock with a dead owner: acquisition contends, the
     // reclaim claim write then fails with a non-contention error.
-    files.set('/x/s.json.lock', JSON.stringify({ pid: 99999999, token: 'stale' }));
-    expect(() => withStoreLock('/x/s.json', () => 'x')).toThrow(/EACCES/);
+    files.set(path + '.lock', JSON.stringify({ pid: 99999999, token: 'stale' }));
+    expect(() => withStoreLock(path, () => 'x')).toThrow(/EACCES/);
   });
 });

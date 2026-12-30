@@ -127,6 +127,49 @@ describe('attempt 14 push helper with real proof and sidecar', () => {
     };
   }
 
+  it('waits for exit when PID handoff and the subsequent kill both fail', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kill15-'));
+    const { remote, work } = bareRemote(dir);
+    const commit = git(['rev-parse', 'HEAD'], work).stdout.trim();
+    const proof = join(dir, 'publication-k.proof');
+    const sidecar = join(dir, 'publication-k.pid');
+    writeFileSync(proof, JSON.stringify({ attemptId: 'k', nonce: 'n', state: 'disclosed' }));
+    const adapter = new GitCliAdapter(work);
+    adapter.publicationSidecarPath = sidecar;
+    adapter.publicationProofPath = proof;
+    adapter.publicationProofNonce = 'n';
+    const preload = join(dir, 'handoff.cjs');
+    writeFileSync(
+      preload,
+      `
+      const cp=require('node:child_process'),fs=require('node:fs');
+      const spawn=cp.spawn,rename=fs.renameSync;
+      cp.spawn=()=>{
+        const child=spawn(process.execPath,['-e','setTimeout(()=>process.exit(1),250)'],{env:{},stdio:'ignore'});
+        child.kill=()=>{process.nextTick(()=>child.emit('error',new Error('failed kill')));return false};
+        child.once('exit',()=>fs.writeFileSync(process.argv[2]+'.exited','yes'));
+        return child;
+      };
+      fs.renameSync=(src,dst)=>{
+        if(dst===process.argv[2] && fs.existsSync(dst)) throw new Error('handoff failed');
+        return rename(src,dst);
+      };
+    `,
+    );
+    const previous = process.env.NODE_OPTIONS;
+    try {
+      process.env.NODE_OPTIONS = '--require ' + JSON.stringify(preload);
+      expect(() => adapter.perform(pushPreview(work, remote, commit))).toThrow(/push failed/);
+      expect(existsSync(sidecar + '.exited')).toBe(true);
+      expect(readFileSync(sidecar + '.status', 'utf8')).toBe('-3');
+    } finally {
+      if (previous === undefined) {
+        delete process.env.NODE_OPTIONS;
+      } else {
+        process.env.NODE_OPTIONS = previous;
+      }
+    }
+  });
   it('push succeeds with a 200KB pre-push hook through the proof-gated helper', () => {
     const dir = mkdtempSync(join(tmpdir(), 'push14-'));
     const { remote, work } = bareRemote(dir);

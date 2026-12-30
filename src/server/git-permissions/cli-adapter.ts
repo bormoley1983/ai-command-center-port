@@ -167,7 +167,7 @@ export class GitCliAdapter implements GitAdapter {
         if (!launchPath) return true;
         const tmp = launchPath + '.tmp-' + launchToken;
         try {
-          fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, token: launchToken }));
+          fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, token: launchToken, role:'helper', phase:'prepared' }));
           fs.linkSync(tmp, launchPath);
           return true;
         } catch { return false; } finally { try { fs.unlinkSync(tmp); } catch {} }
@@ -208,30 +208,32 @@ export class GitCliAdapter implements GitAdapter {
       try { writeAtomic(sidecar, String(process.pid)); } catch { markProof('cancelled'); releaseLaunch(); process.exit(1); }
       if (!proofOk()) { markProof('cancelled'); releaseLaunch(); process.exit(1); }
       let child;
-      // Drain git output: stdio ignore prevents a verbose pre-push
-      // hook or remote progress from blocking on a full pipe buffer.
-      try { child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'ignore', 'ignore'] }); } catch { markProof('cancelled'); releaseLaunch(); process.exit(1); }
+      // Persist the ambiguous interval before spawn. A dead helper in
+      // this phase cannot prove that the publisher died with it.
+      try {
+        if (launchPath) writeAtomic(launchPath, JSON.stringify({pid:process.pid,token:launchToken,role:'helper',phase:'spawning'}));
+        child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'ignore', 'ignore'] });
+      } catch { markProof('cancelled'); releaseLaunch(); process.exit(1); }
       let handoffFailed = false;
+      const finish = (code) => {
+        try { writeAtomic(sidecar + '.status', String(code)); } catch {}
+        markProof(code === 0 ? 'finished' : 'cancelled');
+        releaseLaunch();
+        process.exit(code === 0 ? 0 : 1);
+      };
+      // After spawn an error can mean a failed signal. Only exit proves
+      // that a process which received a PID has stopped publishing.
+      child.once('exit', code => finish(handoffFailed ? -3 : (code ?? -1)));
+      child.on('error', () => { if (child.pid === undefined) finish(-2); });
       if (child.pid !== undefined) {
         try {
           writeAtomic(sidecar, String(child.pid));
           releaseLaunch();
         } catch {
-          // Git pid not durably recorded: kill git and wait for its
-          // termination before releasing the launch lock, so no
-          // unaccounted publisher survives the helper.
           handoffFailed = true;
-          child.kill('SIGKILL');
+          try { child.kill('SIGKILL'); } catch { /* keep the fence until exit */ }
         }
-      } else {
-        releaseLaunch();
       }
-      if (handoffFailed) {
-        child.once('exit', () => { try { writeAtomic(sidecar + '.status', '-3'); } catch {} markProof('cancelled'); releaseLaunch(); process.exit(1); });
-      } else {
-        child.on('exit', (code) => { try { writeAtomic(sidecar + '.status', String(code ?? -1)); } catch {} markProof(code === 0 ? 'finished' : 'cancelled'); process.exit(code ?? 1); });
-      }
-      child.on('error', () => { try { writeAtomic(sidecar + '.status', '-2'); } catch {} markProof('cancelled'); releaseLaunch(); process.exit(1); });
     `;
     try {
       execFileSync(process.execPath, ['-e', helper, cwd, sidecar, proofPath, proofNonce, ...args], {

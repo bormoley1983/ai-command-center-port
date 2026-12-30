@@ -352,6 +352,13 @@ export class GitPermissionService {
       return undefined;
     }
   }
+  /** Only written when dispatch has provably never reached a publisher.
+   * Exclusive creation makes presence conclusive even on a failed proof rename. */
+  private recordNonLaunch(attemptId: string): void {
+    writeFileSync(join(dirname(this.path), 'publication-' + attemptId + '.unstarted'), '', {
+      flag: 'wx',
+    });
+  }
   private writeProof(
     attemptId: string,
     state: 'disclosed' | 'finished' | 'cancelled',
@@ -382,27 +389,45 @@ export class GitPermissionService {
   /** Exclusive launch lock serializing helper launch against reconcile cancellation for one attempt. Returns false when a helper already holds it. */
   private acquireLaunchLock(attemptId: string): boolean {
     const target = join(dirname(this.path), `publication-${attemptId}.launch`);
-    const tmp = `${target}.tmp-${process.pid}-${randomUUID()}`;
-    writeFileSync(tmp, JSON.stringify({ pid: process.pid, token: randomUUID() }));
+    // Reconcilers already serialize on the store lock. A helper cannot
+    // replace a dead owner until we remove its link and race to acquire.
+    const tmp = target + '.tmp-' + randomUUID();
+    writeFileSync(
+      tmp,
+      JSON.stringify({ pid: process.pid, role: 'reconciler', token: randomUUID() }),
+    );
     try {
+      if (existsSync(target)) {
+        const owner = JSON.parse(readFileSync(target, 'utf8')) as { pid: number; phase?: string };
+        if (pidAlive(owner.pid)) {
+          return false;
+        }
+        // Death during spawn may leave an unrecorded Git process.
+        // Require exit evidence or a completed child PID handoff.
+        const child = this.sidecarPid(attemptId);
+        const status = join(dirname(this.path), 'publication-' + attemptId + '.pid.status');
+        if (
+          owner.phase === 'spawning' &&
+          (child === undefined || child === owner.pid) &&
+          !existsSync(status)
+        ) {
+          return false;
+        }
+        unlinkSync(target);
+      }
       linkSync(tmp, target);
       return true;
-    } catch {
-      return false;
-    } finally {
-      try {
-        unlinkSync(tmp);
-      } catch {
-        /* temp already moved */
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+        return false;
       }
+      throw e;
+    } finally {
+      unlinkSync(tmp);
     }
   }
   private releaseLaunchLock(attemptId: string): void {
-    try {
-      unlinkSync(join(dirname(this.path), `publication-${attemptId}.launch`));
-    } catch {
-      /* already released */
-    }
+    unlinkSync(join(dirname(this.path), 'publication-' + attemptId + '.launch'));
   }
   private isMarkerLive(
     marker: {
@@ -721,6 +746,8 @@ export class GitPermissionService {
         // was never reached): proven non-launch. Record it durably so
         // reconciliation can clear ownership without observing, even
         // if this process dies before cleanup completes.
+        // This attempt-local record survives contention on the state file.
+        this.recordNonLaunch(attemptId);
         try {
           finalizeWithRetry(() =>
             withLock(this.path, () => {
@@ -732,7 +759,7 @@ export class GitPermissionService {
             }),
           );
         } catch {
-          /* marker remains dispatching; proof absence blocks release */
+          /* The terminal proof survives exhausted store retries. */
         }
         throw err;
       }
@@ -742,6 +769,7 @@ export class GitPermissionService {
       // pre-dispatch, until termination is established.
       const publicationStarted = !!sidecarPath && existsSync(sidecarPath);
       if (p.kind === 'push' && isPreDispatch && !publicationStarted) {
+        this.recordNonLaunch(attemptId);
         // Proven unstarted: clear ownership and the hold in ONE locked
         // write, conditional on both attempt IDs, so no reconciler can
         // slip between the two and release a newer attempt's hold.
@@ -876,35 +904,32 @@ export class GitPermissionService {
         // a dead server and no live publishing child is cancelled
         // first (coordinated cancellation fences any delayed helper
         // launch via its launch gate), then termination is judged.
-        let terminal = false;
-        let proof = this.proofState(active.attemptId);
-        if (active.stage === 'proof-failed') {
-          // The disclosed proof was never written, so no helper ever
-          // started: ownership ends; observation then resolves the hold.
-          delete s.activePushes[binding];
-          saveState(this.path, s);
-          proof = undefined;
-          terminal = true;
-        }
+        // A failed initial rename can leave the proof path unreadable.
+        // Proven non-launch is independent of the publication records.
+        const unstarted =
+          active.stage === 'proof-failed' ||
+          existsSync(join(dirname(this.path), 'publication-' + active.attemptId + '.unstarted'));
+        let proof = unstarted ? 'cancelled' : this.proofState(active.attemptId);
         if (proof === 'disclosed' && !pidAlive(active.pid) && active.proofNonce) {
-          const sidecarPid = this.sidecarPid(active.attemptId);
-          if (sidecarPid === undefined || !pidAlive(sidecarPid)) {
-            // Serialize cancellation with helper launch: if the
-            // helper holds the launch lock it may still spawn git.
-            if (!this.acquireLaunchLock(active.attemptId)) {
-              throw new Error(
-                'push dispatch in progress; reconciliation blocked until it terminates',
-              );
-            }
-            try {
-              this.writeProof(active.attemptId, 'cancelled', active.proofNonce);
-            } finally {
-              this.releaseLaunchLock(active.attemptId);
-            }
+          if (!this.acquireLaunchLock(active.attemptId)) {
+            throw new Error(
+              'push dispatch in progress; reconciliation blocked until it terminates',
+            );
+          }
+          try {
+            // A full handoff can occur before linkSync. Read both records
+            // under the gate, while the store lock pins the attempt.
             proof = this.proofState(active.attemptId);
+            const publisher = this.sidecarPid(active.attemptId);
+            if (proof === 'disclosed' && (publisher === undefined || !pidAlive(publisher))) {
+              this.writeProof(active.attemptId, 'cancelled', active.proofNonce);
+              proof = 'cancelled';
+            }
+          } finally {
+            this.releaseLaunchLock(active.attemptId);
           }
         }
-        terminal = terminal || proof === 'finished' || proof === 'cancelled';
+        const terminal = proof === 'finished' || proof === 'cancelled';
         if (!terminal && (proof === 'disclosed' || this.isMarkerLive(active))) {
           throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
         }

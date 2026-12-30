@@ -1,7 +1,11 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 
 // In-memory fs: the lock record changes between the ownership observation
 // and the re-verify, so the contender must not remove the replacement.
+const path = join(tmpdir(), randomUUID());
 const files = new Map<string, string>();
 let lockReads = 0;
 vi.mock('node:fs', () => ({
@@ -63,9 +67,9 @@ describe('store-lock re-verify', () => {
   it('does not remove a replacement lock when the record changed', () => {
     files.clear();
     lockReads = 0;
-    files.set('/x/s.json.lock', '');
+    files.set(path + '.lock', '');
     // First attempt: observes stale, wins claim, re-verify sees live
     // record -> keeps the lock, retries -> locked by live owner.
-    expect(() => withStoreLock('/x/s.json', () => 'x')).toThrow(StoreLockedError);
+    expect(() => withStoreLock(path, () => 'x')).toThrow(StoreLockedError);
   });
 });

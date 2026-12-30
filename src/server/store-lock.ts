@@ -1,5 +1,4 @@
 import {
-  existsSync,
   linkSync,
   mkdirSync,
   readFileSync,
@@ -8,8 +7,13 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
+
+const { DatabaseSync } = createRequire(import.meta.url)(
+  'node:sqlite',
+) as typeof import('node:sqlite');
 
 export class StoreLockedError extends Error {
   constructor(message = 'State is locked by another writer') {
@@ -17,7 +21,9 @@ export class StoreLockedError extends Error {
   }
 }
 type LockObservation =
-  { kind: 'absent' } | { kind: 'corrupt' } | { kind: 'record'; record: LockRecord };
+  | { kind: 'absent'; raw?: undefined }
+  | { kind: 'corrupt'; raw: string }
+  | { kind: 'record'; raw: string; record: LockRecord };
 function readLockRecord(lock: string): LockObservation {
   let raw: string;
   try {
@@ -36,30 +42,53 @@ function readLockRecord(lock: string): LockObservation {
     // Records are published atomically (temp file + linkSync), so a
     // visible lock always contains a complete record. An unparseable
     // record is corrupt/abandoned and reclaimable.
-    return { kind: 'record', record: JSON.parse(raw) as LockRecord };
+    return { kind: 'record', raw, record: JSON.parse(raw) as LockRecord };
   } catch {
-    return { kind: 'corrupt' };
+    return { kind: 'corrupt', raw };
   }
 }
-interface ClaimRecord {
-  pid?: unknown;
-  token?: unknown;
-  at?: unknown;
-}
-function readClaimRecord(claim: string): ClaimRecord | null {
-  let raw: string;
+
+/** Only recovery uses this short, crash-released OS lock. No claimant
+ * can be replaced while a reclaimer compares tokens and detaches a
+ * stale record. The file is permanent: unlinking it would split the gate. */
+function recover(lock: string, expected: string, token: string): void {
+  const gate = new DatabaseSync(lock + '.recovery.sqlite', { timeout: 1000 });
   try {
-    raw = readFileSync(claim, 'utf8');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-      return null;
+    gate.exec('BEGIN IMMEDIATE');
+    const claim = lock + '.claim';
+    const content = JSON.stringify({ pid: process.pid, token, at: Date.now() });
+    if (!publishExclusive(claim, content, token)) {
+      const owner = readLockRecord(claim);
+      if (
+        owner.kind === 'absent' ||
+        (owner.kind === 'record' &&
+          typeof owner.record.pid === 'number' &&
+          pidAlive(owner.record.pid))
+      ) {
+        return;
+      }
+      // Compare the very bytes on which the dead-owner decision was made.
+      if (readLockRecord(claim).raw !== owner.raw) {
+        return;
+      }
+      unlinkSync(claim);
+      return;
     }
-    throw e;
-  }
-  try {
-    return JSON.parse(raw) as ClaimRecord;
-  } catch {
-    return null;
+    try {
+      if (readLockRecord(claim).raw === content && readLockRecord(lock).raw === expected) {
+        const detached = detachAndVerify(lock, expected);
+        if (detached) {
+          rmSync(detached, { force: true });
+        }
+      }
+    } finally {
+      if (readLockRecord(claim).raw === content) {
+        unlinkSync(claim);
+      }
+    }
+  } finally {
+    // Closing rolls back the empty transaction, including on exceptions.
+    gate.close();
   }
 }
 /**
@@ -87,12 +116,12 @@ function detachAndVerify(path: string, expected: string): string | null {
   } catch {
     /* unreadable detached record: restore if possible, never delete blindly */
   }
-  if (!existsSync(path)) {
-    try {
-      renameSync(quarantine, path);
-    } catch {
-      /* canonical path now occupied; leave the quarantine */
-    }
+  try {
+    // A normal writer may already have acquired the vacant path.
+    linkSync(quarantine, path);
+    unlinkSync(quarantine);
+  } catch {
+    /* Never replace a successor. */
   }
   return null;
 }
@@ -187,72 +216,7 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       if (!stale) {
         throw new StoreLockedError(lockedMessage);
       }
-      // Serialize reclamation with acquisition: one shared claim file,
-      // won by exclusive-create. Only the claim holder may detach the
-      // stale lock, so a contender paused before its rename cannot
-      // detach a successor's live lock. A stale claim (dead owner pid)
-      // is detached through the same quarantine path and retried; a
-      // live claim retries the whole attempt.
-      const claim = `${lock}.claim`;
-      if (
-        !publishExclusive(claim, JSON.stringify({ pid: process.pid, token, at: Date.now() }), token)
-      ) {
-        const holder = readClaimRecord(claim);
-        // A live holder always published a complete record atomically,
-        // so a missing/unparseable claim is abandoned and reclaimable.
-        if (!holder || typeof holder.pid !== 'number' || !pidAlive(holder.pid)) {
-          try {
-            const raw = readFileSync(claim, 'utf8');
-            const q = detachAndVerify(claim, raw);
-            if (q) {
-              rmSync(q, { force: true });
-            }
-          } catch {
-            /* claim vanished or changed; retry the attempt */
-          }
-        }
-        continue;
-      }
-      try {
-        // Re-verify our own claim is intact before detaching.
-        if (readClaimRecord(claim)?.token !== token) {
-          continue;
-        }
-        // Detach only if the on-disk record is still the one observed;
-        // detachAndVerify restores a mismatched detach.
-        let observedRaw: string;
-        try {
-          observedRaw = readFileSync(lock, 'utf8');
-        } catch {
-          // Another writer detached the lock first; retry below.
-          continue;
-        }
-        let stillObserved: boolean;
-        try {
-          stillObserved =
-            observed.kind === 'corrupt' ||
-            JSON.stringify(JSON.parse(observedRaw)) === JSON.stringify(observed.record);
-        } catch {
-          stillObserved = false;
-        }
-        // Delete only our own detached quarantine, never the
-        // canonical path: a successor may already have acquired it.
-        const quarantine = stillObserved ? detachAndVerify(lock, observedRaw) : null;
-        if (quarantine) {
-          rmSync(quarantine, { force: true });
-        }
-      } finally {
-        // Release our claim only if it is still ours, so the next
-        // attempt (ours or another contender's) can claim again.
-        try {
-          if (readClaimRecord(claim)?.token === token) {
-            unlinkSync(claim);
-          }
-        } catch {
-          /* claim already gone */
-        }
-      }
-      continue;
+      recover(lock, observed.raw, token);
     }
   }
   throw new StoreLockedError(lockedMessage);

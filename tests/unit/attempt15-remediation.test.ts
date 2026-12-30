@@ -3,11 +3,35 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const fsState = vi.hoisted(() => ({ lockReadFailNext: false }));
+const fsState = vi.hoisted(() => ({
+  lockReadFailNext: false,
+  replaceClaim: false,
+  handoff: false,
+  blockOnProofRename: undefined as string | undefined,
+  replaceCorrupt: false,
+}));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    renameSync: (from: string, to: string) => {
+      if (fsState.blockOnProofRename && String(to).endsWith('.proof')) {
+        actual.writeFileSync(
+          fsState.blockOnProofRename,
+          JSON.stringify({ pid: process.pid, token: 'busy' }),
+        );
+        fsState.blockOnProofRename = undefined;
+        throw new Error('proof rename failed');
+      }
+      actual.renameSync(from, to);
+    },
+    linkSync: (from: string, to: string) => {
+      if (fsState.handoff && to.endsWith('.launch')) {
+        fsState.handoff = false;
+        actual.writeFileSync(to.replace(/\.launch$/, '.pid'), String(process.pid));
+      }
+      actual.linkSync(from, to);
+    },
     readFileSync: ((path: string, ...rest: unknown[]) => {
       if (
         fsState.lockReadFailNext &&
@@ -18,6 +42,18 @@ vi.mock('node:fs', async (importOriginal) => {
         const e = new Error('ENOENT injected') as NodeJS.ErrnoException;
         e.code = 'ENOENT';
         throw e;
+      }
+      if (fsState.replaceCorrupt && String(path).endsWith('.lock')) {
+        fsState.replaceCorrupt = false;
+        const old = actual.readFileSync(path, 'utf8');
+        actual.writeFileSync(path, JSON.stringify({ pid: process.pid, token: 'successor' }));
+        return old;
+      }
+      if (fsState.replaceClaim && String(path).endsWith('.lock.claim')) {
+        fsState.replaceClaim = false;
+        const old = actual.readFileSync(path, 'utf8');
+        actual.writeFileSync(path, JSON.stringify({ pid: process.pid, token: 'successor' }));
+        return old;
       }
       return (actual.readFileSync as (...a: unknown[]) => unknown)(path, ...rest);
     }) as typeof actual.readFileSync,
@@ -53,6 +89,21 @@ const fake: GitAdapter = {
 describe('attempt 15 store-lock claim serialization', () => {
   beforeEach(() => {
     fsState.lockReadFailNext = false;
+  });
+  it('leaves a live successor of a corrupt record in place', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'swap15-')), 'state');
+    writeFileSync(file + '.lock', '{');
+    fsState.replaceCorrupt = true;
+    expect(() => withStoreLock(file, () => 'overlap')).toThrow(StoreLockedError);
+    expect(JSON.parse(readFileSync(file + '.lock', 'utf8')).token).toBe('successor');
+  });
+  it('keeps a live replacement between observing and reclaiming a dead claim', () => {
+    const p = join(mkdtempSync(join(tmpdir(), 'race15-')), 'state');
+    writeFileSync(p + '.lock', JSON.stringify({ pid: 999999, token: 'dead' }));
+    writeFileSync(p + '.lock.claim', JSON.stringify({ pid: 999999, token: 'old' }));
+    fsState.replaceClaim = true;
+    expect(() => withStoreLock(p, () => 'overlap')).toThrow(StoreLockedError);
+    expect(JSON.parse(readFileSync(p + '.lock.claim', 'utf8')).token).toBe('successor');
   });
   it('a live shared claim blocks reclaim instead of racing a successor', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lk15-'));
@@ -124,6 +175,37 @@ describe('attempt 15 push launch/cancellation exclusion', () => {
     return new GitPermissionService(join(dir, 'state.json'), policy);
   }
 
+  it('checks publication again when Git takes over before cancellation acquires launch', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'handoff15-'));
+    const svc = seeded(dir, { proofState: 'disclosed' });
+    fsState.handoff = true;
+    const observe = vi.fn(fake.observeRemoteTipState!);
+    expect(() =>
+      svc.reconcilePushByObservation('b1', { ...fake, observeRemoteTipState: observe }),
+    ).toThrow(/in progress/);
+    expect(observe).not.toHaveBeenCalled();
+  });
+  it.each(['helper', 'reconciler'])('recovers a crashed %s before spawn on restart', (role) => {
+    const dir = mkdtempSync(join(tmpdir(), 'crash15-'));
+    seeded(dir, { proofState: 'disclosed' });
+    writeFileSync(
+      join(dir, 'publication-att-1.launch'),
+      JSON.stringify({ pid: 999998, role, token: 'old', phase: 'prepared' }),
+    );
+    const restarted = new GitPermissionService(join(dir, 'state.json'), policy);
+    expect(restarted.reconcilePushByObservation('b1', fake)).toBe('not-pushed');
+  });
+  it('keeps the hold across an interrupted spawn until the helper exit record arrives', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spawn15-'));
+    const svc = seeded(dir, { proofState: 'disclosed' });
+    writeFileSync(
+      join(dir, 'publication-att-1.launch'),
+      JSON.stringify({ pid: 999998, role: 'helper', token: 'old', phase: 'spawning' }),
+    );
+    expect(() => svc.reconcilePushByObservation('b1', fake)).toThrow(/in progress/);
+    writeFileSync(join(dir, 'publication-att-1.pid.status'), '1');
+    expect(svc.reconcilePushByObservation('b1', fake)).toBe('not-pushed');
+  });
   it('a held launch lock blocks cancellation; releasing it lets reconcile cancel and observe', () => {
     const dir = mkdtempSync(join(tmpdir(), 'svc15-'));
     const svc = seeded(dir, { proofState: 'disclosed' });
@@ -198,4 +280,31 @@ describe('attempt 15 failed initial proof write is proven non-launch', () => {
     const after = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
     expect(after.activePushes).toEqual({});
   });
+});
+describe('same-process recovery after store contention', () => {
+  it.each(['initial proof', 'pre-dispatch'])(
+    'recovers %s despite exhausted cleanup retries',
+    (step) => {
+      const dir = mkdtempSync(join(tmpdir(), 'busy15-'));
+      const file = join(dir, 'state.json');
+      const svc = new GitPermissionService(file, policy);
+      const approval = svc.approve(svc.preview(pushPreview), 'op');
+      const block = () =>
+        writeFileSync(file + '.lock', JSON.stringify({ pid: process.pid, token: 'busy' }));
+      const perform = vi.fn(() => {
+        block();
+        throw Object.assign(new Error('refused'), { preDispatch: true });
+      });
+      if (step === 'initial proof') {
+        fsState.blockOnProofRename = file + '.lock';
+      }
+      expect(() =>
+        svc.execute(pushPreview, { approvalId: approval.preview.approvalId }, { ...fake, perform }),
+      ).toThrow();
+      unlinkSync(file + '.lock');
+      const binding = Object.keys(JSON.parse(readFileSync(file, 'utf8')).activePushes)[0]!;
+      expect(svc.reconcilePushByObservation(binding, fake)).toBe('not-pushed');
+      expect(perform).toHaveBeenCalledTimes(step === 'initial proof' ? 0 : 1);
+    },
+  );
 });
