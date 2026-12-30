@@ -142,6 +142,9 @@ export interface CreateServerOptions {
    * (crashed) owner without a real process.
    */
   isProcessAlive?: (pid: number) => boolean;
+  /** R3 network mode (default: config.networkMode). 'offline' gates all
+   *  outbound model/CLI routing and exposes explicit unavailable states. */
+  networkMode?: import('./offline.js').NetworkMode;
 }
 
 function recoverProjectsAtStartup(db: AppDatabase, leaseOwnerId?: string): void {
@@ -180,6 +183,10 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       ? { loggerInstance: options.loggerInstance }
       : { logger: options.logger ?? loggerOptions },
   );
+
+  // R3: expose the resolved network mode to route handlers via the
+  // instance decoration (read by /api/v1/info and provider routes).
+  server.decorate('networkMode', options.networkMode ?? config.networkMode);
 
   // Register plugins
   await server.register(cookie, {

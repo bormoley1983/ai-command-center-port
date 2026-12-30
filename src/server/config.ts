@@ -15,6 +15,7 @@
  */
 import { z } from 'zod';
 import { isLoopbackHostname } from './loopback.js';
+import { parseNetworkMode, type NetworkMode } from './offline.js';
 
 /**
  * The documented development default; must match the SESSION_SECRET
@@ -37,6 +38,9 @@ const configSchema = z.object({
   logLevel: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   sessionSecret: z.string().min(32).default(DEFAULT_SESSION_SECRET),
   dbPath: z.string().min(1).default('./data/dev.sqlite'),
+  // R3: 'offline' interrupts networking — only loopback, operator-
+  // confirmed local routes may run; cloud features report unavailable.
+  networkMode: z.custom<NetworkMode>().default('online'),
 });
 
 export type Config = z.infer<typeof configSchema>;
@@ -54,6 +58,7 @@ export function parseConfig(env: NodeJS.ProcessEnv): Config {
     logLevel: emptyToUndefined(env.LOG_LEVEL),
     sessionSecret: emptyToUndefined(env.SESSION_SECRET),
     dbPath: emptyToUndefined(env.DB_PATH),
+    networkMode: parseNetworkMode(env),
   });
 
   // Loopback-only binding is enforced in every runtime mode (development,

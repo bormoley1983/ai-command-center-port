@@ -64,6 +64,16 @@ export function localOnlyDenialError(alias: string, classification: string): Pro
 }
 
 /**
+ * R3 offline-mode denial: the resolved route would leave the host
+ * (remote endpoint or non-local alias) while networking is
+ * interrupted. Typed 403, raised BEFORE any HTTP request so a
+ * disabled network never triggers an external retry.
+ */
+export function offlineDenialError(detail: string): ProviderError {
+  return new ProviderError(403, `Offline mode: ${detail}`);
+}
+
+/**
  * The probe/role-call surface needs stored settings; none exist yet
  * (typed 409 — a state precondition, same vocabulary as the stale
  * revision conflicts).
