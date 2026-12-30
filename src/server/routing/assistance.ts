@@ -80,6 +80,8 @@ interface Pending {
   grantRevision: number;
   role: string;
   preset: string;
+  trigger: string;
+  dataClasses: string[];
   evidenceHash: string;
   evidence: string[];
   planSegment: string;
@@ -94,7 +96,10 @@ interface State {
   usedReceiptIds: string[];
   outages: Record<string, number>;
   /** Persisted exclusive dispatch leases: one in-flight dispatch per handoff. */
-  dispatchLeases: Record<string, { leaseId: string; startedAt: number }>;
+  dispatchLeases: Record<
+    string,
+    { leaseId: string; pid: number; stage: 'claimed' | 'disclosed'; startedAt: number }
+  >;
   /** Recorded reviewer retries per destination; attempt = count, not elapsed-derived. */
   retryCounts: Record<string, number>;
 }
@@ -139,6 +144,8 @@ function validPending(p: unknown): p is Pending {
     typeof p.grantRevision === 'number' &&
     typeof p.role === 'string' &&
     typeof p.preset === 'string' &&
+    (p.trigger === undefined || typeof p.trigger === 'string') &&
+    (p.dataClasses === undefined || isStrArray(p.dataClasses)) &&
     typeof p.evidenceHash === 'string' &&
     isStrArray(p.evidence) &&
     typeof p.planSegment === 'string' &&
@@ -188,7 +195,11 @@ function load(path: string): State {
       (isPlainObject(s.dispatchLeases) &&
         Object.values(s.dispatchLeases).every(
           (v) =>
-            isPlainObject(v) && typeof v.leaseId === 'string' && typeof v.startedAt === 'number',
+            isPlainObject(v) &&
+            typeof v.leaseId === 'string' &&
+            typeof v.pid === 'number' &&
+            (v.stage === 'claimed' || v.stage === 'disclosed') &&
+            typeof v.startedAt === 'number',
         ))) &&
     (s.retryCounts === undefined ||
       (isPlainObject(s.retryCounts) &&
@@ -208,6 +219,14 @@ function save(path: string, s: State): void {
   const t = `${path}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(t, JSON.stringify(s), 'utf8');
   renameSync(t, path);
+}
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 function withLock<T>(path: string, fn: () => T): T {
   return withStoreLock(path, fn, 'Routing state is locked by another writer');
@@ -262,24 +281,54 @@ export class AssistanceService {
       p.decision.destination === req.destination &&
       p.planSegment === req.planSegment &&
       p.role === req.role &&
+      p.preset === req.preset &&
+      p.trigger === req.trigger &&
+      JSON.stringify(p.dataClasses ?? null) ===
+        JSON.stringify([...(req.dataClasses ?? [])].sort()) &&
       p.evidenceHash === evidenceHash(req.evidence)
     );
   }
   /**
    * Claim the exclusive dispatch lease for a handoff under the store
    * lock. Returns the lease token, or null when another dispatch is
-   * already in flight for this handoff (across processes too).
+   * already in flight for this handoff (across processes too). A lease
+   * left by a dead process in 'claimed' stage (provider never
+   * disclosed) is recoverable; a 'disclosed' lease from a dead process
+   * is ambiguous — it pauses instead of re-sending.
    */
   claimDispatch(id: string): string | null {
     return withLock(this.path, () => {
       const s = load(this.path);
-      if (s.dispatchLeases[id]) {
-        return null;
+      const existing = s.dispatchLeases[id];
+      if (existing) {
+        if (pidAlive(existing.pid)) {
+          return null;
+        }
+        if (existing.stage === 'disclosed') {
+          return null;
+        }
+        // Dead owner, never disclosed: reclaim.
+        delete s.dispatchLeases[id];
       }
       const leaseId = randomUUID();
-      s.dispatchLeases[id] = { leaseId, startedAt: Date.now() };
+      s.dispatchLeases[id] = {
+        leaseId,
+        pid: process.pid,
+        stage: 'claimed',
+        startedAt: Date.now(),
+      };
       save(this.path, s);
       return leaseId;
+    });
+  }
+  /** Persist that the provider has been disclosed the manifest. */
+  markDispatchDisclosed(id: string, leaseId: string): void {
+    withLock(this.path, () => {
+      const s = load(this.path);
+      if (s.dispatchLeases[id]?.leaseId === leaseId) {
+        s.dispatchLeases[id]!.stage = 'disclosed';
+        save(this.path, s);
+      }
     });
   }
   releaseDispatch(id: string, leaseId: string): void {
@@ -310,6 +359,9 @@ export class AssistanceService {
     withLock(this.path, () => {
       const s = load(this.path);
       delete s.outages[destination];
+      // A new outage cycle starts from attempt zero: never inherit
+      // retry accounting from the previous outage.
+      delete s.retryCounts[destination];
       save(this.path, s);
     });
   }
@@ -324,7 +376,12 @@ export class AssistanceService {
       return { action: 'pause' };
     }
     const eligible = s.grants
-      .filter((g) => !s.revokedDestinations.includes(g.destination) && !g.localOnlyCeiling)
+      .filter(
+        (g) =>
+          g.destination !== destination &&
+          !s.revokedDestinations.includes(g.destination) &&
+          !g.localOnlyCeiling,
+      )
       .map((g) => g.destination);
     const elapsed = nowMs - started;
     // Attempt is the number of retries already recorded for this
@@ -456,6 +513,8 @@ export class AssistanceService {
         grantRevision: grant.revision ?? 1,
         role: req.role,
         preset: req.preset,
+        trigger: req.trigger,
+        dataClasses: [...(req.dataClasses ?? [])].sort(),
         evidenceHash: evidenceHash(req.evidence),
         evidence: [...(req.evidence ?? [])],
         planSegment: req.planSegment,

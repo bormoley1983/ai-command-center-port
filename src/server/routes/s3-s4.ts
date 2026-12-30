@@ -129,6 +129,15 @@ export async function s3s4Routes(
     }
     try {
       const req = assistance.validateRequest(bodyOf(request).request);
+      // Server-authorized segment and budget: when an authoritative
+      // reader is configured, an unknown segment or unavailable budget
+      // pauses here with zero provider calls, before any reservation.
+      if (options.budgetReader && options.budgetReader(req.planSegment) === undefined) {
+        return reply.send({
+          status: 'paused',
+          reason: 'authoritative budget unavailable for plan segment',
+        });
+      }
       // Reserve the round exactly once: reuse an existing bound pending
       // handoff (from a prior decide call), else decide here, then
       // dispatch without deciding again.

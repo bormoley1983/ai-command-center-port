@@ -60,12 +60,14 @@ interface LockRecord {
  * after a reclaim cannot remove a replacement owner's lock.
  */
 const RECORD_GRACE_MS = 2000;
+const CLAIM_GRACE_MS = 2000;
+const MAX_ATTEMPTS = 100;
 
 export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: string): T {
   mkdirSync(dirname(path), { recursive: true });
   const lock = `${path}.lock`;
   const token = randomUUID();
-  for (;;) {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     let fd: number;
     try {
       fd = openSync(lock, 'wx');
@@ -94,8 +96,21 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       try {
         const claimFd = openSync(claim, 'wx');
         closeSync(claimFd);
-      } catch {
-        continue; // another contender owns recovery; retry against its result
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw e;
+        }
+        // An abandoned claim (owner crashed after exclusive creation)
+        // must not block recovery forever: once past the grace window,
+        // remove it and retry; a young claim belongs to a live reclaimer.
+        try {
+          if (Date.now() - statSync(claim).mtimeMs >= CLAIM_GRACE_MS) {
+            rmSync(claim, { force: true });
+          }
+        } catch {
+          /* claim vanished concurrently; retry against its result */
+        }
+        continue;
       }
       try {
         if (JSON.stringify(readLockRecord(lock)) === JSON.stringify(observed)) {
@@ -108,8 +123,12 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
     }
     try {
       writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token }));
-    } catch {
-      /* owner record is best-effort; pid/token still guard release */
+    } catch (e) {
+      // Never enter the critical section with an unpublished owner
+      // record: the lock would look abandoned and be reclaimable.
+      closeSync(fd);
+      rmSync(lock, { force: true });
+      throw e;
     }
     try {
       return fn();
@@ -125,4 +144,5 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       }
     }
   }
+  throw new StoreLockedError(lockedMessage);
 }

@@ -79,9 +79,13 @@ describe('assistance new paths', () => {
     s.recordRetry('ext');
     expect(s.nextReviewerActionFor('ext', 30000)).toEqual({ action: 'retry' });
     s.recordRetry('ext');
+    // All retries recorded and fallbackAt elapsed, but the failed
+    // destination itself is excluded from fallback eligibility.
+    expect(s.nextReviewerActionFor('ext', 60000)).toEqual({ action: 'pause' });
+    s.registerRoute({ ...grant, destination: 'ext-alt' });
     expect(s.nextReviewerActionFor('ext', 60000)).toEqual({
       action: 'fallback',
-      destination: 'ext',
+      destination: 'ext-alt',
     });
     s.clearOutage('ext');
     expect(s.nextReviewerActionFor('ext', 60000)).toEqual({ action: 'pause' });

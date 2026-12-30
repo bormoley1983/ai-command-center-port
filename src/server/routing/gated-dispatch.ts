@@ -37,6 +37,8 @@ export async function dispatchAssistance(
   if (leaseId === null) {
     return { status: 'paused', reason: 'dispatch already in progress for this handoff' };
   }
+  let disclosed = false;
+  let completed = false;
   try {
     // Fresh revalidation BEFORE any provider disclosure: a budget or
     // consent change between decide and dispatch must pause here.
@@ -47,7 +49,21 @@ export async function dispatchAssistance(
       req.planSegment,
     );
     const manifest = deps.assistance.buildManifest(req.id);
-    const result = await deps.provider(manifest);
+    let result: string;
+    try {
+      result = await deps.provider(manifest);
+    } catch (e) {
+      // Provider unreachable/failed before disclosure completed:
+      // record the outage and one retry so reviewer fallback can
+      // advance deterministically from recorded attempts.
+      deps.assistance.recordOutage(req.destination, Date.now());
+      deps.assistance.recordRetry(req.destination);
+      throw e;
+    }
+    // Disclosure has happened: persist the stage before anything else
+    // so a crash here never allows an automatic second disclosure.
+    deps.assistance.markDispatchDisclosed(req.id, leaseId);
+    disclosed = true;
     // Revalidate live consent/budget/evidence before any delivery.
     // The budget is re-read from the authoritative reader when configured;
     // the caller-supplied figure is never trusted here.
@@ -63,10 +79,16 @@ export async function dispatchAssistance(
       result,
       verifyReceipt: deps.verifyReceipt,
     });
+    completed = true;
     return { status: 'dispatched', receiptId };
   } catch (e) {
     return { status: 'paused', reason: (e as Error).message };
   } finally {
-    deps.assistance.releaseDispatch(req.id, leaseId);
+    // Release only when disclosure never happened or the dispatch
+    // completed. After disclosure, a failure is ambiguous: keep the
+    // lease so retries pause instead of disclosing a second time.
+    if (!disclosed || completed) {
+      deps.assistance.releaseDispatch(req.id, leaseId);
+    }
   }
 }

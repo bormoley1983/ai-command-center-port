@@ -101,6 +101,7 @@ interface State {
     string,
     {
       attemptId: string;
+      pid: number;
       sourceCommit: string;
       destinationRef: string;
       pushUrlHash: string;
@@ -228,6 +229,14 @@ function saveState(path: string, state: State): void {
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(state), 'utf8');
   renameSync(tmp, path);
+}
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 function withLock<T>(path: string, fn: () => T): T {
   return withStoreLock(path, fn, 'Git permission state is locked by another writer');
@@ -421,7 +430,12 @@ export class GitPermissionService {
         throw new Error('operation already completed; reconcile before retry');
       }
       if (p.kind === 'push' && state.activePushes[binding]) {
-        throw new Error('push dispatch already in progress for this binding');
+        // A marker whose owner process is dead is a crashed dispatch:
+        // recover it here; a live owner fences this binding.
+        if (pidAlive(state.activePushes[binding]!.pid)) {
+          throw new Error('push dispatch already in progress for this binding');
+        }
+        delete state.activePushes[binding];
       }
       if (
         p.kind === 'push' &&
@@ -465,6 +479,7 @@ export class GitPermissionService {
         // reconcile from another process) sees it under the same lock.
         state.activePushes[binding] = {
           attemptId,
+          pid: process.pid,
           sourceCommit: p.sourceCommit!,
           destinationRef: p.destinationRef!,
           pushUrlHash: p.pushUrlHash!,
@@ -497,14 +512,20 @@ export class GitPermissionService {
     try {
       adapter.perform(p);
     } catch (err) {
-      clearActive();
       const isPreDispatch = !!(err as Error & { preDispatch?: boolean }).preDispatch;
       if (p.kind === 'push' && isPreDispatch) {
-        // Proven unstarted: drop the just-added hold so a corrected approval
-        // for the same destination is not blocked indefinitely.
+        // Proven unstarted: clear ownership and the hold in ONE locked
+        // write, conditional on both attempt IDs, so no reconciler can
+        // slip between the two and release a newer attempt's hold.
         withLock(this.path, () => {
           const s = loadState(this.path);
-          s.uncertain = s.uncertain.filter((u) => u.binding !== binding);
+          if (s.activePushes[binding]?.attemptId !== attemptId) {
+            return;
+          }
+          delete s.activePushes[binding];
+          s.uncertain = s.uncertain.filter(
+            (u) => !(u.binding === binding && u.attemptId === attemptId),
+          );
           saveState(this.path, s);
         });
         throw err;
@@ -594,18 +615,27 @@ export class GitPermissionService {
     adapter: GitAdapter,
     attemptId?: string,
   ): 'completed' | 'not-pushed' | 'divergent' | 'unavailable' {
-    const held = withLock(this.path, () => {
+    const captured = withLock(this.path, () => {
       const s = loadState(this.path);
-      if (s.activePushes[binding]) {
-        throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
+      const active = s.activePushes[binding];
+      if (active) {
+        if (pidAlive(active.pid)) {
+          throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
+        }
+        // Owner is dead: termination is established. Retain the hold
+        // for trusted observation and remember the attempt it belongs to.
+        delete s.activePushes[binding];
+        saveState(this.path, s);
       }
       const u = s.uncertain.find((x) => x.binding === binding);
       if (!u) {
         throw new Error('no uncertain push for binding');
       }
-      return { ...u };
+      return { hold: { ...u }, capturedAttempt: active?.attemptId ?? u.attemptId };
     });
-    if (attemptId !== undefined && held.attemptId && held.attemptId !== attemptId) {
+    const held = captured.hold;
+    const expectedAttempt = attemptId ?? captured.capturedAttempt;
+    if (expectedAttempt && held.attemptId && held.attemptId !== expectedAttempt) {
       throw new Error('stale observation for a superseded dispatch attempt');
     }
     const preview: GitPreview = {
@@ -632,10 +662,13 @@ export class GitPermissionService {
       if (!u) {
         throw new Error('no uncertain push for binding');
       }
-      // Re-check the attempt under the lock at the final write: an
-      // observation for a superseded attempt must not clear a hold
-      // belonging to a newer attempt.
-      if (attemptId !== undefined && u.attemptId && u.attemptId !== attemptId) {
+      if (s.activePushes[binding]) {
+        throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
+      }
+      // Re-check the attempt under the lock at the final write, using
+      // the attempt captured at observation time even when the caller
+      // supplied no optional ID.
+      if (expectedAttempt && u.attemptId && u.attemptId !== expectedAttempt) {
         throw new Error('stale observation for a superseded dispatch attempt');
       }
       if (obs.kind === 'present' && obs.tip === u.sourceCommit) {
