@@ -115,6 +115,7 @@ interface State {
       stage?: 'dispatching' | 'finalizing';
       publicationPid?: number;
       finalizingSince?: number;
+      proofNonce?: string;
     }
   >;
 }
@@ -306,6 +307,7 @@ function validateFields(p: GitPreview): void {
 
 export class GitPermissionService {
   private taskPolicy: GitPolicy | undefined;
+  private pendingProofNonce: string | undefined;
   private readonly finalizationGraceMs: number;
   constructor(
     private readonly path: string,
@@ -320,12 +322,19 @@ export class GitPermissionService {
    * always fences; a live server fences unless it has been stuck in
    * `finalizing` past the grace period (retry bound exhausted).
    */
-  /** Proof state for an attempt: 'disclosed' while the helper may still start git, 'finished'/'cancelled' once it has ended. */
+  /** Proof state for an attempt: 'disclosed' while the helper may still start git, 'finished'/'cancelled' once it has ended. Absence (ENOENT) maps to undefined; any other read error propagates so a transient I/O fault can never look like a safe absence. */
   private proofState(attemptId: string): 'disclosed' | 'finished' | 'cancelled' | undefined {
+    let raw: string;
     try {
-      const parsed = JSON.parse(
-        readFileSync(join(dirname(this.path), `publication-${attemptId}.proof`), 'utf8'),
-      ) as { state?: unknown };
+      raw = readFileSync(join(dirname(this.path), `publication-${attemptId}.proof`), 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+        return undefined;
+      }
+      throw e;
+    }
+    try {
+      const parsed = JSON.parse(raw) as { state?: unknown };
       return parsed.state === 'disclosed' ||
         parsed.state === 'finished' ||
         parsed.state === 'cancelled'
@@ -508,6 +517,7 @@ export class GitPermissionService {
       throw new Error('an authorized Git adapter is required to perform the operation');
     }
     const attemptId = randomUUID();
+    this.pendingProofNonce = p.kind === 'push' ? randomUUID() : undefined;
     withLock(this.path, () => {
       const state = loadState(this.path);
       if (state.completed.includes(binding)) {
@@ -566,6 +576,7 @@ export class GitPermissionService {
           attemptId,
           stage: 'dispatching',
           pid: process.pid,
+          proofNonce: this.pendingProofNonce,
           sourceCommit: p.sourceCommit!,
           destinationRef: p.destinationRef!,
           pushUrlHash: p.pushUrlHash!,
@@ -634,7 +645,7 @@ export class GitPermissionService {
     // Durable attempt proof, written before dispatch: the helper
     // must verify it before git can start, and reconciliation may
     // release the hold only once it is terminal.
-    const proofNonce = p.kind === 'push' ? randomUUID() : undefined;
+    const proofNonce = this.pendingProofNonce;
     if (p.kind === 'push') {
       this.writeProof(attemptId, 'disclosed', proofNonce!);
     }
@@ -701,8 +712,12 @@ export class GitPermissionService {
     if (p.kind === 'push' && proofNonce) {
       // Publication has returned; close the proof if the helper has
       // not already marked it terminal.
-      if (this.proofState(attemptId) === 'disclosed') {
-        this.writeProof(attemptId, 'finished', proofNonce);
+      try {
+        if (this.proofState(attemptId) === 'disclosed') {
+          this.writeProof(attemptId, 'finished', proofNonce);
+        }
+      } catch {
+        /* proof unreadable; reconciliation treats the error as blocked */
       }
     }
     if (p.kind !== 'push') {
@@ -792,14 +807,22 @@ export class GitPermissionService {
       const s = loadState(this.path);
       const active = s.activePushes[binding];
       if (active) {
-        // A disclosed attempt proof means the helper may still start
-        // git (it re-verifies the proof at launch); only a terminal
-        // proof, or no proof, lets termination be established. Block
-        // while the publishing child is alive, while the server owner
-        // is live, or while a finalizing marker is within the grace
-        // period. Only then is termination established; retain the
-        // hold for trusted observation and remember the attempt.
-        if (this.proofState(active.attemptId) === 'disclosed' || this.isMarkerLive(active)) {
+        // Terminal proof evidence ends dispatch ownership once
+        // publication has stopped, even with a live server pid or an
+        // exhausted finalizing grace period. A disclosed proof with
+        // a dead server and no live publishing child is cancelled
+        // first (coordinated cancellation fences any delayed helper
+        // launch via its launch gate), then termination is judged.
+        let proof = this.proofState(active.attemptId);
+        if (proof === 'disclosed' && !pidAlive(active.pid) && active.proofNonce) {
+          const sidecarPid = this.sidecarPid(active.attemptId);
+          if (sidecarPid === undefined || !pidAlive(sidecarPid)) {
+            this.writeProof(active.attemptId, 'cancelled', active.proofNonce);
+            proof = this.proofState(active.attemptId);
+          }
+        }
+        const terminal = proof === 'finished' || proof === 'cancelled';
+        if (!terminal && (proof === 'disclosed' || this.isMarkerLive(active))) {
           throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
         }
         delete s.activePushes[binding];

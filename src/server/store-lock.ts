@@ -1,4 +1,5 @@
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   readFileSync,
@@ -63,31 +64,34 @@ function readClaimRecord(claim: string): ClaimRecord | null {
  * record matches `expected`. Only the contender whose rename wins
  * sees the file; a suspended contender that resumes after a
  * successor has recreated the canonical path only ever touches its
- * own quarantine, never the successor's file. Returns true when the
- * detached record matched (caller may delete the quarantine), and
- * restores the file when the record did not match and the canonical
- * path is still free.
+ * own quarantine, never the successor's file. Returns the quarantine
+ * path when the detached record matched (caller may delete the
+ * quarantine), or null on mismatch (restoring the file only when the
+ * canonical path is still free, so a restore never overwrites a
+ * successor).
  */
-function detachAndVerify(path: string, expected: string): boolean {
+function detachAndVerify(path: string, expected: string): string | null {
   const quarantine = `${path}.quarantine-${randomUUID()}`;
   try {
     renameSync(path, quarantine);
   } catch {
-    return false; // already gone or taken by another contender
+    return null; // already gone or taken by another contender
   }
   try {
     if (readFileSync(quarantine, 'utf8') === expected) {
-      return true;
+      return quarantine;
     }
   } catch {
     /* unreadable detached record: restore if possible, never delete blindly */
   }
-  try {
-    renameSync(quarantine, path);
-  } catch {
-    /* canonical path now occupied by a successor; leave the quarantine */
+  if (!existsSync(path)) {
+    try {
+      renameSync(quarantine, path);
+    } catch {
+      /* canonical path now occupied; leave the quarantine */
+    }
   }
-  return false;
+  return null;
 }
 function pidAlive(pid: number): boolean {
   try {
@@ -203,8 +207,11 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
             stillObserved = false;
           }
         }
-        if (stillObserved && detachAndVerify(lock, observedRaw)) {
-          rmSync(lock, { force: true });
+        // Delete only our own detached quarantine, never the
+        // canonical path: a successor may already have acquired it.
+        const quarantine = stillObserved ? detachAndVerify(lock, observedRaw) : null;
+        if (quarantine) {
+          rmSync(quarantine, { force: true });
         }
       } finally {
         // Mark the claim done; unique claim files are never removed
