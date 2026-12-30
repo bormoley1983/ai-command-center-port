@@ -65,7 +65,19 @@ export function selectProvider(input: {
   preset: RoutingPreset;
   explicitProvider?: CliProviderId | 'litellm';
   probeStates: Partial<Record<CliProviderId, CliProbeState>>;
+  /** R3: in offline mode external CLI adapters are unavailable (no fallback). */
+  offline?: boolean;
 }): ProviderSelection {
+  if (
+    input.explicitProvider !== undefined &&
+    input.explicitProvider !== 'litellm' &&
+    input.offline === true
+  ) {
+    throw new ProviderSelectionError(
+      'local-only',
+      `Provider ${input.explicitProvider} is unavailable in offline mode; only the local LiteLLM route is permitted`,
+    );
+  }
   if (input.explicitProvider === undefined) {
     throw new ProviderSelectionError(
       'explicit-required',
@@ -103,7 +115,18 @@ export function selectProviderForTask(input: {
   localOnly: boolean;
   explicitProvider?: CliProviderId | 'litellm';
   probeStates: Partial<Record<CliProviderId, CliProbeState>>;
+  /** R3: offline mode behaves as local-only for provider selection. */
+  offline?: boolean;
 }): ProviderSelection {
+  if (input.offline === true) {
+    if (input.explicitProvider !== undefined && input.explicitProvider !== 'litellm') {
+      throw new ProviderSelectionError(
+        'local-only',
+        `Provider ${input.explicitProvider} is unavailable in offline mode; only the local LiteLLM route is permitted`,
+      );
+    }
+    return { kind: 'litellm', provider: 'litellm' };
+  }
   if (input.localOnly) {
     if (input.explicitProvider !== undefined && input.explicitProvider !== 'litellm') {
       throw new ProviderSelectionError(

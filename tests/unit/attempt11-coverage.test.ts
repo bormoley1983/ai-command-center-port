@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { GitCliAdapter } from '../../src/server/git-permissions/cli-adapter.js';
 import {
   GitPermissionService,
@@ -200,14 +200,32 @@ describe('git service error branches', () => {
 });
 
 describe('cli adapter branches', () => {
+  // Template repo built once per file and copied per test: `git init` +
+  // config + commit is ~6 child-process spawns, which pushed this file
+  // past the 5s test timeout under full-suite parallel load on CI
+  // (run 52808007584; measured ~700ms isolated per test).
+  let templateDir: string;
+  let templateRepo: string;
+
+  beforeAll(() => {
+    templateDir = mkdtempSync(join(tmpdir(), 'cli11-template-'));
+    templateRepo = join(templateDir, 'repo');
+    mkdirSync(templateRepo, { recursive: true });
+    git(['init', '-b', 'main', templateRepo], templateRepo);
+    git(['config', 'user.name', 'A'], templateRepo);
+    git(['config', 'user.email', 'a@x'], templateRepo);
+    writeFileSync(join(templateRepo, 'f.txt'), '1');
+    git(['add', 'f.txt'], templateRepo);
+    git(['commit', '-m', 'i'], templateRepo);
+  });
+
+  afterAll(() => {
+    rmSync(templateDir, { recursive: true, force: true });
+  });
+
   function repo() {
     const work = mkdtempSync(join(tmpdir(), 'cli11-'));
-    git(['init', '-b', 'main', work], work);
-    git(['config', 'user.name', 'A'], work);
-    git(['config', 'user.email', 'a@x'], work);
-    writeFileSync(join(work, 'f.txt'), '1');
-    git(['add', 'f.txt'], work);
-    git(['commit', '-m', 'i'], work);
+    cpSync(templateRepo, work, { recursive: true });
     return work;
   }
   it('verifyWorktree mismatch refused', () => {

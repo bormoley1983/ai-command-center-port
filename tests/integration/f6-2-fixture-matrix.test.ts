@@ -16,10 +16,11 @@
  * Filesystem/backend fault injection, restart persistence and the coverage
  * gate are pinned by f6-2-apply.test.ts / f6-2-rollback.test.ts.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -140,6 +141,29 @@ describe.skipIf(!gitAvailable())('F6-2 S5 Git fixture matrix', () => {
   let projectId: number;
   let privateDataDir: string;
 
+  // Template fixture built once per file and copied per test: building
+  // the fixture costs ~8 git spawns, which pushed the Git matrix tests
+  // past the 5s timeout under full-suite parallel load on CI
+  // (run 52808007584; measured ~700ms isolated per test).
+  let templateSandbox: Sandbox;
+  let templateFixture: ReturnType<typeof createF6GitFixture>;
+  let fixtureCopyCounter = 0;
+
+  beforeAll(() => {
+    templateSandbox = createSandbox('f6-2-template-');
+    templateFixture = createF6GitFixture(templateSandbox);
+  });
+
+  afterAll(() => {
+    templateSandbox.cleanup();
+  });
+
+  function gitFixture() {
+    const dest = join(sandbox.root, `f6-git-copy-${fixtureCopyCounter++}`);
+    cpSync(templateFixture.path, dest, { recursive: true });
+    return { ...templateFixture, path: dest };
+  }
+
   beforeEach(() => {
     sandbox = createSandbox('f6-2-matrix-');
     app = openDatabase({ path: ':memory:' });
@@ -211,7 +235,7 @@ describe.skipIf(!gitAvailable())('F6-2 S5 Git fixture matrix', () => {
   }
 
   it('apply mutates only planned paths; branch, index and unrelated user changes stay intact', () => {
-    const fixture = createF6GitFixture(sandbox);
+    const fixture = gitFixture();
     seedProjectAt(fixture.path);
     const created = Buffer.from('f6 created\n');
     const updatedCore = Buffer.from('f6 updated core\n');
@@ -292,7 +316,7 @@ describe.skipIf(!gitAvailable())('F6-2 S5 Git fixture matrix', () => {
   });
 
   it('rollback over a Git fixture restores planned paths and leaves the repository untouched', () => {
-    const fixture = createF6GitFixture(sandbox);
+    const fixture = gitFixture();
     seedProjectAt(fixture.path);
     const created = Buffer.from('f6 created\n');
     storeProposedContent(app, created, contentOptions());
@@ -360,7 +384,7 @@ describe.skipIf(!gitAvailable())('F6-2 S5 Git fixture matrix', () => {
   });
 
   it('the case-collision capability is enforced without assuming either filesystem behavior (C5)', () => {
-    const fixture = createF6GitFixture(sandbox);
+    const fixture = gitFixture();
     seedProjectAt(fixture.path);
     writeFileSync(join(fixture.path, 'Case/BrandNew.txt'), 'baseline case\n');
     const wanted = Buffer.from('colliding case\n');

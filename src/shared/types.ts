@@ -15,6 +15,14 @@ export interface ApiInfo {
   name: string;
   version: string;
   apiVersion: string;
+  /** R3: 'offline' when networking is interrupted. */
+  networkMode: 'online' | 'offline';
+  /** R3: explicit availability of cloud-dependent features. */
+  cloudFeatures: Array<{
+    feature: string;
+    state: 'available' | 'unavailable';
+    reason: string;
+  }>;
 }
 
 export interface ErrorResponse {

@@ -207,6 +207,79 @@ describe('callRole validation + local-only policy', () => {
   });
 });
 
+describe('callRole offline mode (R3)', () => {
+  it('allows local loopback routes offline', async () => {
+    const endpoint = await fake();
+    const result = await callRole(
+      settings(endpoint.url),
+      'coordinator',
+      {
+        messages: MESSAGES,
+      },
+      { networkMode: 'offline' },
+    );
+    expect(result.content).toBe('fake-ok');
+    expect(endpoint.requests()).toHaveLength(1);
+  });
+
+  it('denies cloud aliases offline BEFORE any HTTP request (403)', async () => {
+    const endpoint = await fake();
+    await expectCallError(
+      callRole(
+        settings(endpoint.url, { defaultModel: 'cloud-fallback' }),
+        'coordinator',
+        {
+          messages: MESSAGES,
+        },
+        { networkMode: 'offline' },
+      ),
+      403,
+      'Offline mode',
+    );
+    expect(endpoint.requests()).toHaveLength(0);
+  });
+
+  it('denies remote endpoints offline even for local aliases', async () => {
+    const endpoint = await fake();
+    await expectCallError(
+      callRole(
+        settings('https://litellm.example.com'),
+        'coordinator',
+        {
+          messages: MESSAGES,
+        },
+        {
+          networkMode: 'offline',
+          fetchImpl: (async () => {
+            throw new Error('must not be called');
+          }) as never,
+        },
+      ),
+      403,
+      'not loopback',
+    );
+    expect(endpoint.requests()).toHaveLength(0);
+  });
+
+  it('denies targeted cloud aliases offline', async () => {
+    const endpoint = await fake();
+    await expectCallError(
+      callRole(
+        settings(endpoint.url),
+        'coordinator',
+        {
+          messages: MESSAGES,
+          targetRouteAlias: 'cloud-fallback',
+        },
+        { networkMode: 'offline' },
+      ),
+      403,
+      'Offline mode',
+    );
+    expect(endpoint.requests()).toHaveLength(0);
+  });
+});
+
 describe('callRole provider failures (typed 502s)', () => {
   it('maps an unreachable endpoint (connection refused)', async () => {
     const endpoint = await fake();

@@ -41,10 +41,12 @@ import {
 import {
   invalidSettingsError,
   localOnlyDenialError,
+  offlineDenialError,
   providerCallError,
   providerPayloadError,
   unknownRoleError,
 } from './errors.js';
+import { evaluateOfflineRoute, isLoopbackEndpoint, type NetworkMode } from '../offline.js';
 import { parseInvocationUsage, type InvocationUsage } from './usage.js';
 
 /** Bounded role calls: a hung endpoint must not wedge the request. */
@@ -103,6 +105,12 @@ export interface RoleCallDeps {
   timeoutMs?: number;
   /** fetch implementation override (tests). */
   fetchImpl?: typeof fetch;
+  /**
+   * R3 network mode (default 'online'). In 'offline' the route is
+   * evaluated against the offline gate BEFORE any HTTP request; a
+   * remote endpoint or non-local alias is a typed 403 denial.
+   */
+  networkMode?: NetworkMode;
   /**
    * Caller cancellation signal (F5-1 review round 2, P1-B): composed with
    * the timeout signal — when it aborts, the request aborts (fail closed as
@@ -310,6 +318,21 @@ export async function callRole(
         throw localOnlyDenialError(evaluation.alias, evaluation.classification);
       }
     }
+    if (deps.networkMode === 'offline') {
+      // The offline gate is evaluated against the TARGET alias itself
+      // (not the role-resolved route), mirroring the local-only backstop.
+      if (!isLoopbackEndpoint(settings.endpoint)) {
+        throw offlineDenialError(
+          `LiteLLM endpoint "${settings.endpoint}" is not loopback; offline mode forbids remote endpoints`,
+        );
+      }
+      const offlineTarget = evaluateLocalOnlyModel(target);
+      if (!offlineTarget.allowed) {
+        throw offlineDenialError(
+          `alias "${offlineTarget.alias}" is classified "${offlineTarget.classification}"; offline mode requires an operator-confirmed local alias`,
+        );
+      }
+    }
     alias = target.alias;
   } else {
     // Local-only policy: deny BEFORE any request leaves the process.
@@ -317,6 +340,14 @@ export async function callRole(
       const evaluation = evaluateLocalOnlyRoute(settings, role);
       if (!evaluation.allowed) {
         throw localOnlyDenialError(evaluation.alias, evaluation.classification);
+      }
+    }
+
+    // R3 offline gate: deny BEFORE any request leaves the process.
+    if (deps.networkMode === 'offline') {
+      const offline = evaluateOfflineRoute(settings, role);
+      if (!offline.allowed) {
+        throw offlineDenialError(offline.detail);
       }
     }
 

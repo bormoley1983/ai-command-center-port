@@ -27,6 +27,27 @@ afterEach(() => {
   vi.resetModules();
 });
 
+describe('config network mode (R3)', () => {
+  it('defaults networkMode to online', async () => {
+    vi.stubEnv('NODE_ENV', 'test');
+    const { config } = await loadConfig();
+    expect(config.networkMode).toBe('online');
+  });
+
+  it('reads ACC_NETWORK_MODE=offline', async () => {
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('ACC_NETWORK_MODE', 'offline');
+    const { config } = await loadConfig();
+    expect(config.networkMode).toBe('offline');
+  });
+
+  it('fails closed on an invalid network mode', async () => {
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('ACC_NETWORK_MODE', 'airplane');
+    await expect(loadConfig()).rejects.toThrow(/ACC_NETWORK_MODE/);
+  });
+});
+
 describe('config production guards', () => {
   it('rejects the default development SESSION_SECRET in production', async () => {
     vi.stubEnv('NODE_ENV', 'production');

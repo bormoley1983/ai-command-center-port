@@ -84,6 +84,22 @@ const injectedAvailableProbe = () => ({
   reason: 'injected available probe (host probe bypassed)',
 });
 
+// Backend-only checks must not pay for the full SQLite restart proof:
+// inject this stub instead (same shape as the restartRunner tests).
+// The restart proof pushed backend-only tests past the 5s timeout
+// under full-suite parallel load on CI (run 52808007584).
+const stubRestartRunner = () => ({
+  classification: 'confirmed-postimage' as const,
+  preimageClassification: 'confirmed-preimage' as const,
+  divergentClassification: 'uncertain' as const,
+  deleteTombstone: 'confirmed-postimage' as const,
+  deleteTombstoneEvidence: 'stub',
+  noOpClassification: 'confirmed-preimage' as const,
+  omittedPathClassification: 'uncertain' as const,
+  tombstoneRecreation: 'uncertain' as const,
+  tombstoneRecreationBlocked: true,
+});
+
 describe('P05 enablement gate', () => {
   it('disabled by default and when any gate is missing', () => {
     const p = proof();
@@ -306,7 +322,10 @@ describe('P05 enablement gate', () => {
     };
     const ws = mkdtempSync(join(tmpdir(), 'p05-clobber-'));
     try {
-      const p = collectPlatformProof(ws, clobber, { probe: injectedAvailableProbe });
+      const p = collectPlatformProof(ws, clobber, {
+        probe: injectedAvailableProbe,
+        restartRunner: stubRestartRunner,
+      });
       const byId = Object.fromEntries(p.checks.map((c) => [c.id, c.passed]));
       expect(byId['edit-target-swap-rejected']).toBe(false);
       expect(byId['move']).toBe(false);
@@ -422,7 +441,10 @@ describe('P05 enablement gate', () => {
     };
     const ws = mkdtempSync(join(tmpdir(), 'p05-realfs-'));
     try {
-      const p = collectPlatformProof(ws, realFs, { probe: injectedAvailableProbe });
+      const p = collectPlatformProof(ws, realFs, {
+        probe: injectedAvailableProbe,
+        restartRunner: stubRestartRunner,
+      });
       const byId = Object.fromEntries(p.checks.map((c) => [c.id, c.passed]));
       expect(byId['move']).toBe(true);
       expect(byId['delete']).toBe(true);
