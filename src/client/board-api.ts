@@ -404,3 +404,50 @@ export function listCleanupIntents(
   const query = projectId === undefined ? '' : `?projectId=${String(projectId)}`;
   return request(`/api/v1/retention/cleanup-intents${query}`, { method: 'GET' });
 }
+
+export interface ArchiveSearchHitRecord {
+  cardId: number;
+  projectId: number;
+  title: string;
+  details: string;
+  area: string;
+  status: string;
+  revision: number;
+  archivedAt: string;
+  archiveRevision: number;
+  attemptCount: number;
+  lastActor: string | null;
+  matchedIn: 'title' | 'details' | 'conversation';
+  snippet: string;
+  turnSeq: number | null;
+}
+export function searchArchive(
+  query: string,
+  projectId?: ProjectId,
+  cursor?: string,
+): Promise<{
+  search: { hits: ArchiveSearchHitRecord[]; nextCursor: string | null; total: number };
+}> {
+  const params = new URLSearchParams({ q: query });
+  if (projectId !== undefined) {
+    params.set('projectId', String(projectId));
+  }
+  if (cursor !== undefined) {
+    params.set('cursor', cursor);
+  }
+  return request(`/api/v1/archive/search?${params.toString()}`, { method: 'GET' });
+}
+export function archiveCard(
+  key: string,
+  cardId: CardId,
+  expectedRevision: number,
+): Promise<{ archived: unknown; duplicate: boolean }> {
+  return mutate(`/api/v1/cards/${String(cardId)}/archive`, 'POST', key, { expectedRevision });
+}
+export function restoreCard(
+  key: string,
+  cardId: CardId,
+  input: { expectedRevision: number; archiveRevision: number; proposedArea?: string },
+): Promise<{ restored: unknown; duplicate: boolean }> {
+  return mutate(`/api/v1/cards/${String(cardId)}/restore`, 'POST', key, input);
+}

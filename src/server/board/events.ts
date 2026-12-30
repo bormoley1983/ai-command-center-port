@@ -35,6 +35,8 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'project.registered': 1,
   'card.created': 1,
   'card.updated': 1,
+  'card.archived': 1,
+  'card.restored': 1,
   'attempt.started': 1,
   'attempt.finished': 1,
   // F3 run lifecycle (runs/plan/questions/decisions).
