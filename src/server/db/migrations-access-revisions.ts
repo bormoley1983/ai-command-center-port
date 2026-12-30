@@ -5,11 +5,11 @@ import type { Migration } from './migrations.js';
  *  an expansion review can be bound to the exact authoritative policy
  *  state that was reviewed. */
 export const accessRevisionsMigration: Migration = {
-  version: 81,
+  version: 82,
   name: 'access_policy_revisions',
   sql: [
     `ALTER TABLE access_policies ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE access_expansion_events ADD COLUMN policy_revision TEXT`,
-    `UPDATE app_meta SET value = '81' WHERE key = 'schema_version'`,
+    `UPDATE app_meta SET value = '82' WHERE key = 'schema_version'`,
   ],
 };

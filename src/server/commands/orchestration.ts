@@ -92,7 +92,7 @@ export interface CommandOrchestrationDeps {
    *  discovery: throws to refuse persisting a stale prompt. */
   validateAuthority?: () => void;
   /** Test-only authoritative policy input. Production loads it from
-   *  durable storage (migration v79) in buildCommandGateContext. */
+   *  durable storage (migration v80) in buildCommandGateContext. */
   accessPolicy?: AccessPolicyInput;
 }
 

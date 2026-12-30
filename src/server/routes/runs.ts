@@ -1742,7 +1742,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
 
   // --- M2 S1/S2 access-policy write path -----------------------------------
   // Authenticated + CSRF-guarded; actor is the session user. Writes
-  // persist durably (migration v79/v80) and are re-read at preview
+  // persist durably (migration v80/v81) and are re-read at preview
   // and launch, so a tightening after approval takes effect.
   const accessPolicyBody = {
     type: 'object' as const,

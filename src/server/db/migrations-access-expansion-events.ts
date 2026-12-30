@@ -5,7 +5,7 @@ import type { Migration } from './migrations.js';
  *  (run, policy) pair decides whether the expansion is currently
  *  reviewed — a stale review never survives withdrawal. */
 export const accessExpansionEventsMigration: Migration = {
-  version: 80,
+  version: 81,
   name: 'access_expansion_events',
   sql: [
     `CREATE TABLE IF NOT EXISTS access_expansion_events (
@@ -17,6 +17,6 @@ export const accessExpansionEventsMigration: Migration = {
        recorded_at TEXT NOT NULL
      )`,
     `CREATE INDEX IF NOT EXISTS idx_access_expansion_events_run_policy ON access_expansion_events (run_id, policy_json, id)`,
-    `UPDATE app_meta SET value = '80' WHERE key = 'schema_version'`,
+    `UPDATE app_meta SET value = '81' WHERE key = 'schema_version'`,
   ],
 };

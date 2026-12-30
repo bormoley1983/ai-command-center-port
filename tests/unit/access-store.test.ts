@@ -23,7 +23,7 @@ function fresh(): AppDatabase {
   return app;
 }
 
-describe('access store (migration v79)', () => {
+describe('access store (migration v80)', () => {
   it('returns built-in defaults when nothing is stored', () => {
     fresh();
     expect(getProjectDefaults(app, 1).accessMode).toBe('workspace');

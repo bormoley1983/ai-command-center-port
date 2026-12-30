@@ -5,7 +5,7 @@ import type { Migration } from './migrations.js';
  *  reviews live in SQLite so the preview and enforcement boundaries
  *  read the same facts after restarts. Additive only. */
 export const accessPoliciesMigration: Migration = {
-  version: 79,
+  version: 80,
   name: 'access_policies',
   sql: [
     `CREATE TABLE IF NOT EXISTS access_policies (
@@ -23,6 +23,6 @@ export const accessPoliciesMigration: Migration = {
        reviewed_at TEXT NOT NULL
      )`,
     `CREATE INDEX IF NOT EXISTS idx_access_expansion_reviews_run ON access_expansion_reviews (run_id, policy_json)`,
-    `UPDATE app_meta SET value = '79' WHERE key = 'schema_version'`,
+    `UPDATE app_meta SET value = '80' WHERE key = 'schema_version'`,
   ],
 };
