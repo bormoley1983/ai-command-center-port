@@ -88,6 +88,51 @@ describe('createServer S3/S4 entry point', () => {
     }
   });
 
+  it('defaults assistance config when omitted and rejects previews for unknown repos', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 's3s4-server-'));
+    const app = openDatabase({ path: join(dir, 'test.db') });
+    runMigrations(app, allMigrations);
+    const accountId = createAccount(app, {
+      username: 'owner',
+      credential: { salt: 'aa', hash: 'bb', n: 1, r: 1, p: 1 },
+    });
+    app
+      .statement(
+        "INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', ?, 1, '2026-01-01T00:00:00Z')",
+      )
+      .run('/wt');
+    const session = createSession(app, { accountId, generation: 1 });
+    // No s3s4Assistance: assistanceConfig must fall back to disabled.
+    const server = await createServer({
+      clientDir: null,
+      db: app,
+      s3s4StateDir: join(dir, 's3s4'),
+    });
+    await server.ready();
+    try {
+      const res = await server.inject({
+        method: 'POST',
+        url: '/api/v1/git-permissions/preview',
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${session.token}` },
+        payload: {
+          preview: {
+            kind: 'branch',
+            repoId: '999',
+            worktreePath: '/wt',
+            sourceBranch: 'main',
+            targetBranch: 'x',
+            expectedTip: tip('a'),
+          },
+        },
+      });
+      // Registry miss (unknown repoId) is rejected, not resolved from the caller.
+      expect(res.statusCode).toBe(400);
+    } finally {
+      await server.close();
+      app.close();
+    }
+  });
+
   it('executes an approved branch through real Git and attributes it to the session account', async () => {
     const GIT = process.platform === 'win32' ? 'git.exe' : 'git';
     const git = (args: string[], cwd: string) =>
