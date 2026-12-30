@@ -78,10 +78,16 @@ const monoStart = performance.now();
 export function productionElapsedMs(): number {
   return monoEpoch + (performance.now() - monoStart);
 }
-const sharedClockState = new WeakMap<
-  object,
-  { perf: number; elapsed: number; comparable: number; holdSincePerf: number | null }
->();
+type SharedClockState = {
+  perf: number;
+  elapsed: number;
+  comparable: number;
+  holdSincePerf: number | null;
+  /** Row stamp this sample was derived from; a regression means rollback. */
+  persistedPerf: number;
+  gap: number;
+};
+const sharedClockState = new WeakMap<object, SharedClockState>();
 const clockVerified = new WeakMap<object, Set<string>>();
 
 /** Record an ambiguous delta against the claims actually open across it. */
@@ -98,21 +104,19 @@ function snapshotGapClaims(app: AppDatabase, gapMs: number, comparable: number):
     )
     .all();
   for (const r of rows) {
-    const scope = r.project_key
-      ? { scope_type: 'project', scope_key: r.project_key }
-      : r.task_key
-        ? { scope_type: 'task', scope_key: r.task_key }
-        : r.plan_key
-          ? { scope_type: 'plan', scope_key: r.plan_key }
-          : r.parent_key
-            ? { scope_type: 'parent', scope_key: r.parent_key }
-            : null;
-    if (scope) {
-      app
-        .statement(
-          'INSERT OR IGNORE INTO capacity_unverified_gap_claims (invocation_id, gap_ms, detected_wall_ms, scope_type, scope_key) VALUES (?, ?, ?, ?, ?)',
-        )
-        .run(r.invocation_id, gapMs, comparable, scope.scope_type, scope.scope_key);
+    for (const [scope_type, scope_key] of [
+      ['project', r.project_key],
+      ['task', r.task_key],
+      ['plan', r.plan_key],
+      ['parent', r.parent_key],
+    ] as const) {
+      if (scope_key) {
+        app
+          .statement(
+            'INSERT OR IGNORE INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key) VALUES (?, ?, ?, ?, ?, ?)',
+          )
+          .run(r.invocation_id, comparable, gapMs, comparable, scope_type, scope_key);
+      }
     }
   }
 }
@@ -127,12 +131,14 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
   const perf = performance.now();
   const comparable = productionElapsedMs();
   let advanced = 0;
-  let nextState: {
-    perf: number;
-    elapsed: number;
-    comparable: number;
-    holdSincePerf: number | null;
-  } = { perf, elapsed: 0, comparable, holdSincePerf: null };
+  let nextState: SharedClockState = {
+    perf,
+    elapsed: 0,
+    comparable,
+    holdSincePerf: null,
+    persistedPerf: 0,
+    gap: 0,
+  };
   withWriteTransaction(app, () => {
     const row = app
       .statement<{
@@ -148,17 +154,45 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     let prev = sharedClockState.get(app);
     // Rollback guard: if the persisted row no longer matches the cached sample
     // (outer transaction rolled back), discard the cache and re-derive.
-    if (prev && row && row.elapsed_ms < prev.elapsed) {
+    if (prev && row && (row.elapsed_ms < prev.elapsed || row.perf_ms < prev.persistedPerf)) {
       prev = undefined;
     }
     const existingGap = row?.unverified_gap_ms ?? 0;
     if (existingGap > 0) {
-      // Hold active. A sample that predates the hold has monotonic continuity
-      // across the boundary: advance by its own delta only. Otherwise keep
-      // the baseline and the hold untouched.
-      if (prev && row && prev.comparable < row.perf_ms) {
+      // A hold with no affected claims is historical: nothing can be
+      // charged against it, so re-derive from the persisted stamp.
+      const hasSnapshots =
+        app
+          .statement<{ n: number }>(
+            'SELECT COUNT(*) AS n FROM capacity_unverified_gap_claims WHERE resolved_at_ms IS NULL',
+          )
+          .get()?.n ?? 0;
+      if (hasSnapshots === 0 && row) {
+        advanced = stored + Math.max(0, comparable - row.perf_ms);
+        nextState = {
+          perf,
+          elapsed: advanced,
+          comparable,
+          holdSincePerf: null,
+          persistedPerf: comparable,
+          gap: 0,
+        };
+        app
+          .statement(
+            'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+          )
+          .run(advanced, perf, comparable, 0);
+      } else if (prev && row && prev.comparable < row.perf_ms) {
+        // Sample predates the hold: monotonic continuity across the boundary.
         advanced = prev.elapsed + Math.max(0, perf - prev.perf);
-        nextState = { perf, elapsed: advanced, comparable, holdSincePerf: null };
+        nextState = {
+          perf,
+          elapsed: advanced,
+          comparable,
+          holdSincePerf: null,
+          persistedPerf: comparable,
+          gap: 0,
+        };
         app
           .statement(
             'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
@@ -169,11 +203,25 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
         nextState = prev;
       } else {
         advanced = stored;
-        nextState = { perf, elapsed: stored, comparable, holdSincePerf: perf };
+        nextState = {
+          perf,
+          elapsed: stored,
+          comparable,
+          holdSincePerf: perf,
+          persistedPerf: comparable,
+          gap: existingGap,
+        };
       }
     } else if (prev) {
       advanced = Math.max(stored, prev.elapsed + (perf - prev.perf));
-      nextState = { perf, elapsed: advanced, comparable, holdSincePerf: null };
+      nextState = {
+        perf,
+        elapsed: advanced,
+        comparable,
+        holdSincePerf: null,
+        persistedPerf: comparable,
+        gap: 0,
+      };
       app
         .statement(
           'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
@@ -183,7 +231,14 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       const delta = Math.max(0, comparable - row.perf_ms);
       if (delta <= 1_000) {
         advanced = stored + delta;
-        nextState = { perf, elapsed: advanced, comparable, holdSincePerf: null };
+        nextState = {
+          perf,
+          elapsed: advanced,
+          comparable,
+          holdSincePerf: null,
+          persistedPerf: comparable,
+          gap: 0,
+        };
         app
           .statement(
             'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
@@ -192,7 +247,14 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       } else {
         // Ambiguous fresh-handle delta: hold it durably instead of adopting.
         advanced = stored;
-        nextState = { perf, elapsed: stored, comparable, holdSincePerf: perf };
+        nextState = {
+          perf,
+          elapsed: stored,
+          comparable,
+          holdSincePerf: perf,
+          persistedPerf: comparable,
+          gap: delta,
+        };
         app
           .statement(
             'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
@@ -202,7 +264,14 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       }
     } else {
       advanced = stored;
-      nextState = { perf, elapsed: stored, comparable, holdSincePerf: null };
+      nextState = {
+        perf,
+        elapsed: stored,
+        comparable,
+        holdSincePerf: null,
+        persistedPerf: comparable,
+        gap: 0,
+      };
       app
         .statement(
           'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
@@ -245,6 +314,8 @@ function reconcileUnverifiedGapInner(app: AppDatabase, invocationId?: string): n
         elapsed: reconciled,
         comparable: productionElapsedMs(),
         holdSincePerf: null,
+        persistedPerf: productionElapsedMs(),
+        gap: 0,
       });
     }
     if (gap === 0 && invocationId) {
@@ -263,19 +334,19 @@ function reconcileUnverifiedGapInner(app: AppDatabase, invocationId?: string): n
 export function reconcileUnverifiedGap(app: AppDatabase, invocationId?: string): number {
   return withWriteTransaction(app, () => reconcileUnverifiedGapInner(app, invocationId));
 }
-/** Scopes with an unresolved unverified-gap hold: budget release is blocked until monotonic evidence reconciles them. */
-function unresolvedGapScopes(app: AppDatabase): Set<string> {
+/** Any unresolved unverified-gap snapshot blocks admission/resume globally:
+ * the shared clock is frozen, so no scope may be admitted against it. */
+function hasUnresolvedGap(app: AppDatabase): boolean {
   try {
-    return new Set(
+    return (
       app
-        .statement<{ scope_type: string; scope_key: string }>(
-          'SELECT scope_type, scope_key FROM capacity_unverified_gap_claims WHERE resolved_at_ms IS NULL',
+        .statement<{ n: number }>(
+          'SELECT COUNT(*) AS n FROM capacity_unverified_gap_claims WHERE resolved_at_ms IS NULL',
         )
-        .all()
-        .map((r) => `${r.scope_type}:${r.scope_key}`),
+        .get()!.n > 0
     );
   } catch {
-    return new Set();
+    return false;
   }
 }
 
@@ -974,12 +1045,8 @@ export function admitCapacity(
         : { admitted: false, reason: 'paused' };
       return { ...reason, pauseId: pp.id };
     }
-    if (!deps.elapsedMs) {
-      const held = unresolvedGapScopes(app);
-      const blocked = policiesFor(app, input).some((pol) => held.has(`${pol.type}:${pol.key}`));
-      if (blocked) {
-        return { admitted: false, reason: 'paused' };
-      }
+    if (!deps.elapsedMs && hasUnresolvedGap(app)) {
+      return { admitted: false, reason: 'paused' };
     }
     const runtimePolicies = policiesFor(app, input).filter((pol) => pol.runtimeMs !== null);
     if (!deps.elapsedMs && runtimePolicies.length > 0) {
@@ -1167,11 +1234,8 @@ export function resumeCapacityInterval(
         clockVerified.set(app, verified);
       }
     }
-    if (!deps.elapsedMs) {
-      const held = unresolvedGapScopes(app);
-      if (policiesFor(app, scopes).some((pol) => held.has(`${pol.type}:${pol.key}`))) {
-        return { resumed: false, reason: 'paused' };
-      }
+    if (!deps.elapsedMs && hasUnresolvedGap(app)) {
+      return { resumed: false, reason: 'paused' };
     }
     const denial = checkAllScopes(app, scopes, ms, elapsedResolver(app, deps));
     if (denial) {

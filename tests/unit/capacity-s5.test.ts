@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
+import { withWriteTransaction } from '../../src/server/db/transaction.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   CapacityError,
@@ -1059,7 +1060,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('97');
+    ).toBe('98');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,
@@ -1722,14 +1723,80 @@ describe('M2 S5 capacity', () => {
     db.statement(
       'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms, unverified_gap_ms) VALUES (1, 42, 0, ?, 5000)',
     ).run(productionElapsedMs());
-    expect(advanceSharedElapsedClock(db, {})).toBe(42);
+    // No claims are affected by this hold: it is historical and re-derived.
+    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThanOrEqual(42);
+    expect(advanceSharedElapsedClock(db, {})).toBeLessThan(43);
     expect(
       db
         .statement<{ unverified_gap_ms: number }>(
           'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
         .get()!.unverified_gap_ms,
-    ).toBe(5_000);
+    ).toBe(0);
+    db.close();
+  });
+
+  it('fresh handle on a pre-existing hold with affected claims returns the baseline', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement(
+      'INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, state, started_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at, project_key) VALUES (?, ?, ?, ?, ?, 0, 0, 1, 0, NULL, ?, ?)',
+    ).run('fh-a', 's', 'admit', 'k-fh', 'active', '2026-12-30T00:00:00.000Z', 'proj:fh');
+    db.statement(
+      'INSERT INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('fh-a', 1, 9000, 1, 'project', 'proj:fh');
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms, unverified_gap_ms) VALUES (1, 77, 0, ?, 9000)',
+    ).run(productionElapsedMs());
+    expect(advanceSharedElapsedClock(db, {})).toBe(77);
+    expect(
+      db
+        .statement<{ unverified_gap_ms: number }>(
+          'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.unverified_gap_ms,
+    ).toBe(9_000);
+    db.close();
+  });
+
+  it('idle reopen with a hold and no affected claims advances post-boundary work', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms, unverified_gap_ms) VALUES (1, 100, 0, ?, 10000)',
+    ).run(productionElapsedMs() - 10_000);
+    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThan(10_000);
+    const after = advanceSharedElapsedClock(db, {});
+    expect(after).toBeGreaterThan(10_000);
+    db.close();
+  });
+
+  it('a rolled-back hold detection is discarded by the next same-handle read', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, ?)',
+    ).run(productionElapsedMs() - 10_000);
+    expect(() =>
+      withWriteTransaction(db, () => {
+        // Seed an affected claim and detect the gap inside the outer write.
+        db.statement(
+          'INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, state, started_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at, project_key) VALUES (?, ?, ?, ?, ?, 0, 0, 1, 0, NULL, ?, ?)',
+        ).run('rb-a', 's', 'admit', 'k-rb', 'active', '2026-12-30T00:00:00.000Z', 'proj:rb');
+        advanceSharedElapsedClock(db, {});
+        throw new Error('outer rollback');
+      }),
+    ).toThrow('outer rollback');
+    // The interval row was rolled back too, so there are no affected claims;
+    // the next read must re-derive from the restored stamp, not adopt the
+    // rolled-back detecting sample. Gap detection is re-run on a fresh seed:
+    db.statement(
+      'INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, state, started_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at, project_key) VALUES (?, ?, ?, ?, ?, 0, 0, 1, 0, NULL, ?, ?)',
+    ).run('rb-a', 's', 'admit', 'k-rb', 'active', '2026-12-30T00:00:00.000Z', 'proj:rb');
+    expect(advanceSharedElapsedClock(db, {})).toBe(0);
     db.close();
   });
 
@@ -1813,6 +1880,9 @@ describe('M2 S5 capacity', () => {
     const db = openDatabase({ path: ':memory:' });
     runMigrations(db, allMigrations);
     db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, state, started_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at, project_key) VALUES (?, ?, ?, ?, ?, 0, 0, 1, 0, NULL, ?, ?)',
+    ).run('held-a', 's', 'admit', 'k-held', 'active', '2026-12-30T00:00:00.000Z', 'proj:held');
     db.statement(
       'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, ?)',
     ).run(productionElapsedMs() - 10_000);

@@ -367,7 +367,7 @@ describe('capacity across independent file-backed connections', () => {
           'SELECT COUNT(*) AS count FROM capacity_unverified_gap_claims WHERE invocation_id = ? AND resolved_at_ms IS NULL',
         )
         .get('gap-a')!.count,
-    ).toBe(1);
+    ).toBe(4); // one snapshot row per affected budget scope
     // A later admission into the held scope is blocked, not charged the gap.
     expect(
       admitCapacity(

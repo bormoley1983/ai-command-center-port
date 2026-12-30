@@ -182,3 +182,16 @@ export const capacityUnverifiedGapClaimsMigration: Migration = {
     `UPDATE app_meta SET value = '97' WHERE key = 'schema_version'`,
   ],
 };
+
+/** Episode-scoped, multi-scope gap claims: one row per affected budget per gap episode. */
+export const capacityUnverifiedGapEpisodesMigration: Migration = {
+  version: 98,
+  name: 'capacity_unverified_gap_episodes_s5',
+  sql: [
+    `CREATE TABLE capacity_unverified_gap_claims_v2 (invocation_id TEXT NOT NULL, episode INTEGER NOT NULL, gap_ms INTEGER NOT NULL, detected_wall_ms INTEGER NOT NULL, scope_type TEXT NOT NULL, scope_key TEXT NOT NULL, resolved_at_ms INTEGER, PRIMARY KEY (invocation_id, episode, scope_type, scope_key))`,
+    `INSERT OR IGNORE INTO capacity_unverified_gap_claims_v2 SELECT invocation_id, detected_wall_ms, gap_ms, detected_wall_ms, scope_type, scope_key, resolved_at_ms FROM capacity_unverified_gap_claims`,
+    `DROP TABLE capacity_unverified_gap_claims`,
+    `ALTER TABLE capacity_unverified_gap_claims_v2 RENAME TO capacity_unverified_gap_claims`,
+    `UPDATE app_meta SET value = '98' WHERE key = 'schema_version'`,
+  ],
+};
