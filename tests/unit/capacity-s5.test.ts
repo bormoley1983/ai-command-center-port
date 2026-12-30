@@ -1055,7 +1055,7 @@ describe('M2 S5 capacity', () => {
         .get()!.value,
     ).toBe('92');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
-      unionMs: 3_400,
+      unionMs: 5_400,
       aggregateMs: 5_900,
     });
   });

@@ -119,6 +119,7 @@ export const capacityElapsedSegmentNormalizeMigration: Migration = {
   sql: [
     `UPDATE capacity_segments SET end_elapsed_ms = start_elapsed_ms + (end_ms - start_ms) WHERE end_ms IS NOT NULL AND end_elapsed_ms = end_ms AND start_elapsed_ms <> start_ms AND end_elapsed_ms <> start_elapsed_ms + (end_ms - start_ms)`,
     `UPDATE capacity_segments SET start_elapsed_ms = start_ms - (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms = start_ms), end_elapsed_ms = end_ms - (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms = start_ms) WHERE end_ms IS NOT NULL AND start_elapsed_ms = start_ms`,
+    `UPDATE capacity_elapsed_clock SET elapsed_ms = MAX(elapsed_ms, (SELECT COALESCE(MAX(end_elapsed_ms), 0) FROM capacity_segments WHERE end_ms IS NOT NULL)) WHERE (SELECT COUNT(*) FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms = start_ms) > 0`,
     `UPDATE app_meta SET value = '92' WHERE key = 'schema_version'`,
   ],
 };

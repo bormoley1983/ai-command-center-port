@@ -383,18 +383,6 @@ export function unionRuntimeMs(
       `SELECT invocation_id, state, checkpoint_at_ms, started_at_ms, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE ${KEY_COLUMN[scopeType]} = ?`,
     )
     .all(scopeKey);
-  const schemaRow = app
-    .statement<{ value: string | null }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
-    .get();
-  const legacyRebased = Number(schemaRow?.value ?? '0') >= 92;
-  const baseRow = legacyRebased
-    ? app
-        .statement<{ base: number | null }>(
-          'SELECT MIN(start_ms) AS base FROM capacity_segments WHERE end_ms IS NOT NULL',
-        )
-        .get()
-    : undefined;
-  const wallBase = baseRow?.base ?? 0;
   const segments: [number, number][] = [];
   let aggregate = 0;
   for (const iv of intervals) {
@@ -425,8 +413,7 @@ export function unionRuntimeMs(
         endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
       }
       if (endE > startE) {
-        const wallShift = s.end_ms === null && legacyRebased ? wallBase : 0;
-        segments.push([startE - wallShift, endE - wallShift]);
+        segments.push([startE, endE]);
         aggregate += endE - startE;
       }
     }
