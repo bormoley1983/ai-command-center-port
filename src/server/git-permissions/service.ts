@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 
 export type GitMode = 'deny' | 'per-operation' | 'automatic';
@@ -12,7 +21,7 @@ export interface GitPolicy {
 export interface GitPreview {
   kind: GitKind | string;
   repoId: string;
-  worktreePath?: string;
+  worktreePath: string;
   sourceBranch?: string;
   targetBranch?: string;
   expectedTip?: string;
@@ -24,6 +33,7 @@ export interface GitPreview {
   destinationRef?: string;
   expectedRemoteTip?: string;
   reviewedTree?: string;
+  remoteUrlHash?: string;
 }
 export interface PreviewedGitOperation {
   preview: GitPreview & { binding: string; approvalId: string };
@@ -34,13 +44,21 @@ export interface ExecutionOutcome {
   approvalId: string;
   status: 'completed';
 }
+export type RemoteObservation =
+  { kind: 'present'; tip: string } | { kind: 'absent' } | { kind: 'unavailable' };
 export interface GitAdapter {
   perform(p: GitPreview): void;
   observeRemoteTip(p: GitPreview): string | null;
+  observeRemoteTipState?(p: GitPreview): RemoteObservation;
 }
 export class GitStoreCorruptError extends Error {
   constructor() {
     super('Git permission state is corrupt; decisions blocked until recovery');
+  }
+}
+export class GitStoreLockedError extends Error {
+  constructor() {
+    super('Git permission state is locked by another writer');
   }
 }
 interface Approval {
@@ -56,13 +74,19 @@ interface Uncertain {
   expectedRemoteTip?: string;
   sourceCommit?: string;
 }
+interface AutomaticScope {
+  remoteId: string;
+  destinationRef: string;
+  remoteUrlHash?: string;
+  revoked?: boolean;
+}
 interface State {
   revocations: string[];
   approvals: Approval[];
   intents: string[];
   completed: string[];
   uncertain: Uncertain[];
-  automaticScopes: Array<{ remoteId: string; destinationRef: string }>;
+  automaticScopes: AutomaticScope[];
 }
 const PROTECTED = new Set([
   'refs/heads/main',
@@ -73,7 +97,27 @@ const PROTECTED = new Set([
   'develop',
 ]);
 const RANK: Record<GitMode, number> = { deny: 0, 'per-operation': 1, automatic: 2 };
+const HEX = /^[0-9a-f]{40,64}$/;
 
+export function isHexObjectId(v: string | undefined): boolean {
+  return !!v && HEX.test(v);
+}
+export function isCanonicalRef(v: string | undefined): boolean {
+  return !!v && /^refs\/heads\/[A-Za-z0-9._/-]+$/.test(v) && !v.includes('..') && !v.endsWith('/');
+}
+export function isExactPath(v: string): boolean {
+  return (
+    v.length > 0 &&
+    !v.startsWith('/') &&
+    !/^[A-Za-z]:[\\/]/.test(v) &&
+    !v.split('/').includes('..') &&
+    !v.includes('\\')
+  );
+}
+
+function isStrArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string');
+}
 function loadState(path: string): State {
   if (!existsSync(path)) {
     return {
@@ -85,58 +129,109 @@ function loadState(path: string): State {
       automaticScopes: [],
     };
   }
-  let parsed: State;
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8')) as State;
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
   } catch {
     throw new GitStoreCorruptError();
   }
-  if (!parsed || !Array.isArray(parsed.approvals) || !Array.isArray(parsed.uncertain)) {
+  if (!parsed || typeof parsed !== 'object') {
     throw new GitStoreCorruptError();
   }
-  return parsed;
+  const s = parsed as Partial<State>;
+  if (
+    !isStrArray(s.revocations) ||
+    !isStrArray(s.intents) ||
+    !isStrArray(s.completed) ||
+    !Array.isArray(s.approvals) ||
+    !Array.isArray(s.uncertain) ||
+    !Array.isArray(s.automaticScopes) ||
+    s.approvals.some(
+      (a) => !a || typeof a.approvalId !== 'string' || typeof a.binding !== 'string',
+    ) ||
+    s.uncertain.some((u) => !u || typeof u.destinationRef !== 'string')
+  ) {
+    throw new GitStoreCorruptError();
+  }
+  return parsed as State;
 }
-// Synchronous read-modify-write: no await between load and save, so on the
-// single-threaded event loop a stale snapshot cannot overwrite a revocation.
 function saveState(path: string, state: State): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(state), 'utf8');
   renameSync(tmp, path);
 }
+// Single-writer lock: exclusive-create a lock file so a second process
+// cannot interleave read-modify-write and erase revocations.
+function withLock<T>(path: string, fn: () => T): T {
+  mkdirSync(dirname(path), { recursive: true });
+  const lock = `${path}.lock`;
+  let fd: number;
+  try {
+    fd = openSync(lock, 'wx');
+  } catch {
+    throw new GitStoreLockedError();
+  }
+  try {
+    return fn();
+  } finally {
+    closeSync(fd);
+    try {
+      unlinkSync(lock);
+    } catch {
+      /* lock already gone */
+    }
+  }
+}
 export function gitBinding(p: GitPreview): string {
   const copy: Record<string, unknown> = { ...(p as unknown as Record<string, unknown>) };
-  delete copy.worktreePath;
   delete copy.approvalId;
   delete copy.binding;
+  // worktreePath IS included: the approval binds to this exact worktree.
   return createHash('sha256').update(JSON.stringify(copy)).digest('hex');
 }
+export function hashRemoteUrl(url: string): string {
+  return createHash('sha256').update(url).digest('hex');
+}
 function validateFields(p: GitPreview): void {
-  if (p.kind === 'branch' && (!p.sourceBranch || !p.targetBranch || !p.expectedTip)) {
-    throw new Error('branch preview requires sourceBranch, targetBranch and expectedTip');
-  }
-  if (
-    p.kind === 'commit' &&
-    (!p.branch || !p.stagedPaths?.length || !p.authorSource || !p.reviewedTree)
-  ) {
-    throw new Error('commit preview requires branch, stagedPaths, authorSource and reviewedTree');
-  }
-  if (
-    p.kind === 'push' &&
-    (!p.remoteId || !p.sourceCommit || !p.destinationRef || !p.expectedRemoteTip)
-  ) {
-    throw new Error(
-      'push preview requires remoteId, sourceCommit, destinationRef and expectedRemoteTip',
-    );
-  }
-  if (p.kind === 'push' && PROTECTED.has(p.destinationRef!)) {
-    throw new Error('protected branch push is unavailable');
+  if (!p || typeof p !== 'object' || !p.repoId || !p.worktreePath) {
+    throw new Error('Git preview requires repoId and worktreePath');
   }
   if (!['branch', 'commit', 'push'].includes(p.kind)) {
     throw new Error(`unsupported Git operation kind: ${p.kind}`);
   }
-  if (p.kind === 'clone') {
-    throw new Error('clone grant covers onboarding only, not Git operations');
+  if (p.kind === 'branch') {
+    if (!p.sourceBranch || !p.targetBranch || !isHexObjectId(p.expectedTip)) {
+      throw new Error('branch preview requires sourceBranch, targetBranch and expectedTip');
+    }
+  }
+  if (p.kind === 'commit') {
+    if (
+      !p.branch ||
+      !p.stagedPaths?.length ||
+      !p.stagedPaths.every(isExactPath) ||
+      !p.authorSource ||
+      !isHexObjectId(p.reviewedTree)
+    ) {
+      throw new Error(
+        'commit preview requires branch, exact stagedPaths, authorSource and reviewedTree',
+      );
+    }
+  }
+  if (p.kind === 'push') {
+    if (
+      !p.remoteId ||
+      !isHexObjectId(p.sourceCommit) ||
+      !isCanonicalRef(p.destinationRef) ||
+      !(p.expectedRemoteTip === 'absent' || isHexObjectId(p.expectedRemoteTip))
+    ) {
+      throw new Error(
+        'push preview requires remoteId, full sourceCommit, canonical destinationRef and expectedRemoteTip (full object id or absent)',
+      );
+    }
+    if (PROTECTED.has(p.destinationRef!)) {
+      throw new Error('protected branch push is unavailable');
+    }
   }
 }
 
@@ -155,24 +250,45 @@ export class GitPermissionService {
     };
   }
   approve(previewed: PreviewedGitOperation, approvedBy: string): PreviewedGitOperation {
-    const state = loadState(this.path);
-    const approvalId = randomUUID();
-    const binding = gitBinding(previewed.preview);
-    state.approvals.push({ approvalId, binding, preview: previewed.preview, approvedBy });
-    saveState(this.path, state);
-    return { preview: { ...previewed.preview, binding, approvalId }, shownBeforeExecution: true };
+    validateFields(previewed.preview);
+    return withLock(this.path, () => {
+      const state = loadState(this.path);
+      const approvalId = randomUUID();
+      const binding = gitBinding(previewed.preview);
+      state.approvals.push({
+        approvalId,
+        binding,
+        preview: { ...previewed.preview },
+        approvedBy,
+      });
+      saveState(this.path, state);
+      return { preview: { ...previewed.preview, binding, approvalId }, shownBeforeExecution: true };
+    });
   }
-  registerAutomaticScope(remoteId: string, destinationRef: string): void {
-    if (PROTECTED.has(destinationRef)) {
-      throw new Error('protected branch push is unavailable');
+  registerAutomaticScope(remoteId: string, destinationRef: string, remoteUrlHash?: string): void {
+    if (!isCanonicalRef(destinationRef) || PROTECTED.has(destinationRef)) {
+      throw new Error('protected or non-canonical branch push is unavailable');
     }
-    const s = loadState(this.path);
-    if (
-      !s.automaticScopes.some((x) => x.remoteId === remoteId && x.destinationRef === destinationRef)
-    ) {
-      s.automaticScopes.push({ remoteId, destinationRef });
-    }
-    saveState(this.path, s);
+    withLock(this.path, () => {
+      const s = loadState(this.path);
+      s.automaticScopes = s.automaticScopes.filter(
+        (x) => !(x.remoteId === remoteId && x.destinationRef === destinationRef),
+      );
+      s.automaticScopes.push({ remoteId, destinationRef, remoteUrlHash });
+      saveState(this.path, s);
+    });
+  }
+  revokeAutomaticScope(remoteId: string, destinationRef: string): void {
+    withLock(this.path, () => {
+      const s = loadState(this.path);
+      const scope = s.automaticScopes.find(
+        (x) => x.remoteId === remoteId && x.destinationRef === destinationRef,
+      );
+      if (scope) {
+        scope.revoked = true;
+      }
+      saveState(this.path, s);
+    });
   }
   setTaskPolicy(policy: GitPolicy): void {
     for (const k of ['branch', 'commit', 'push'] as const) {
@@ -183,125 +299,189 @@ export class GitPermissionService {
     this.taskPolicy = policy;
   }
   execute(p: GitPreview, opts: { approvalId: string }, adapter?: GitAdapter): ExecutionOutcome {
-    const state = loadState(this.path);
     validateFields(p);
     const binding = gitBinding(p);
-    if (state.completed.includes(binding)) {
-      throw new Error('operation already completed; reconcile before retry');
-    }
-    if (
-      p.kind === 'push' &&
-      state.uncertain.some(
-        (u) => u.destinationRef === p.destinationRef && u.remoteId === p.remoteId,
-      )
-    ) {
-      throw new Error('uncertain push must be reconciled before retry for this destination');
-    }
-    if ((this.taskPolicy ?? this.projectPolicy)[p.kind as GitKind] === 'deny') {
-      throw new Error(`Git ${p.kind} denied by policy`);
-    }
-    const approval = state.approvals.find((a) => a.approvalId === opts.approvalId);
-    if (approval?.binding !== binding) {
-      throw new Error('no matching server-recorded approval for this preview');
-    }
-    if (state.revocations.includes(approval.approvalId)) {
-      throw new Error('approval revoked');
-    }
-    const mode = (this.taskPolicy ?? this.projectPolicy)[p.kind as GitKind];
-    if (
-      mode === 'automatic' &&
-      !(
-        p.kind === 'push' &&
-        state.automaticScopes.some(
-          (x) => x.remoteId === p.remoteId && x.destinationRef === p.destinationRef,
-        )
-      )
-    ) {
-      throw new Error('automatic Git operation requires a server-registered fixed scope');
-    }
-    if (mode === 'per-operation' && !approval.approvedBy) {
-      throw new Error('per-operation Git decision requires explicit approval');
-    }
     if (!adapter) {
       throw new Error('an authorized Git adapter is required to perform the operation');
     }
-    state.intents.push(binding);
-    saveState(this.path, state); // intent persisted before dispatch
-    try {
-      adapter.perform(p);
-    } catch (err) {
-      const safe = new Error('Git adapter failed');
-      safe.cause = err;
-      throw safe; // no credentials in visible errors
-    }
-    if (p.kind === 'push') {
-      const observed = adapter.observeRemoteTip(p);
-      if (observed !== p.sourceCommit) {
-        const s2 = loadState(this.path);
-        s2.uncertain.push({
+    withLock(this.path, () => {
+      const state = loadState(this.path);
+      if (state.completed.includes(binding)) {
+        throw new Error('operation already completed; reconcile before retry');
+      }
+      if (
+        p.kind === 'push' &&
+        state.uncertain.some(
+          (u) => u.destinationRef === p.destinationRef && u.remoteId === p.remoteId,
+        )
+      ) {
+        throw new Error('uncertain push must be reconciled before retry for this destination');
+      }
+      if ((this.taskPolicy ?? this.projectPolicy)[p.kind as GitKind] === 'deny') {
+        throw new Error(`Git ${p.kind} denied by policy`);
+      }
+      const approval = state.approvals.find((a) => a.approvalId === opts.approvalId);
+      if (approval?.binding !== binding) {
+        throw new Error('no matching server-recorded approval for this preview');
+      }
+      if (state.revocations.includes(approval.approvalId)) {
+        throw new Error('approval revoked');
+      }
+      const mode = (this.taskPolicy ?? this.projectPolicy)[p.kind as GitKind];
+      if (mode === 'automatic') {
+        const scope = state.automaticScopes.find(
+          (x) => x.remoteId === p.remoteId && x.destinationRef === p.destinationRef,
+        );
+        if (
+          p.kind !== 'push' ||
+          !scope ||
+          scope.revoked ||
+          (scope.remoteUrlHash && scope.remoteUrlHash !== p.remoteUrlHash)
+        ) {
+          throw new Error('automatic Git operation requires a server-registered, unrevoked scope');
+        }
+      }
+      if (mode === 'per-operation' && !approval.approvedBy) {
+        throw new Error('per-operation Git decision requires explicit approval');
+      }
+      // Persist intent AND, for pushes, a destination hold before dispatch.
+      if (!state.intents.includes(binding)) {
+        state.intents.push(binding);
+      }
+      if (p.kind === 'push' && !state.uncertain.some((u) => u.binding === binding)) {
+        state.uncertain.push({
           binding,
           destinationRef: p.destinationRef!,
           remoteId: p.remoteId!,
           expectedRemoteTip: p.expectedRemoteTip,
           sourceCommit: p.sourceCommit,
         });
-        saveState(this.path, s2);
+      }
+      saveState(this.path, state);
+    });
+    try {
+      adapter.perform(p);
+    } catch (err) {
+      // Hold (for pushes) stays; for other kinds the intent remains for audit.
+      if (p.kind === 'push' && !(err as Error & { preDispatch?: boolean }).preDispatch) {
         throw new Error('push outcome uncertain; reconcile before retry');
       }
+      throw err instanceof Error ? err : new Error('Git adapter failed');
     }
-    const s3 = loadState(this.path);
-    s3.completed.push(binding);
-    saveState(this.path, s3);
-    return { binding, approvalId: opts.approvalId, status: 'completed' };
+    if (p.kind !== 'push') {
+      withLock(this.path, () => {
+        const s = loadState(this.path);
+        if (!s.completed.includes(binding)) {
+          s.completed.push(binding);
+        }
+        saveState(this.path, s);
+      });
+      return { binding, approvalId: opts.approvalId, status: 'completed' };
+    }
+    const observed: RemoteObservation = adapter.observeRemoteTipState
+      ? adapter.observeRemoteTipState(p)
+      : adapter.observeRemoteTip(p) !== null
+        ? { kind: 'present', tip: adapter.observeRemoteTip(p)! }
+        : { kind: 'unavailable' };
+    if (observed.kind === 'present' && observed.tip === p.sourceCommit) {
+      withLock(this.path, () => {
+        const s = loadState(this.path);
+        s.uncertain = s.uncertain.filter((u) => u.binding !== binding);
+        if (!s.completed.includes(binding)) {
+          s.completed.push(binding);
+        }
+        saveState(this.path, s);
+      });
+      return { binding, approvalId: opts.approvalId, status: 'completed' };
+    }
+    throw new Error('push outcome uncertain; reconcile before retry');
   }
   recordUncertain(binding: string, preview: GitPreview): void {
     if (preview.kind !== 'push') {
       throw new Error('only push outcome can be uncertain');
     }
-    const s = loadState(this.path);
-    if (!s.uncertain.some((u) => u.binding === binding)) {
-      s.uncertain.push({
-        binding,
-        destinationRef: preview.destinationRef!,
-        remoteId: preview.remoteId!,
-        expectedRemoteTip: preview.expectedRemoteTip,
-        sourceCommit: preview.sourceCommit,
-      });
-    }
-    saveState(this.path, s);
+    withLock(this.path, () => {
+      const s = loadState(this.path);
+      if (!s.uncertain.some((u) => u.binding === binding)) {
+        s.uncertain.push({
+          binding,
+          destinationRef: preview.destinationRef!,
+          remoteId: preview.remoteId!,
+          expectedRemoteTip: preview.expectedRemoteTip,
+          sourceCommit: preview.sourceCommit,
+        });
+      }
+      saveState(this.path, s);
+    });
   }
   reconcilePush(
     binding: string,
     observedTip: string | null,
-  ): 'completed' | 'not-pushed' | 'divergent' {
-    const s = loadState(this.path);
-    const u = s.uncertain.find((x) => x.binding === binding);
-    if (!u) {
-      throw new Error('no uncertain push for binding');
-    }
-    if (observedTip === null) {
-      return 'divergent';
-    } // unavailable: hold stays
-    if (observedTip === u.sourceCommit) {
-      s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
-      if (!s.completed.includes(binding)) {
-        s.completed.push(binding);
+  ): 'completed' | 'not-pushed' | 'divergent' | 'unavailable' {
+    // observedTip: full object id, 'absent' for a known-absent ref, or null
+    // when the remote could not be observed (hold stays).
+    return withLock(this.path, () => {
+      const s = loadState(this.path);
+      const u = s.uncertain.find((x) => x.binding === binding);
+      if (!u) {
+        throw new Error('no uncertain push for binding');
       }
-      saveState(this.path, s);
-      return 'completed';
+      if (observedTip === null) {
+        return 'unavailable';
+      }
+      if (observedTip === u.sourceCommit) {
+        s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
+        if (!s.completed.includes(binding)) {
+          s.completed.push(binding);
+        }
+        saveState(this.path, s);
+        return 'completed';
+      }
+      if (observedTip === (u.expectedRemoteTip ?? 'absent')) {
+        s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
+        saveState(this.path, s);
+        return 'not-pushed';
+      }
+      return 'divergent';
+    });
+  }
+  reconcilePushByObservation(
+    binding: string,
+    adapter: GitAdapter,
+  ): 'completed' | 'not-pushed' | 'divergent' | 'unavailable' {
+    const held = withLock(this.path, () => {
+      const s = loadState(this.path);
+      const u = s.uncertain.find((x) => x.binding === binding);
+      if (!u) {
+        throw new Error('no uncertain push for binding');
+      }
+      return { ...u };
+    });
+    const preview: GitPreview = {
+      kind: 'push',
+      repoId: '',
+      worktreePath: '',
+      remoteId: held.remoteId,
+      destinationRef: held.destinationRef,
+      sourceCommit: held.sourceCommit,
+    };
+    const obs: RemoteObservation = adapter.observeRemoteTipState
+      ? adapter.observeRemoteTipState(preview)
+      : adapter.observeRemoteTip(preview) !== null
+        ? { kind: 'present', tip: adapter.observeRemoteTip(preview)! }
+        : { kind: 'unavailable' };
+    if (obs.kind === 'unavailable') {
+      return 'unavailable';
     }
-    if (observedTip === u.expectedRemoteTip) {
-      s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
-      saveState(this.path, s);
-      return 'not-pushed';
-    }
-    return 'divergent'; // hold stays across restart and changed requests
+    return this.reconcilePush(binding, obs.kind === 'present' ? obs.tip : 'absent');
   }
   revoke(approvalId: string): void {
-    const s = loadState(this.path);
-    if (!s.revocations.includes(approvalId)) {
-      s.revocations.push(approvalId);
-    }
-    saveState(this.path, s);
+    withLock(this.path, () => {
+      const s = loadState(this.path);
+      if (!s.revocations.includes(approvalId)) {
+        s.revocations.push(approvalId);
+      }
+      saveState(this.path, s);
+    });
   }
 }
