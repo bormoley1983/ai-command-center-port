@@ -25,24 +25,42 @@ export async function dispatchAssistance(
   req: HandoffRequest,
   options?: { skipDecide?: boolean },
 ): Promise<{ status: 'dispatched'; receiptId: string } | { status: 'paused'; reason: string }> {
+  // Gate on the persisted retry schedule BEFORE decide, so an early
+  // poll never spends a round or re-runs decide on a bound pending.
+  const schedule = deps.assistance.outageAction(req.destination, Date.now());
+  if (schedule === 'not-due') {
+    return { status: 'paused', reason: 'reviewer retry not yet due for this destination' };
+  }
+  if (schedule === 'fallback-required') {
+    return {
+      status: 'paused',
+      reason: 'retry window exhausted; dispatch to a policy-approved fallback destination',
+    };
+  }
   if (!options?.skipDecide) {
     const decision = deps.assistance.decide(req);
     if (decision.decision !== 'approved') {
       return { status: 'paused', reason: decision.reason };
     }
   }
-  // Exclusive persisted lease: a second concurrent dispatch for the same
-  // handoff (even from another process) pauses instead of re-sending.
-  // Enforce the persisted retry schedule: an immediate repeat while
-  // the next attempt is not yet due pauses instead of re-dispatching.
-  if (!deps.assistance.isRetryDue(req.destination, Date.now())) {
-    return { status: 'paused', reason: 'reviewer retry not yet due for this destination' };
+  // Atomic persisted attempt reservation: schedule, per-ID lease, and
+  // retry consumption in one locked transaction, so concurrent
+  // distinct requests cannot consume one due slot twice.
+  const claim = deps.assistance.claimDispatchAttempt(req.id, req.destination);
+  if (claim.status !== 'leased') {
+    const reason =
+      claim.status === 'in-flight'
+        ? 'dispatch already in progress for this handoff'
+        : claim.status === 'ambiguous'
+          ? 'ambiguous dispatch requires reconciliation before retry'
+          : claim.status === 'fallback-required'
+            ? 'retry window exhausted; dispatch to a policy-approved fallback destination'
+            : 'reviewer retry not yet due for this destination';
+    return { status: 'paused', reason };
   }
-  const leaseId = deps.assistance.claimDispatch(req.id);
-  if (leaseId === null) {
-    return { status: 'paused', reason: 'dispatch already in progress for this handoff' };
-  }
+  const leaseId = claim.leaseId;
   let sending = false;
+  let provenUnsent = false;
   let completed = false;
   try {
     // Fresh revalidation BEFORE any provider disclosure: a budget or
@@ -60,19 +78,16 @@ export async function dispatchAssistance(
     // provider is never called and the lease is released below.
     deps.assistance.markDispatchSending(req.id, leaseId);
     sending = true;
-    // Consuming a due retry (an outage exists for this destination)
-    // advances the recorded attempt count exactly once per dispatch.
-    if (deps.assistance.nextReviewerActionFor(req.destination, Date.now()).action === 'retry') {
-      deps.assistance.recordRetry(req.destination);
-    }
     let result: string;
     try {
       result = await deps.provider(manifest);
     } catch (e) {
-      // Provider unreachable/failed after the 'sending' stage was
-      // persisted: the outcome is ambiguous, so the lease is kept.
-      // Anchor the outage at this first failure; do not advance the
-      // retry count for a failure that was not a scheduled retry.
+      // A provider error flagged preDisclosure proves the manifest was
+      // never sent: the lease may be released and the attempt retried
+      // when due. Any other failure is ambiguous — the provider may
+      // have accepted it — so the lease is kept and only trusted
+      // reconciliation (releaseAmbiguousDispatch) can clear it.
+      provenUnsent = !!(e as Error & { preDisclosure?: boolean }).preDisclosure;
       deps.assistance.recordOutage(req.destination, Date.now());
       throw e;
     }
@@ -102,10 +117,11 @@ export async function dispatchAssistance(
   } catch (e) {
     return { status: 'paused', reason: (e as Error).message };
   } finally {
-    // Release only when the 'sending' stage was never persisted or the
-    // dispatch completed. After 'sending', any failure is ambiguous:
-    // keep the lease so retries pause instead of disclosing twice.
-    if (!sending || completed) {
+    // Release when 'sending' was never persisted, the dispatch
+    // completed, or the provider failure was proven unsent. After
+    // 'sending', any other failure is ambiguous: keep the lease so
+    // retries pause instead of disclosing twice.
+    if (!sending || completed || provenUnsent) {
       deps.assistance.releaseDispatch(req.id, leaseId);
     }
   }

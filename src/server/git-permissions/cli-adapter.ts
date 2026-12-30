@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -123,7 +123,53 @@ function readIndexEntry(worktreePath: string, path: string): IndexEntry | undefi
   return undefined;
 }
 export class GitCliAdapter implements GitAdapter {
+  /** Set by the service before perform(): sidecar path for the publishing child pid. */
+  publicationSidecarPath?: string;
   constructor(private readonly worktreePath: string) {}
+  /**
+   * Push via a Node helper that spawns git, records the child pid to
+   * the sidecar file immediately, and reports the exit code. The
+   * service runs perform() synchronously, so polling child.exitCode
+   * would block the event loop; the helper does the waiting instead,
+   * and the sidecar lets reconciliation fence the publication by
+   * child pid even after the server process dies mid-push.
+   */
+  private runPush(args: string[], cwd: string): void {
+    if (!this.publicationSidecarPath) {
+      git(args, cwd);
+      return;
+    }
+    const sidecar = this.publicationSidecarPath;
+    const helper = `
+      const { spawn } = require('node:child_process');
+      const fs = require('node:fs');
+      // With node -e, argv[0] is node and argv[1] is the first
+      // argument after the script, so slice(1) yields [cwd, sidecar, ...].
+      const [cwd, sidecar, ...gitArgs] = process.argv.slice(1);
+      const child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+      if (child.pid !== undefined) { fs.writeFileSync(sidecar, String(child.pid)); }
+      child.on('exit', (code) => { fs.writeFileSync(sidecar + '.status', String(code ?? -1)); process.exit(code ?? 1); });
+      child.on('error', () => { fs.writeFileSync(sidecar + '.status', '-2'); process.exit(1); });
+    `;
+    try {
+      execFileSync(process.execPath, ['-e', helper, cwd, sidecar, ...args], {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      // Status file (if any) carries the child's exit code.
+    }
+    let status = '-1';
+    try {
+      status = readFileSync(`${sidecar}.status`, 'utf8').trim();
+    } catch {
+      /* no status recorded: treat as failure */
+    }
+    if (status !== '0') {
+      throw new Error(`git push failed (${status})`);
+    }
+  }
   perform(p: GitPreview): void {
     verifyWorktree(this.worktreePath, p.worktreePath);
     if (p.kind === 'branch') {
@@ -234,7 +280,7 @@ export class GitCliAdapter implements GitAdapter {
           throw preDispatch('push is not a fast-forward from the expected tip');
         }
       }
-      git(
+      this.runPush(
         [
           'push',
           '--atomic',

@@ -350,6 +350,98 @@ export class AssistanceService {
       }
     });
   }
+  /**
+   * Trusted recovery for an ambiguous (sending/disclosed) lease: the
+   * operator confirms the provider did not act, so the lease may be
+   * cleared. Returns false when no ambiguous lease exists for the id.
+   */
+  releaseAmbiguousDispatch(id: string): boolean {
+    return withLock(this.path, () => {
+      const s = load(this.path);
+      const existing = s.dispatchLeases[id];
+      if (!existing || existing.stage === 'claimed') {
+        return false;
+      }
+      delete s.dispatchLeases[id];
+      save(this.path, s);
+      return true;
+    });
+  }
+  /**
+   * Read-only outage scheduling status for a destination, computed
+   * from server-held state. Used to gate decide/dispatch before any
+   * round is spent.
+   */
+  outageAction(
+    destination: string,
+    nowMs: number,
+  ): 'none' | 'not-due' | 'retry-due' | 'fallback-required' {
+    const s = load(this.path);
+    const started = s.outages[destination];
+    if (started === undefined) {
+      return 'none';
+    }
+    const delays = this.config.reviewerRetryDelaysMs ?? REVIEWER_RETRY_DELAYS_MS;
+    const fallbackAt = this.config.reviewerFallbackAtMs ?? REVIEWER_FALLBACK_AT_MS;
+    const attempt = s.retryCounts[destination] ?? 0;
+    const elapsed = nowMs - started;
+    if (attempt < delays.length) {
+      return elapsed >= delays[attempt]! ? 'retry-due' : 'not-due';
+    }
+    return elapsed >= fallbackAt ? 'fallback-required' : 'not-due';
+  }
+  /**
+   * Atomic persisted attempt reservation per destination: in ONE
+   * locked transaction, enforces the retry schedule, checks the
+   * per-ID lease, and consumes a due retry attempt. Exactly one
+   * concurrent caller can win a due slot.
+   */
+  claimDispatchAttempt(
+    id: string,
+    destination: string,
+    nowMs: number = Date.now(),
+  ):
+    | { status: 'leased'; leaseId: string; isRetry: boolean }
+    | { status: 'in-flight' | 'ambiguous' | 'not-due' | 'fallback-required' } {
+    return withLock(this.path, () => {
+      const s = load(this.path);
+      const existing = s.dispatchLeases[id];
+      if (existing) {
+        if (pidAlive(existing.pid) || existing.stage !== 'claimed') {
+          return { status: pidAlive(existing.pid) ? 'in-flight' : 'ambiguous' };
+        }
+        delete s.dispatchLeases[id];
+      }
+      const started = s.outages[destination];
+      let isRetry = false;
+      if (started !== undefined) {
+        const delays = this.config.reviewerRetryDelaysMs ?? REVIEWER_RETRY_DELAYS_MS;
+        const fallbackAt = this.config.reviewerFallbackAtMs ?? REVIEWER_FALLBACK_AT_MS;
+        const attempt = s.retryCounts[destination] ?? 0;
+        const elapsed = nowMs - started;
+        if (attempt >= delays.length) {
+          return {
+            status: elapsed >= fallbackAt ? 'fallback-required' : 'not-due',
+          };
+        }
+        if (elapsed < delays[attempt]!) {
+          return { status: 'not-due' };
+        }
+        // Due retry: consume this attempt atomically with the lease.
+        s.retryCounts[destination] = attempt + 1;
+        isRetry = true;
+      }
+      const leaseId = randomUUID();
+      s.dispatchLeases[id] = {
+        leaseId,
+        pid: process.pid,
+        stage: 'claimed',
+        startedAt: nowMs,
+      };
+      save(this.path, s);
+      return { status: 'leased', leaseId, isRetry };
+    });
+  }
   /** Record one completed retry for a destination (advances its attempt). */
   recordRetry(destination: string): void {
     withLock(this.path, () => {
@@ -518,6 +610,12 @@ export class AssistanceService {
         return paused('assistance round limit for plan segment exhausted');
       }
       if (s.pending[req.id]) {
+        // Idempotent re-decide: a request that exactly matches the
+        // bound pending returns its stored approval without spending
+        // another round; a divergent request with a reused id is refused.
+        if (this.pendingMatches(req)) {
+          return s.pending[req.id]!.decision;
+        }
         return paused('duplicate handoff id');
       }
       const d: RoutingDecision = {

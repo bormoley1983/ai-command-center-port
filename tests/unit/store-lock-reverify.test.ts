@@ -40,6 +40,14 @@ vi.mock('node:fs', () => ({
     return v;
   },
   statSync: () => ({ mtimeMs: Date.now() - 120000 }),
+  linkSync: (src: string, dest: string) => {
+    if (files.has(dest)) {
+      const e = new Error('EEXIST') as NodeJS.ErrnoException;
+      e.code = 'EEXIST';
+      throw e;
+    }
+    files.set(dest, files.get(src) ?? '');
+  },
   rmSync: (path: string) => {
     files.delete(path);
   },

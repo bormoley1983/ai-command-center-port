@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 
@@ -9,22 +9,10 @@ export class StoreLockedError extends Error {
 }
 function readLockRecord(lock: string): LockRecord | null {
   try {
-    const st = statSync(lock);
-    // A record being published (owner created the file but has not
-    // written JSON yet) looks corrupt for a brief window. Never reclaim
-    // a young unreadable lock.
-    const age = Date.now() - st.mtimeMs;
-    const raw = readFileSync(lock, 'utf8');
-    if (raw.trim() === '' && age < RECORD_GRACE_MS) {
-      return { pid: process.pid }; // owner may still be publishing its record
-    }
-    try {
-      return JSON.parse(raw) as LockRecord;
-    } catch {
-      // Past the grace window an unreadable record is an abandoned
-      // lock (owner died before publishing); reclaim it.
-      return age >= RECORD_GRACE_MS ? {} : { pid: process.pid };
-    }
+    // Records are published atomically (temp file + linkSync), so a
+    // visible lock always contains a complete record. An unparseable
+    // record is corrupt/abandoned and reclaimable.
+    return JSON.parse(readFileSync(lock, 'utf8')) as LockRecord;
   } catch {
     return null;
   }
@@ -62,25 +50,55 @@ interface LockRecord {
  * on-disk token still matches ours, so a suspended writer returning
  * after a reclaim cannot remove a replacement owner's lock.
  */
-const RECORD_GRACE_MS = 2000;
 const MAX_ATTEMPTS = 100;
+/**
+ * Publish `content` at `target` atomically and exclusively: write a
+ * fully-initialized temp file in the same directory, then hard-link
+ * it into place. linkSync fails with EEXIST when the target exists,
+ * so a visible target always holds a complete record and a crash
+ * mid-publication leaves only an orphan temp file, never a corrupt
+ * lock. Returns false when the target already exists.
+ */
+function publishExclusive(target: string, content: string, token: string): boolean {
+  const tmp = `${target}.tmp-${token}`;
+  writeFileSync(tmp, content);
+  try {
+    linkSync(tmp, target);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+      return false;
+    }
+    throw e;
+  }
+  rmSync(tmp, { force: true });
+  return true;
+}
 
 export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: string): T {
   mkdirSync(dirname(path), { recursive: true });
   const lock = `${path}.lock`;
   const token = randomUUID();
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-    try {
-      // Single exclusive-create write: the owner record is published
-      // atomically with acquisition, never in a separate step.
-      writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now(), token }), {
-        flag: 'wx',
-      });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw e;
+    if (
+      publishExclusive(lock, JSON.stringify({ pid: process.pid, at: Date.now(), token }), token)
+    ) {
+      try {
+        return fn();
+      } finally {
+        try {
+          const current = JSON.parse(readFileSync(lock, 'utf8')) as LockRecord;
+          if (current.token === token) {
+            unlinkSync(lock);
+          }
+        } catch {
+          /* lock already gone or unreadable; leave it for the next owner */
+        }
       }
-      // Ownership-safe reclaim: observe the current owner, then claim
+    }
+    {
+      // Contention (target already existed): ownership-safe reclaim.
+      // Observe the current owner, then claim
       // recovery with an exclusive claim file. Only the contender that
       // wins the claim may remove the observed lock, and it re-verifies
       // that the on-disk record is still the one it observed before
@@ -88,8 +106,8 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       // record changed) retries against the new owner instead of
       // deleting a replacement lock.
       const observed = readLockRecord(lock);
-      // Unparseable/empty record: claimers publish atomically via
-      // so this cannot be a live writer's claim.
+      // Unparseable record: publication is atomic, so this is an
+      // abandoned/corrupt lock, reclaimable as stale.
       const stale =
         observed === null || typeof observed.pid !== 'number' || !pidAlive(observed.pid);
       if (!stale) {
@@ -101,19 +119,13 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       // can never lose its claim by age alone, and release removes the
       // claim only when the on-disk token is still ours.
       const claim = `${lock}.claim`;
-      let claimOwned = false;
-      try {
-        writeFileSync(claim, JSON.stringify({ pid: process.pid, token, at: Date.now() }), {
-          flag: 'wx',
-        });
-        claimOwned = true;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw e;
-        }
+      if (
+        !publishExclusive(claim, JSON.stringify({ pid: process.pid, token, at: Date.now() }), token)
+      ) {
         // Another contender owns recovery. Reclaim its claim only when
-        // its owner pid is provably dead (never by age alone); a live
-        // owner keeps the claim until it finishes or dies.
+        // its owner pid is provably dead (never by age alone) and the
+        // record still carries the same token on re-read; a live owner
+        // keeps the claim until it finishes or dies.
         const claimRecord = readClaimRecord(claim);
         if (claimRecord && typeof claimRecord.pid === 'number' && !pidAlive(claimRecord.pid)) {
           const again = readClaimRecord(claim);
@@ -123,6 +135,7 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
         }
         continue;
       }
+      const claimOwned = true;
       try {
         // Remove the observed lock only while we still own the claim
         // and the record is still the one we observed.
@@ -142,18 +155,6 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
         }
       }
       continue;
-    }
-    try {
-      return fn();
-    } finally {
-      try {
-        const current = JSON.parse(readFileSync(lock, 'utf8')) as LockRecord;
-        if (current.token === token) {
-          unlinkSync(lock);
-        }
-      } catch {
-        /* lock already gone or unreadable; leave it for the next owner */
-      }
     }
   }
   throw new StoreLockedError(lockedMessage);

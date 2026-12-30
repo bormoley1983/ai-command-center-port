@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -8,7 +8,7 @@ import {
   type GitAdapter,
 } from '../../src/server/git-permissions/service.js';
 import { AssistanceService, type HandoffRequest } from '../../src/server/routing/assistance.js';
-import { withStoreLock, StoreLockedError } from '../../src/server/store-lock.js';
+import { withStoreLock } from '../../src/server/store-lock.js';
 
 const tip = (c: string) => c.padEnd(40, '0');
 const base = {
@@ -138,10 +138,9 @@ describe('git-permissions canonicalize + reconcile attempt guard', () => {
 describe('store-lock cleanup failure', () => {
   it('re-acquires after contention and reports locked when cleanup cannot free', () => {
     const p = join(mkdtempSync(join(tmpdir(), 'a6c-')), 's.json');
+    // Atomic publication means a visible lock always holds a complete
+    // record, so a corrupt record is abandoned and reclaimed at once.
     writeFileSync(`${p}.lock`, 'not json', 'utf8');
-    expect(() => withStoreLock(p, () => 'x')).toThrow(StoreLockedError);
-    const old = new Date(Date.now() - 120000);
-    utimesSync(`${p}.lock`, old, old);
     expect(withStoreLock(p, () => 'ok')).toBe('ok');
   });
 });
@@ -149,10 +148,9 @@ describe('store-lock cleanup failure', () => {
 describe('store-lock grace and error branches', () => {
   it('young empty lock is treated as live; aged empty lock is reclaimed', () => {
     const p = join(mkdtempSync(join(tmpdir(), 'a6c-')), 's.json');
+    // Empty record likewise cannot be a live publication under atomic
+    // publication, so it is reclaimed immediately.
     writeFileSync(`${p}.lock`, '', 'utf8');
-    expect(() => withStoreLock(p, () => 'x')).toThrow(StoreLockedError);
-    const old = new Date(Date.now() - 120000);
-    utimesSync(`${p}.lock`, old, old);
     expect(withStoreLock(p, () => 'reclaimed')).toBe('reclaimed');
   });
   it('non-EEXIST open failures propagate instead of locking', async () => {

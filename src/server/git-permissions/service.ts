@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { StoreLockedError, withStoreLock } from '../store-lock.js';
 
 export type GitMode = 'deny' | 'per-operation' | 'automatic';
@@ -41,6 +41,8 @@ export interface ExecutionOutcome {
 export type RemoteObservation =
   { kind: 'present'; tip: string } | { kind: 'absent' } | { kind: 'unavailable' };
 export interface GitAdapter {
+  /** Optional sidecar path set by the service before perform(): the adapter writes the publishing child's pid there. */
+  publicationSidecarPath?: string;
   perform(p: GitPreview): void;
   observeRemoteTip(p: GitPreview): string | null;
   observeRemoteTipState?(p: GitPreview): RemoteObservation;
@@ -107,6 +109,8 @@ interface State {
       pushUrlHash: string;
       startedAt: number;
       stage?: 'dispatching' | 'finalizing';
+      publicationPid?: number;
+      finalizingSince?: number;
     }
   >;
 }
@@ -298,11 +302,54 @@ function validateFields(p: GitPreview): void {
 
 export class GitPermissionService {
   private taskPolicy: GitPolicy | undefined;
+  private readonly finalizationGraceMs: number;
   constructor(
     private readonly path: string,
     private readonly projectPolicy: GitPolicy,
     private readonly registry?: RepositoryRegistry,
-  ) {}
+    options?: { finalizationGraceMs?: number },
+  ) {
+    this.finalizationGraceMs = options?.finalizationGraceMs ?? 10000;
+  }
+  /**
+   * True while a marker fences the binding: a live publishing child
+   * always fences; a live server fences unless it has been stuck in
+   * `finalizing` past the grace period (retry bound exhausted).
+   */
+  private sidecarPid(attemptId: string): number | undefined {
+    try {
+      const raw = readFileSync(
+        join(dirname(this.path), `publication-${attemptId}.pid`),
+        'utf8',
+      ).trim();
+      const pid = Number(raw);
+      return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  private isMarkerLive(
+    marker: {
+      attemptId: string;
+      pid: number;
+      stage?: 'dispatching' | 'finalizing';
+      publicationPid?: number;
+      finalizingSince?: number;
+    },
+    nowMs: number = Date.now(),
+  ): boolean {
+    const publicationPid = marker.publicationPid ?? this.sidecarPid(marker.attemptId);
+    if (publicationPid !== undefined && pidAlive(publicationPid)) {
+      return true;
+    }
+    if (!pidAlive(marker.pid)) {
+      return false;
+    }
+    if (marker.stage === 'finalizing' && marker.finalizingSince !== undefined) {
+      return nowMs - marker.finalizingSince <= this.finalizationGraceMs;
+    }
+    return true;
+  }
   /** Canonical preview: when a registry is configured, the worktree comes from the registry, never the caller. */
   canonicalize(p: GitPreview): GitPreview {
     validateFields(p);
@@ -431,9 +478,10 @@ export class GitPermissionService {
         throw new Error('operation already completed; reconcile before retry');
       }
       if (p.kind === 'push' && state.activePushes[binding]) {
-        // A marker whose owner process is dead is a crashed dispatch:
-        // recover it here; a live owner fences this binding.
-        if (pidAlive(state.activePushes[binding]!.pid)) {
+        // A live publishing child or live owner fences the binding;
+        // a dead owner (or a finalizing marker past the grace period)
+        // is a crashed dispatch and is recovered here.
+        if (this.isMarkerLive(state.activePushes[binding]!)) {
           throw new Error('push dispatch already in progress for this binding');
         }
         delete state.activePushes[binding];
@@ -536,29 +584,56 @@ export class GitPermissionService {
           const s = loadState(this.path);
           if (s.activePushes[binding]?.attemptId === attemptId) {
             s.activePushes[binding]!.stage = 'finalizing';
+            s.activePushes[binding]!.finalizingSince = Date.now();
             saveState(this.path, s);
           }
         }),
       );
+    // Point the adapter at a sidecar file so it records the
+    // publishing child's pid before git starts; recovery then fences
+    // the actual publication, not just the server process.
+    const sidecarPath =
+      p.kind === 'push' ? join(dirname(this.path), `publication-${attemptId}.pid`) : undefined;
+    adapter.publicationSidecarPath = sidecarPath;
     try {
       adapter.perform(p);
+      // Best-effort: mirror the sidecar pid into the marker for
+      // recovery paths that do not consult the sidecar file.
+      const childPid = sidecarPath ? this.sidecarPid(attemptId) : undefined;
+      if (childPid !== undefined) {
+        try {
+          finalizeWithRetry(() =>
+            withLock(this.path, () => {
+              const s = loadState(this.path);
+              if (s.activePushes[binding]?.attemptId === attemptId) {
+                s.activePushes[binding]!.publicationPid = childPid;
+                saveState(this.path, s);
+              }
+            }),
+          );
+        } catch {
+          /* recovery falls back to the sidecar file */
+        }
+      }
     } catch (err) {
       const isPreDispatch = !!(err as Error & { preDispatch?: boolean }).preDispatch;
       if (p.kind === 'push' && isPreDispatch) {
         // Proven unstarted: clear ownership and the hold in ONE locked
         // write, conditional on both attempt IDs, so no reconciler can
         // slip between the two and release a newer attempt's hold.
-        withLock(this.path, () => {
-          const s = loadState(this.path);
-          if (s.activePushes[binding]?.attemptId !== attemptId) {
-            return;
-          }
-          delete s.activePushes[binding];
-          s.uncertain = s.uncertain.filter(
-            (u) => !(u.binding === binding && u.attemptId === attemptId),
-          );
-          saveState(this.path, s);
-        });
+        finalizeWithRetry(() =>
+          withLock(this.path, () => {
+            const s = loadState(this.path);
+            if (s.activePushes[binding]?.attemptId !== attemptId) {
+              return;
+            }
+            delete s.activePushes[binding];
+            s.uncertain = s.uncertain.filter(
+              (u) => !(u.binding === binding && u.attemptId === attemptId),
+            );
+            saveState(this.path, s);
+          }),
+        );
         throw err;
       }
       if (p.kind === 'push') {
@@ -570,6 +645,7 @@ export class GitPermissionService {
       }
       throw err instanceof Error ? err : new Error('Git adapter failed');
     }
+    adapter.publicationSidecarPath = undefined;
     if (p.kind !== 'push') {
       finalizeWithRetry(() =>
         withLock(this.path, () => {
@@ -657,11 +733,13 @@ export class GitPermissionService {
       const s = loadState(this.path);
       const active = s.activePushes[binding];
       if (active) {
-        if (pidAlive(active.pid)) {
+        // Block while the publishing child is alive, while the server
+        // owner is live, or while a finalizing marker is within the
+        // grace period. Only then is termination established; retain
+        // the hold for trusted observation and remember the attempt.
+        if (this.isMarkerLive(active)) {
           throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
         }
-        // Owner is dead: termination is established. Retain the hold
-        // for trusted observation and remember the attempt it belongs to.
         delete s.activePushes[binding];
         saveState(this.path, s);
       }

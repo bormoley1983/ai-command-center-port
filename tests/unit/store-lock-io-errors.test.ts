@@ -11,7 +11,7 @@ vi.mock('node:fs', () => ({
       e.code = 'EEXIST';
       throw e;
     }
-    if (options?.flag === 'wx' && (path.endsWith('.lock') || path.endsWith('.lock.claim'))) {
+    if (options?.flag === 'wx' && path.endsWith('.lock')) {
       const e = new Error('EACCES') as NodeJS.ErrnoException;
       e.code = 'EACCES';
       throw e;
@@ -28,6 +28,19 @@ vi.mock('node:fs', () => ({
     return v;
   },
   statSync: () => ({ mtimeMs: Date.now() - 120000 }),
+  linkSync: (src: string, dest: string) => {
+    if (files.has(dest)) {
+      const e = new Error('EEXIST') as NodeJS.ErrnoException;
+      e.code = 'EEXIST';
+      throw e;
+    }
+    if (dest.endsWith('.lock') || dest.endsWith('.lock.claim')) {
+      const e = new Error('EACCES') as NodeJS.ErrnoException;
+      e.code = 'EACCES';
+      throw e;
+    }
+    files.set(dest, files.get(src) ?? '');
+  },
   rmSync: (path: string) => {
     files.delete(path);
   },

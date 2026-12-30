@@ -228,8 +228,10 @@ describe('store-lock edge cases', () => {
     expect(() => withStoreLock(p, () => 'reclaimed')).toThrow(StoreLockedError);
     writeFileSync(`${p}.lock`, JSON.stringify({ pid: 99999999, at: Date.now() }), 'utf8');
     expect(withStoreLock(p, () => 'reclaimed')).toBe('reclaimed');
+    // Atomic publication (temp + linkSync) means a visible lock is
+    // always complete; a corrupt record is abandoned and reclaimed.
     writeFileSync(`${p}.lock`, 'not json', 'utf8');
-    expect(() => withStoreLock(p, () => 'x')).toThrow(StoreLockedError);
+    expect(withStoreLock(p, () => 'x')).toBe('x');
   });
 });
 

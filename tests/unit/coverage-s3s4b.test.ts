@@ -167,7 +167,8 @@ describe('assistance misc branches', () => {
     const s = asvc();
     expect(() => s.registerRoute({ destination: '' } as never)).toThrow(/route grant/i);
     s.decide(req);
-    expect(s.decide(req).decision).toBe('paused');
+    // Re-deciding an already-decided request is idempotent.
+    expect(s.decide(req).decision).toBe('approved');
     expect(
       s.complete('h1', {
         localReceiptId: 'r1',

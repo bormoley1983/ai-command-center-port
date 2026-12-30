@@ -124,7 +124,21 @@ export async function s3s4Routes(
       return fail(reply, 409, 'authoritative budget reader not configured; decisions disabled');
     }
     try {
-      return reply.send(assistance.decide(bodyOf(request).request as HandoffRequest));
+      const req = bodyOf(request).request as HandoffRequest;
+      const schedule = assistance.outageAction(req.destination, Date.now());
+      if (schedule === 'not-due') {
+        return reply.send({
+          decision: 'paused',
+          reason: 'reviewer retry not yet due for this destination',
+        });
+      }
+      if (schedule === 'fallback-required') {
+        return reply.send({
+          decision: 'paused',
+          reason: 'retry window exhausted; dispatch to a policy-approved fallback destination',
+        });
+      }
+      return reply.send(assistance.decide(req));
     } catch (e) {
       return fail(reply, 400, (e as Error).message);
     }
@@ -145,6 +159,21 @@ export async function s3s4Routes(
         return reply.send({
           status: 'paused',
           reason: 'authoritative budget unavailable for plan segment',
+        });
+      }
+      // Gate on the retry schedule before deciding, so an early poll
+      // never spends a round on a bound pending handoff.
+      const schedule = assistance.outageAction(req.destination, Date.now());
+      if (schedule === 'not-due') {
+        return reply.send({
+          status: 'paused',
+          reason: 'reviewer retry not yet due for this destination',
+        });
+      }
+      if (schedule === 'fallback-required') {
+        return reply.send({
+          status: 'paused',
+          reason: 'retry window exhausted; dispatch to a policy-approved fallback destination',
         });
       }
       // Reserve the round exactly once: reuse an existing bound pending
