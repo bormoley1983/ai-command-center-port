@@ -1053,10 +1053,130 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('92');
+    ).toBe('93');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
-      unionMs: 5_400,
+      unionMs: 3_400,
       aggregateMs: 5_900,
     });
+  });
+
+  it('closed-only v87 upgrade anchors first production admission at rebased history end', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('co-a', 's', 'admit', 'k-co-a', 'project:co', 'closed', 10000, 11000, 11000, 1, 1000, NULL, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    app
+      .statement('INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)')
+      .run('co-a', 10_000, 11_000);
+    runMigrations(app, allMigrations);
+    expect(
+      app
+        .statement<{ elapsed_ms: number }>(
+          'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.elapsed_ms,
+    ).toBeGreaterThanOrEqual(1_000);
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:co', runtimeMs: 1_500 },
+      at(12_000),
+    );
+    expect(
+      admitCapacity(
+        app,
+        {
+          projectKey: 'project:co',
+          schedulerId: 's',
+          invocationId: 'co-b',
+          idempotencyKey: 'k-co-b',
+        },
+        { now: () => new Date(12_000) },
+      ).admitted,
+    ).toBe(true);
+    expect(
+      admitCapacity(
+        app,
+        {
+          projectKey: 'project:co',
+          schedulerId: 's',
+          invocationId: 'co-c',
+          idempotencyKey: 'k-co-c',
+        },
+        { now: () => new Date(12_500), elapsedMs: () => 1_600 },
+      ),
+    ).toMatchObject({ admitted: false, reason: 'runtime_limit' });
+    closeCapacityInterval(app, 'co-b', { now: () => new Date(13_000), elapsedMs: () => 2_000 });
+    const cu = unionRuntimeMs(app, 'project', 'project:co', 13_000, () => 2_000);
+    expect(cu.unionMs).toBeGreaterThan(1_999);
+    expect(cu.unionMs).toBeLessThan(2_001);
+    expect(cu.aggregateMs).toBe(cu.unionMs);
+  });
+
+  it('mixed legacy active and closed history preserves duration across pause, resume, close and admission', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    const insertInterval = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+      elapsedTotal: number,
+      anchor: number | null,
+    ) => {
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:mx', ?, ?, ?, ?, 424242, ?, ?, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint, elapsedTotal, anchor);
+      app
+        .statement(
+          'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)',
+        )
+        .run(id, start, end);
+    };
+    insertInterval('mx-a', 'closed', 10_000, 11_000, 11_000, 1_000, null);
+    insertInterval('mx-b', 'closed', 12_000, 13_000, 13_000, 1_000, null);
+    insertInterval('mx-c', 'closed', 10_500, 11_500, 11_500, 1_000, null);
+    insertInterval('mx-d', 'active', 10_000, null, 12_500, 2_500, 2_500);
+    insertInterval('mx-e', 'uncertain', 30_000, null, 30_400, 0, null);
+    runMigrations(app, allMigrations);
+    expect(unionRuntimeMs(app, 'project', 'project:mx', 20_000, () => 2_500)).toEqual({
+      unionMs: 3_400,
+      aggregateMs: 5_900,
+    });
+    pauseCapacityInterval(app, 'mx-d', { now: () => new Date(12_600), elapsedMs: () => 2_600 });
+    expect(
+      resumeCapacityInterval(app, 'mx-d', { now: () => new Date(12_700), elapsedMs: () => 2_700 }),
+    ).toMatchObject({ resumed: true });
+    closeCapacityInterval(app, 'mx-d', { now: () => new Date(13_400), elapsedMs: () => 3_400 });
+    expect(unionRuntimeMs(app, 'project', 'project:mx', 13_400, () => 3_400)).toEqual({
+      unionMs: 3_800,
+      aggregateMs: 6_700,
+    });
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:mx', runtimeMs: 3_800 },
+      at(13_400),
+    );
+    expect(
+      admitCapacity(
+        app,
+        {
+          projectKey: 'project:mx',
+          schedulerId: 's',
+          invocationId: 'mx-f',
+          idempotencyKey: 'k-mx-f',
+        },
+        { now: () => new Date(13_500), elapsedMs: () => 3_400 },
+      ),
+    ).toMatchObject({ admitted: false, reason: 'runtime_limit' });
   });
 });

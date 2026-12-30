@@ -123,3 +123,16 @@ export const capacityElapsedSegmentNormalizeMigration: Migration = {
     `UPDATE app_meta SET value = '92' WHERE key = 'schema_version'`,
   ],
 };
+
+/** Convert every still wall-marked segment and checkpoint together by the offset already applied to converted closed history, then anchor the shared clock at the rebased history end. Additive only. */
+export const capacityElapsedOpenRebaseMigration: Migration = {
+  version: 93,
+  name: 'capacity_elapsed_open_rebase_s5',
+  sql: [
+    `UPDATE capacity_segments SET start_elapsed_ms = start_elapsed_ms - (SELECT COALESCE((SELECT start_ms - start_elapsed_ms FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms <> start_ms ORDER BY id LIMIT 1), (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NOT NULL), 0)) WHERE end_ms IS NULL AND start_elapsed_ms = start_ms AND start_ms > 0 AND COALESCE((SELECT start_ms - start_elapsed_ms FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms <> start_ms ORDER BY id LIMIT 1), (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NOT NULL), 0) > 0`,
+    `UPDATE capacity_segments SET start_elapsed_ms = start_elapsed_ms - (SELECT COALESCE((SELECT start_ms - start_elapsed_ms FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms <> start_ms ORDER BY id LIMIT 1), (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NOT NULL), 0)), end_elapsed_ms = end_elapsed_ms - (SELECT COALESCE((SELECT start_ms - start_elapsed_ms FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms <> start_ms ORDER BY id LIMIT 1), (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NOT NULL), 0)) WHERE end_ms IS NOT NULL AND start_elapsed_ms = start_ms AND start_ms > 0 AND end_elapsed_ms = end_ms AND COALESCE((SELECT start_ms - start_elapsed_ms FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms <> start_ms ORDER BY id LIMIT 1), (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NOT NULL), 0) > 0`,
+    `UPDATE capacity_intervals AS ci SET elapsed_checkpoint_ms = (SELECT cs.start_elapsed_ms + (ci.checkpoint_at_ms - cs.start_ms) FROM capacity_segments cs WHERE cs.invocation_id = ci.invocation_id ORDER BY cs.id DESC LIMIT 1) WHERE ci.elapsed_checkpoint_ms = ci.checkpoint_at_ms AND EXISTS (SELECT 1 FROM capacity_segments cs WHERE cs.invocation_id = ci.invocation_id)`,
+    `UPDATE capacity_elapsed_clock SET elapsed_ms = (SELECT COALESCE(MAX(end_elapsed_ms), 0) FROM capacity_segments WHERE end_ms IS NOT NULL), perf_ms = 0, wall_ms = 0 WHERE (SELECT COALESCE(MAX(end_elapsed_ms), 0) FROM capacity_segments WHERE end_ms IS NOT NULL) > elapsed_ms`,
+    `UPDATE app_meta SET value = '93' WHERE key = 'schema_version'`,
+  ],
+};
