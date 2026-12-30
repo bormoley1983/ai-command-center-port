@@ -102,7 +102,9 @@ export function attachToMessage(app: AppDatabase, input: { user: string; project
     if (unique.length === 0) {throw invalidConversationError('At least one attachment is required.');}
     const records: AttachmentRecord[] = [];
     for (const id of unique) {
-      const row = app.statement<Row>(`${SCOPE} AND state IN ('staged','attached')`).get(id, input.user, input.projectId, input.cardId);
+      const alreadyLinked = app.statement<{ attachment_id: number }>('SELECT attachment_id FROM attachment_links WHERE attachment_id = ? AND message_id = ?').get(id, input.messageId);
+      if (alreadyLinked !== undefined) { records.push({ ...toRecord(app.statement<Row>(`${SCOPE}`).get(id, input.user, input.projectId, input.cardId)!), state: 'attached' }); continue; }
+      const row = app.statement<Row>(`${SCOPE} AND state = 'staged'`).get(id, input.user, input.projectId, input.cardId);
       if (row === undefined) {throw conversationNotFoundError();}
       records.push(toRecord(row));
     }
@@ -121,11 +123,13 @@ export function attachToMessage(app: AppDatabase, input: { user: string; project
   });
 }
 
-/** Expire unattached staged uploads older than `ttlMs` (default 24h). */
+/** Expire unattached staged uploads older than `ttlMs` (default 24h),
+ *  deleting the row so the stored BLOB bytes are reclaimed. Attached rows
+ *  are never touched. */
 export function cleanupStagedAttachments(app: AppDatabase, ttlMs = 24 * 60 * 60 * 1000, now: Date = new Date()): number {
   const cutoff = new Date(now.getTime() - ttlMs).toISOString();
   return withWriteTransaction(app, () => {
-    const info = app.statement("UPDATE attachments SET state = 'removed' WHERE state = 'staged' AND created_at < ?").run(cutoff);
+    const info = app.statement("DELETE FROM attachments WHERE state = 'staged' AND created_at < ?").run(cutoff);
     return Number(info.changes);
   });
 }

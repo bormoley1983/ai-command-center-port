@@ -18,6 +18,7 @@ import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
 import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
 import { cleanupStagedAttachments, listAttachments } from '../../src/server/attachments/store.js';
+import { uploadAttachment } from '../../src/server/attachments/store.js';
 
 let app: AppDatabase; let root: string;
 beforeEach(() => { app = openDatabase({ path: ':memory:' }); runMigrations(app, allMigrations); root = mkdtempSync(join(tmpdir(), 'p08-att-')); });
@@ -95,5 +96,27 @@ describe('attachments', () => {
     const fresh = await server.inject({ method: 'POST', url: `/api/v1/cards/${card.id}/attachments?projectId=${project.id}&name=fresh.txt`, headers: { cookie: cookie(), 'x-csrf-token': csrf(), 'content-type': 'application/octet-stream' }, payload: Buffer.from('fresh') });
     expect(fresh.statusCode).toBe(201);
     expect(cleanupStagedAttachments(app, 0, new Date(Date.now() + 1000))).toBe(1);
+  });
+
+  it('accepts uploads above 1 MiB, rejects above 10 MiB with reduction guidance, and blocks reusing an attached file', async () => {
+    const project = registerProject(app, { path: root, alias: 'p' }, { actor: 'owner' });
+    const card = createCard(app, { projectId: project.id, title: 'T' }, { actor: 'owner' });
+    const { server, cookie, csrf } = await build();
+    const up = (bytes: Buffer, name: string) => server.inject({ method: 'POST', url: `/api/v1/cards/${card.id}/attachments?projectId=${project.id}&name=${encodeURIComponent(name)}`, headers: { cookie: cookie(), 'x-csrf-token': csrf(), 'content-type': 'application/octet-stream' }, payload: bytes });
+    const big = await up(Buffer.alloc(2 * 1024 * 1024, 'a'), 'big.txt');
+    expect(big.statusCode).toBe(201);
+    const tooBig = await up(Buffer.alloc(10 * 1024 * 1024 + 1, 'a'), 'huge.txt');
+    expect(tooBig.statusCode).toBe(413);
+    expect(tooBig.body).toMatch(/Reduce/);
+    // attach the big file once, then reuse with a new idempotency key
+    const id = (big.json() as { attachment: { id: number } }).attachment.id;
+    const post = (key: string) => server.inject({ method: 'POST', url: `/api/v1/cards/${card.id}/messages`, headers: { cookie: cookie(), 'x-csrf-token': csrf(), 'idempotency-key': key }, payload: { projectId: project.id, body: 'see file', deliveryKind: 'queued', attachmentIds: [id] } });
+    expect((await post('reuse-1')).statusCode).toBe(201);
+    expect((await post('reuse-2')).statusCode).toBe(400);
+    expect(app.statement('SELECT COUNT(*) AS n FROM conversation_queued_messages').get() as { n: number }).toMatchObject({ n: 1 });
+    // cleanup deletes the row (and its BLOB), not just the state flag
+    const staged = uploadAttachment(app, { user: 'owner', projectId: project.id, cardId: card.id, displayName: 'old.txt', bytes: new Uint8Array([1, 2, 3]) });
+    expect(cleanupStagedAttachments(app, 0, new Date(Date.now() + 1000))).toBe(1);
+    expect(app.statement('SELECT * FROM attachments WHERE id = ?').get(staged.id)).toBeUndefined();
   });
 });

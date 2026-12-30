@@ -9,6 +9,7 @@ import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js'
 import { invalidIdError } from '../board/errors.js';
 import { invalidConversationError } from '../conversation/errors.js';
 import { getAttachment, listAttachments, removeAttachment, uploadAttachment } from '../attachments/store.js';
+import { ATTACHMENT_LIMITS } from '../attachments/validate.js';
 
 export interface AttachmentRoutesOptions { db: AppDatabase; sessionDeps?: SessionDeps; now?: () => Date; }
 function parseId(raw: string): number {
@@ -24,7 +25,7 @@ export async function attachmentRoutes(server: FastifyInstance, options: Attachm
   const { db } = options;
   const sessionDeps: SessionDeps = options.sessionDeps ?? {};
   const guard = requireSession(db, sessionDeps);
-  server.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => done(null, body as Buffer));
+  server.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: ATTACHMENT_LIMITS.maxBytesPerFile + 1024 * 1024 }, (_req, body, done) => done(null, body as Buffer));
   function actor(request: { cookies: Record<string, string | undefined> }): string {
     const token = request.cookies[SESSION_COOKIE_NAME];
     if (token === undefined) {throw authenticationRequiredError();}

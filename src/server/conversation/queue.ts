@@ -158,11 +158,18 @@ export function enqueueMessage(
       const rows = unique.map((id) =>
         app
           .statement<{ id: number; size: number; state: string }>(
-            "SELECT id, size, state FROM attachments WHERE id = ? AND user = ? AND project_id = ? AND card_id = ? AND state IN ('staged','attached')",
+            "SELECT id, size, state FROM attachments WHERE id = ? AND user = ? AND project_id = ? AND card_id = ? AND state = 'staged'",
           )
           .get(id, input.user, input.projectId, input.cardId),
       );
-      if (rows.some((r) => r === undefined)) {throw invalidConversationError('Attachment not found for this task.');}
+      if (rows.some((r) => r === undefined)) {
+        const reused = unique.some((id) =>
+          app.statement<{ id: number }>(
+            "SELECT id FROM attachments WHERE id = ? AND user = ? AND project_id = ? AND card_id = ? AND state = 'attached'",
+          ).get(id, input.user, input.projectId, input.cardId) !== undefined,
+        );
+        throw invalidConversationError(reused ? 'Attachment is already attached to another message.' : 'Attachment not found for this task.');
+      }
       checkSubmissionCeilings(rows as { size: number }[]);
     }
     let draftRevision: number | null = null;
