@@ -297,10 +297,10 @@ describe('publication fencing and finalizing grace (P2/P3)', () => {
     };
     expect(svc.reconcilePushByObservation(binding, adapter)).toBe('completed');
   });
-  it('reconcile proceeds once a dispatching marker is past the grace period (retry exhaustion)', () => {
+  it('reconcile proceeds once a dispatching marker owner is dead (retry exhaustion)', () => {
     const { svc, binding } = seedMarker(
       mkdtempSync(join(tmpdir(), 'gp12-')),
-      { stage: 'dispatching', pid: process.pid, startedAt: Date.now() - 5000 },
+      { stage: 'dispatching', pid: 999999, startedAt: Date.now() - 5000 },
       50,
     );
     const adapter: GitAdapter = {

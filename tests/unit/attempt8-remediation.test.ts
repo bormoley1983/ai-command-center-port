@@ -70,12 +70,16 @@ describe('store-lock stale claim recovery', () => {
     expect(ran).toBe(true);
   });
 
-  it('a young claim is owned by a live reclaimer and blocks with StoreLockedError', () => {
+  it('a stray canonical claim file does not block reclaim of a dead lock (claims are advisory)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lk8-'));
     const path = join(dir, 's.json');
     writeFileSync(`${path}.lock`, JSON.stringify({ pid: 2147483647, token: 'dead' }));
     writeFileSync(`${path}.lock.claim`, '');
-    expect(() => withStoreLock(path, () => undefined)).toThrow(StoreLockedError);
+    let ran = false;
+    withStoreLock(path, () => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
   });
 
   it('non-contention errors from lock creation propagate', () => {

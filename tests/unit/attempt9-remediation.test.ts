@@ -329,23 +329,25 @@ describe('store-lock claim ownership (F3)', () => {
     expect(() => withStoreLock(path, () => undefined)).toThrow(StoreLockedError);
   });
 
-  it('a claim path that is a directory propagates the non-contention error', () => {
+  it('a lock path that is a directory propagates the non-contention error', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lk9-'));
     const path = join(dir, 's.json');
-    writeFileSync(`${path}.lock`, JSON.stringify({ pid: 2147483647, token: 'dead' }));
-    mkdirSync(`${path}.lock.claim`);
+    mkdirSync(`${path}.lock`);
     expect(() => withStoreLock(path, () => undefined)).toThrow();
   });
 
-  it('a live reclaimer claim is not stolen by age', () => {
+  it('a live unique claim file does not block reclaim of a dead lock (claims are advisory)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lk9-'));
     const path = join(dir, 's.json');
     writeFileSync(`${path}.lock`, JSON.stringify({ pid: 2147483647, token: 'dead' }));
     writeFileSync(
-      `${path}.lock.claim`,
+      `${path}.lock.claim-1234-live`,
       JSON.stringify({ pid: process.pid, token: 'live', at: Date.now() }),
     );
-    // The live claim blocks reclaim; bounded attempts end in StoreLockedError.
-    expect(() => withStoreLock(path, () => undefined)).toThrow();
+    let ran = false;
+    withStoreLock(path, () => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
   });
 });

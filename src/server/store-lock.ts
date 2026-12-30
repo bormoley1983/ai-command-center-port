@@ -191,12 +191,19 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
           continue;
         }
         // Detach the observed lock only if it is still the record we
-        // observed; detachAndVerify restores a mismatched detach.
+        // observed (or, when the observed record was absent/corrupt,
+        // the raw snapshot itself); detachAndVerify restores a
+        // mismatched detach.
         const observedRaw = readFileSync(lock, 'utf8');
-        if (
-          JSON.stringify(JSON.parse(observedRaw)) === JSON.stringify(observed) &&
-          detachAndVerify(lock, observedRaw)
-        ) {
+        let stillObserved = observed === null;
+        if (!stillObserved) {
+          try {
+            stillObserved = JSON.stringify(JSON.parse(observedRaw)) === JSON.stringify(observed);
+          } catch {
+            stillObserved = false;
+          }
+        }
+        if (stillObserved && detachAndVerify(lock, observedRaw)) {
           rmSync(lock, { force: true });
         }
       } finally {
