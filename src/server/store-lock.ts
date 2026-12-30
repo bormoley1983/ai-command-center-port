@@ -200,7 +200,13 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
         // observed (or, when the observed record was absent/corrupt,
         // the raw snapshot itself); detachAndVerify restores a
         // mismatched detach.
-        const observedRaw = readFileSync(lock, 'utf8');
+        let observedRaw: string;
+        try {
+          observedRaw = readFileSync(lock, 'utf8');
+        } catch {
+          // Another contender detached the lock first; retry below.
+          continue;
+        }
         let stillObserved = observed === null;
         if (!stillObserved) {
           try {
