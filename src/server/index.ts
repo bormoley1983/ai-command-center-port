@@ -12,7 +12,8 @@ import { registerRoutes } from './routes/index.js';
 import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
-import { authRoutes } from './routes/auth.js';
+import { authRoutes, requireSession } from './routes/auth.js';
+import { SESSION_COOKIE_NAME, verifySession } from './auth/sessions.js';
 import {
   recoverAtStartup,
   acquireOwnershipLease,
@@ -29,6 +30,7 @@ import { runRoutes } from './routes/runs.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { recoveryRoutes } from './routes/recovery.js';
 import { operationsRoutes } from './routes/operations.js';
+import { s3s4Routes } from './routes/s3-s4.js';
 import { integrationRoutes } from './routes/integration.js';
 import { conversationRoutes } from './routes/conversation.js';
 import { attachmentRoutes } from './routes/attachments.js';
@@ -79,6 +81,26 @@ export interface CreateServerOptions {
    * serving entirely (tests and API-only deployments).
    */
   clientDir?: string | null;
+  /**
+   * M2 S3/S4: directory for git-permissions and routing state. When set
+   * (and auth is enabled), the session-guarded S3/S4 routes are
+   * registered; assistance stays disabled unless the embedding caller
+   * configures it through the routes factory.
+   */
+  s3s4StateDir?: string;
+  /**
+   * M2 S4 opt-in assistance wiring for the S3/S4 routes. When omitted,
+   * assistance is disabled and dispatch returns 503.
+   */
+  s3s4Assistance?: {
+    config: import('./routing/assistance.js').AssistanceConfig;
+    provider: (manifest: import('./routing/assistance.js').OutboundManifest) => Promise<string>;
+    deliverToLocalWorker: (
+      manifest: import('./routing/assistance.js').OutboundManifest,
+      result: string,
+    ) => Promise<string>;
+    verifyReceipt: import('./routing/assistance.js').LocalReceiptVerifier;
+  };
   /**
    * Database for the auth routes (F1). Resolution:
    * - an instance: that connection is used and NOT closed with the
@@ -534,6 +556,36 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       db: authDb,
       sessionDeps: options.sessionDeps,
     });
+    // M2 S3/S4: opt-in Git permissions and routing/assistance routes.
+    if (options.s3s4StateDir) {
+      await server.register(s3s4Routes, {
+        stateDir: options.s3s4StateDir,
+        assistanceConfig: options.s3s4Assistance?.config ?? { assistanceEnabled: false },
+        provider: options.s3s4Assistance?.provider,
+        deliverToLocalWorker: options.s3s4Assistance?.deliverToLocalWorker,
+        verifyReceipt: options.s3s4Assistance?.verifyReceipt,
+        budgetReader: options.s3s4Assistance?.config.budgetReader,
+        repositoryRegistry: {
+          resolve(repoId: string) {
+            const row = authDb
+              .statement<{ id: number; root_path: string }>(
+                'SELECT id, root_path FROM projects WHERE CAST(id AS TEXT) = ? LIMIT 1',
+              )
+              .get(repoId);
+            return row ? { repoId: String(row.id), worktreePath: row.root_path } : undefined;
+          },
+        },
+        guard: requireSession(authDb, options.sessionDeps),
+        actorResolver: (request) => {
+          const token = request.cookies[SESSION_COOKIE_NAME];
+          if (!token) {
+            return undefined;
+          }
+          const verification = verifySession(authDb, token, options.sessionDeps);
+          return verification.valid ? `account:${verification.session.accountId}` : undefined;
+        },
+      });
+    }
     // M1-5 integration: session-guarded acceptance and F6 apply.
     await server.register(integrationRoutes, {
       db: authDb,
