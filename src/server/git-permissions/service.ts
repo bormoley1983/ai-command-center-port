@@ -1,15 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { StoreLockedError, withStoreLock } from '../store-lock.js';
 
 export type GitMode = 'deny' | 'per-operation' | 'automatic';
 export type GitKind = 'branch' | 'commit' | 'push';
@@ -32,8 +24,10 @@ export interface GitPreview {
   sourceCommit?: string;
   destinationRef?: string;
   expectedRemoteTip?: string;
+  parentCommit?: string;
   reviewedTree?: string;
-  remoteUrlHash?: string;
+  /** SHA-256 of the resolved PUSH URL (single push endpoint). Required for push. */
+  pushUrlHash?: string;
 }
 export interface PreviewedGitOperation {
   preview: GitPreview & { binding: string; approvalId: string };
@@ -56,28 +50,28 @@ export class GitStoreCorruptError extends Error {
     super('Git permission state is corrupt; decisions blocked until recovery');
   }
 }
-export class GitStoreLockedError extends Error {
-  constructor() {
-    super('Git permission state is locked by another writer');
-  }
-}
+export { StoreLockedError as GitStoreLockedError };
 interface Approval {
   approvalId: string;
   binding: string;
   preview: GitPreview;
   approvedBy: string;
 }
+/** Hold keyed by canonical destination (push URL hash + ref), never by alias alone. */
 interface Uncertain {
   binding: string;
   destinationRef: string;
   remoteId: string;
+  pushUrlHash: string;
+  worktreePath: string;
+  repoId: string;
   expectedRemoteTip?: string;
   sourceCommit?: string;
 }
 interface AutomaticScope {
   remoteId: string;
   destinationRef: string;
-  remoteUrlHash?: string;
+  pushUrlHash: string;
   revoked?: boolean;
 }
 interface State {
@@ -118,6 +112,17 @@ export function isExactPath(v: string): boolean {
 function isStrArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((x) => typeof x === 'string');
 }
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+function validPreviewShape(p: unknown): p is GitPreview {
+  return (
+    isPlainObject(p) &&
+    typeof p.kind === 'string' &&
+    typeof p.repoId === 'string' &&
+    typeof p.worktreePath === 'string'
+  );
+}
 function loadState(path: string): State {
   if (!existsSync(path)) {
     return {
@@ -135,25 +140,49 @@ function loadState(path: string): State {
   } catch {
     throw new GitStoreCorruptError();
   }
-  if (!parsed || typeof parsed !== 'object') {
+  if (!isPlainObject(parsed)) {
     throw new GitStoreCorruptError();
   }
   const s = parsed as Partial<State>;
-  if (
-    !isStrArray(s.revocations) ||
-    !isStrArray(s.intents) ||
-    !isStrArray(s.completed) ||
-    !Array.isArray(s.approvals) ||
-    !Array.isArray(s.uncertain) ||
-    !Array.isArray(s.automaticScopes) ||
-    s.approvals.some(
-      (a) => !a || typeof a.approvalId !== 'string' || typeof a.binding !== 'string',
-    ) ||
-    s.uncertain.some((u) => !u || typeof u.destinationRef !== 'string')
-  ) {
+  const valid =
+    isStrArray(s.revocations) &&
+    isStrArray(s.intents) &&
+    isStrArray(s.completed) &&
+    Array.isArray(s.approvals) &&
+    Array.isArray(s.uncertain) &&
+    Array.isArray(s.automaticScopes) &&
+    s.approvals.every(
+      (a) =>
+        isPlainObject(a) &&
+        typeof a.approvalId === 'string' &&
+        typeof a.binding === 'string' &&
+        typeof a.approvedBy === 'string' &&
+        validPreviewShape(a.preview),
+    ) &&
+    s.uncertain.every(
+      (u) =>
+        isPlainObject(u) &&
+        typeof u.binding === 'string' &&
+        typeof u.destinationRef === 'string' &&
+        typeof u.remoteId === 'string' &&
+        typeof u.pushUrlHash === 'string' &&
+        typeof u.worktreePath === 'string' &&
+        typeof u.repoId === 'string' &&
+        (u.expectedRemoteTip === undefined || typeof u.expectedRemoteTip === 'string') &&
+        (u.sourceCommit === undefined || typeof u.sourceCommit === 'string'),
+    ) &&
+    s.automaticScopes.every(
+      (x) =>
+        isPlainObject(x) &&
+        typeof x.remoteId === 'string' &&
+        typeof x.destinationRef === 'string' &&
+        typeof x.pushUrlHash === 'string' &&
+        (x.revoked === undefined || typeof x.revoked === 'boolean'),
+    );
+  if (!valid) {
     throw new GitStoreCorruptError();
   }
-  return parsed as State;
+  return parsed as unknown as State;
 }
 function saveState(path: string, state: State): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -161,27 +190,8 @@ function saveState(path: string, state: State): void {
   writeFileSync(tmp, JSON.stringify(state), 'utf8');
   renameSync(tmp, path);
 }
-// Single-writer lock: exclusive-create a lock file so a second process
-// cannot interleave read-modify-write and erase revocations.
 function withLock<T>(path: string, fn: () => T): T {
-  mkdirSync(dirname(path), { recursive: true });
-  const lock = `${path}.lock`;
-  let fd: number;
-  try {
-    fd = openSync(lock, 'wx');
-  } catch {
-    throw new GitStoreLockedError();
-  }
-  try {
-    return fn();
-  } finally {
-    closeSync(fd);
-    try {
-      unlinkSync(lock);
-    } catch {
-      /* lock already gone */
-    }
-  }
+  return withStoreLock(path, fn, 'Git permission state is locked by another writer');
 }
 export function gitBinding(p: GitPreview): string {
   const copy: Record<string, unknown> = { ...(p as unknown as Record<string, unknown>) };
@@ -211,10 +221,11 @@ function validateFields(p: GitPreview): void {
       !p.stagedPaths?.length ||
       !p.stagedPaths.every(isExactPath) ||
       !p.authorSource ||
+      !isHexObjectId(p.parentCommit) ||
       !isHexObjectId(p.reviewedTree)
     ) {
       throw new Error(
-        'commit preview requires branch, exact stagedPaths, authorSource and reviewedTree',
+        'commit preview requires branch, exact stagedPaths, authorSource, parentCommit and reviewedTree',
       );
     }
   }
@@ -223,10 +234,11 @@ function validateFields(p: GitPreview): void {
       !p.remoteId ||
       !isHexObjectId(p.sourceCommit) ||
       !isCanonicalRef(p.destinationRef) ||
-      !(p.expectedRemoteTip === 'absent' || isHexObjectId(p.expectedRemoteTip))
+      !(p.expectedRemoteTip === 'absent' || isHexObjectId(p.expectedRemoteTip)) ||
+      !p.pushUrlHash
     ) {
       throw new Error(
-        'push preview requires remoteId, full sourceCommit, canonical destinationRef and expectedRemoteTip (full object id or absent)',
+        'push preview requires remoteId, full sourceCommit, canonical destinationRef, expectedRemoteTip (full object id or absent) and pushUrlHash',
       );
     }
     if (PROTECTED.has(p.destinationRef!)) {
@@ -265,16 +277,18 @@ export class GitPermissionService {
       return { preview: { ...previewed.preview, binding, approvalId }, shownBeforeExecution: true };
     });
   }
-  registerAutomaticScope(remoteId: string, destinationRef: string, remoteUrlHash?: string): void {
-    if (!isCanonicalRef(destinationRef) || PROTECTED.has(destinationRef)) {
-      throw new Error('protected or non-canonical branch push is unavailable');
+  registerAutomaticScope(remoteId: string, destinationRef: string, pushUrlHash: string): void {
+    if (!isCanonicalRef(destinationRef) || PROTECTED.has(destinationRef) || !pushUrlHash) {
+      throw new Error(
+        'automatic scope requires a canonical, unprotected destination and pushUrlHash',
+      );
     }
     withLock(this.path, () => {
       const s = loadState(this.path);
       s.automaticScopes = s.automaticScopes.filter(
         (x) => !(x.remoteId === remoteId && x.destinationRef === destinationRef),
       );
-      s.automaticScopes.push({ remoteId, destinationRef, remoteUrlHash });
+      s.automaticScopes.push({ remoteId, destinationRef, pushUrlHash });
       saveState(this.path, s);
     });
   }
@@ -312,7 +326,7 @@ export class GitPermissionService {
       if (
         p.kind === 'push' &&
         state.uncertain.some(
-          (u) => u.destinationRef === p.destinationRef && u.remoteId === p.remoteId,
+          (u) => u.destinationRef === p.destinationRef && u.pushUrlHash === p.pushUrlHash,
         )
       ) {
         throw new Error('uncertain push must be reconciled before retry for this destination');
@@ -332,12 +346,7 @@ export class GitPermissionService {
         const scope = state.automaticScopes.find(
           (x) => x.remoteId === p.remoteId && x.destinationRef === p.destinationRef,
         );
-        if (
-          p.kind !== 'push' ||
-          !scope ||
-          scope.revoked ||
-          (scope.remoteUrlHash && scope.remoteUrlHash !== p.remoteUrlHash)
-        ) {
+        if (p.kind !== 'push' || !scope || scope.revoked || scope.pushUrlHash !== p.pushUrlHash) {
           throw new Error('automatic Git operation requires a server-registered, unrevoked scope');
         }
       }
@@ -353,6 +362,9 @@ export class GitPermissionService {
           binding,
           destinationRef: p.destinationRef!,
           remoteId: p.remoteId!,
+          pushUrlHash: p.pushUrlHash!,
+          worktreePath: p.worktreePath!,
+          repoId: p.repoId!,
           expectedRemoteTip: p.expectedRemoteTip,
           sourceCommit: p.sourceCommit,
         });
@@ -397,8 +409,13 @@ export class GitPermissionService {
     throw new Error('push outcome uncertain; reconcile before retry');
   }
   recordUncertain(binding: string, preview: GitPreview): void {
-    if (preview.kind !== 'push') {
-      throw new Error('only push outcome can be uncertain');
+    if (
+      preview.kind !== 'push' ||
+      !preview.pushUrlHash ||
+      !preview.worktreePath ||
+      !preview.repoId
+    ) {
+      throw new Error('only push outcome can be uncertain, with full destination identity');
     }
     withLock(this.path, () => {
       const s = loadState(this.path);
@@ -407,6 +424,9 @@ export class GitPermissionService {
           binding,
           destinationRef: preview.destinationRef!,
           remoteId: preview.remoteId!,
+          pushUrlHash: preview.pushUrlHash!,
+          worktreePath: preview.worktreePath!,
+          repoId: preview.repoId!,
           expectedRemoteTip: preview.expectedRemoteTip,
           sourceCommit: preview.sourceCommit,
         });
@@ -414,37 +434,11 @@ export class GitPermissionService {
       saveState(this.path, s);
     });
   }
-  reconcilePush(
-    binding: string,
-    observedTip: string | null,
-  ): 'completed' | 'not-pushed' | 'divergent' | 'unavailable' {
-    // observedTip: full object id, 'absent' for a known-absent ref, or null
-    // when the remote could not be observed (hold stays).
-    return withLock(this.path, () => {
-      const s = loadState(this.path);
-      const u = s.uncertain.find((x) => x.binding === binding);
-      if (!u) {
-        throw new Error('no uncertain push for binding');
-      }
-      if (observedTip === null) {
-        return 'unavailable';
-      }
-      if (observedTip === u.sourceCommit) {
-        s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
-        if (!s.completed.includes(binding)) {
-          s.completed.push(binding);
-        }
-        saveState(this.path, s);
-        return 'completed';
-      }
-      if (observedTip === (u.expectedRemoteTip ?? 'absent')) {
-        s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
-        saveState(this.path, s);
-        return 'not-pushed';
-      }
-      return 'divergent';
-    });
-  }
+  /**
+   * Trusted reconciliation only: observes the ORIGINAL destination stored in
+   * the hold (worktree, remote alias, push URL hash). Caller-supplied tips
+   * are not accepted; a repointed alias yields 'unavailable' and the hold stays.
+   */
   reconcilePushByObservation(
     binding: string,
     adapter: GitAdapter,
@@ -459,11 +453,13 @@ export class GitPermissionService {
     });
     const preview: GitPreview = {
       kind: 'push',
-      repoId: '',
-      worktreePath: '',
+      repoId: held.repoId,
+      worktreePath: held.worktreePath,
       remoteId: held.remoteId,
       destinationRef: held.destinationRef,
       sourceCommit: held.sourceCommit,
+      expectedRemoteTip: held.expectedRemoteTip,
+      pushUrlHash: held.pushUrlHash,
     };
     const obs: RemoteObservation = adapter.observeRemoteTipState
       ? adapter.observeRemoteTipState(preview)
@@ -473,7 +469,27 @@ export class GitPermissionService {
     if (obs.kind === 'unavailable') {
       return 'unavailable';
     }
-    return this.reconcilePush(binding, obs.kind === 'present' ? obs.tip : 'absent');
+    return withLock(this.path, () => {
+      const s = loadState(this.path);
+      const u = s.uncertain.find((x) => x.binding === binding);
+      if (!u) {
+        throw new Error('no uncertain push for binding');
+      }
+      if (obs.kind === 'present' && obs.tip === u.sourceCommit) {
+        s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
+        if (!s.completed.includes(binding)) {
+          s.completed.push(binding);
+        }
+        saveState(this.path, s);
+        return 'completed' as const;
+      }
+      if (obs.kind === 'absent' || obs.tip === (u.expectedRemoteTip ?? 'absent')) {
+        s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
+        saveState(this.path, s);
+        return 'not-pushed' as const;
+      }
+      return 'divergent' as const;
+    });
   }
   revoke(approvalId: string): void {
     withLock(this.path, () => {

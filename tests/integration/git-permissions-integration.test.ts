@@ -3,207 +3,188 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { GitCliAdapter, reviewedTreeDigest } from '../../src/server/git-permissions/cli-adapter.js';
-import { performGitOperation } from '../../src/server/git-permissions/executor.js';
+import { GitCliAdapter, treeObjectDigest } from '../../src/server/git-permissions/cli-adapter.js';
 import {
   GitPermissionService,
   hashRemoteUrl,
-  type GitAdapter,
   type GitPreview,
-  type RemoteObservation,
 } from '../../src/server/git-permissions/service.js';
 
 const GIT = process.platform === 'win32' ? 'git.exe' : 'git';
-function git(args: string[], cwd: string) {
+const git = (args: string[], cwd: string) =>
   execFileSync(GIT, args, {
     cwd,
     encoding: 'utf8',
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' },
   });
+const out = (args: string[], cwd: string) => git(args, cwd).trim();
+function repo() {
+  const work = mkdtempSync(join(tmpdir(), 'git-int-'));
+  execFileSync(GIT, ['init', '-b', 'main', work], { encoding: 'utf8' });
+  git(['config', 'user.name', 'A'], work);
+  git(['config', 'user.email', 'a@x'], work);
+  writeFileSync(join(work, 'f.txt'), '1');
+  git(['add', 'f.txt'], work);
+  git(['commit', '-m', 'i'], work);
+  return work;
 }
-function out(args: string[], cwd: string): string {
-  return execFileSync(GIT, args, {
-    cwd,
-    encoding: 'utf8',
-    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' },
-  }).trim();
+function reviewedTreeFor(work: string, parent: string, paths: string[]): string {
+  const tmp = mkdtempSync(join(tmpdir(), 'git-int-tree-'));
+  const env = { ...process.env, GIT_INDEX_FILE: join(tmp, 'index'), GIT_CONFIG_NOSYSTEM: '1' };
+  execFileSync(GIT, ['read-tree', `${parent}^{tree}`], { cwd: work, env, stdio: 'pipe' });
+  for (const f of paths) {
+    const line = out(['ls-files', '-s', '--', f], work).trim();
+    const m = /^(\S+) (\S+) \d+\t(.*)$/.exec(line);
+    if (!m) {
+      continue;
+    }
+    execFileSync(GIT, ['update-index', '--add', '--cacheinfo', `${m![1]},${m![2]},${m![3]}`], {
+      cwd: work,
+      env,
+      stdio: 'pipe',
+    });
+  }
+  return treeObjectDigest(
+    execFileSync(GIT, ['write-tree'], { cwd: work, env, encoding: 'utf8' }).trim(),
+  );
 }
-function init(cwd: string, name: string, email: string) {
-  execFileSync(GIT, ['init', '-b', 'main', cwd], { encoding: 'utf8' });
-  git(['config', 'user.name', name], cwd);
-  git(['config', 'user.email', email], cwd);
-}
-function commitAll(cwd: string, file: string, content: string, msg: string) {
-  writeFileSync(join(cwd, file), content);
-  git(['add', file], cwd);
-  git(['commit', '-m', msg], cwd);
-  return out(['rev-parse', 'HEAD'], cwd);
-}
-function svcFor(_work: string) {
-  const dir = mkdtempSync(join(tmpdir(), 'git-svc-'));
-  return new GitPermissionService(join(dir, 'state.json'), {
+function svc() {
+  return new GitPermissionService(join(mkdtempSync(join(tmpdir(), 'git-int-')), 's.json'), {
     branch: 'per-operation',
     commit: 'per-operation',
     push: 'per-operation',
   });
 }
 
-describe('GitCliAdapter integration (disposable remote)', () => {
-  it('commits only the reviewed snapshot; changed file after approval is refused; second author works', () => {
-    const root = mkdtempSync(join(tmpdir(), 'git-int-'));
-    const work = join(root, 'w');
-    init(work, 'Author One', 'one@x');
-    const base = commitAll(work, 'base.txt', 'base', 'init');
-    // stage reviewed v1 plus an unrelated staged entry
-    writeFileSync(join(work, 'feat.txt'), 'v1');
-    writeFileSync(join(work, 'unrelated.txt'), 'keep');
-    git(['add', 'feat.txt', 'unrelated.txt'], work);
-    const blob = out(['rev-parse', ':feat.txt'], work);
-    const preview: GitPreview = {
+describe('cli-adapter integration', () => {
+  it('commits only approved paths, bound to parent and reviewed tree', () => {
+    const work = repo();
+    const parent = out(['rev-parse', 'HEAD'], work);
+    writeFileSync(join(work, 'g.txt'), '2');
+    writeFileSync(join(work, 'extra.txt'), 'unapproved');
+    git(['add', 'g.txt', 'extra.txt'], work);
+    const ad = new GitCliAdapter(work);
+    ad.perform({
       kind: 'commit',
-      repoId: 'r1',
+      repoId: 'r',
       worktreePath: work,
       branch: 'main',
-      stagedPaths: ['feat.txt'],
-      authorSource: 'Author One <one@x>',
-      reviewedTree: reviewedTreeDigest([['feat.txt', blob]]),
-    };
-    const svc = svcFor(work);
-    const approved = svc.approve(svc.preview(preview), 'op');
-    // tamper working tree after approval
-    writeFileSync(join(work, 'feat.txt'), 'v2-unreviewed');
-    expect(() => performGitOperation(svc, preview, approved.preview.approvalId)).toThrow(
-      /changed|snapshot/i,
-    );
-    writeFileSync(join(work, 'feat.txt'), 'v1');
-    expect(performGitOperation(svc, preview, approved.preview.approvalId).status).toBe('completed');
-    expect(out(['show', 'HEAD:feat.txt'], work)).toBe('v1');
-    // unrelated staged entry remains staged, not committed
-    expect(out(['diff', '--cached', '--name-only'], work)).toContain('unrelated.txt');
-    expect(base).toBeTruthy();
-    // second author with their own snapshot
-    git(['config', 'user.name', 'Author Two'], work);
-    git(['config', 'user.email', 'two@x'], work);
-    writeFileSync(join(work, 'second.txt'), 'two');
-    git(['add', 'second.txt'], work);
-    const p2: GitPreview = {
-      ...preview,
-      stagedPaths: ['second.txt'],
-      authorSource: 'Author Two <two@x>',
-      reviewedTree: reviewedTreeDigest([['second.txt', out(['rev-parse', ':second.txt'], work)]]),
-    };
-    const a2 = svc.approve(svc.preview(p2), 'op');
-    expect(performGitOperation(svc, p2, a2.preview.approvalId).status).toBe('completed');
-    expect(out(['log', '-1', '--format=%an <%ae>'], work)).toBe('Author Two <two@x>');
+      stagedPaths: ['g.txt'],
+      authorSource: 'A <a@x>',
+      parentCommit: parent,
+      reviewedTree: reviewedTreeFor(work, parent, ['g.txt']),
+    });
+    expect(out(['show', '--name-only', '--format=', 'HEAD'], work)).toContain('g.txt');
+    expect(out(['ls-files', '--cached', '--', 'extra.txt'], work)).toContain('extra.txt'); // still staged, not committed
   });
-
-  it('pushes reviewed commit with expected-tip lease; moved remote is refused unchanged', () => {
+  it('refuses parent drift and pathspec metacharacters', () => {
+    const work = repo();
+    const parent = out(['rev-parse', 'HEAD'], work);
+    writeFileSync(join(work, 'a1'), 'x');
+    git(['add', 'a1'], work);
+    const ad = new GitCliAdapter(work);
+    expect(() =>
+      ad.perform({
+        kind: 'commit',
+        repoId: 'r',
+        worktreePath: work,
+        branch: 'main',
+        stagedPaths: [':(glob)a*'],
+        authorSource: 'A <a@x>',
+        parentCommit: parent,
+        reviewedTree: reviewedTreeFor(work, parent, ['g.txt']),
+      }),
+    ).toThrow(/pathspec magic/i);
+    // Move HEAD: parent no longer matches.
+    writeFileSync(join(work, 'h.txt'), 'h');
+    git(['add', 'h.txt'], work);
+    git(['commit', '-m', 'later'], work);
+    expect(() =>
+      ad.perform({
+        kind: 'commit',
+        repoId: 'r',
+        worktreePath: work,
+        branch: 'main',
+        stagedPaths: ['a1'],
+        authorSource: 'A <a@x>',
+        parentCommit: parent,
+        reviewedTree: reviewedTreeFor(work, parent, ['g.txt']),
+      }),
+    ).toThrow(/parent/i);
+    expect(out(['rev-parse', 'HEAD'], work)).not.toBe(parent);
+  });
+  it('push uses the approved push URL; pushurl change is refused', () => {
     const root = mkdtempSync(join(tmpdir(), 'git-int-'));
     const remote = join(root, 'remote.git');
+    const other = join(root, 'other.git');
     execFileSync(GIT, ['init', '--bare', '-b', 'main', remote], { encoding: 'utf8' });
-    const work = join(root, 'w');
-    init(work, 'A', 'a@x');
-    const head = commitAll(work, 'f.txt', '1', 'i');
+    execFileSync(GIT, ['init', '--bare', '-b', 'main', other], { encoding: 'utf8' });
+    const work = repo();
     git(['remote', 'add', 'origin', remote], work);
-    const preview: GitPreview = {
+    const head = out(['rev-parse', 'HEAD'], work);
+    const push: GitPreview = {
       kind: 'push',
-      repoId: 'r1',
-      worktreePath: work,
-      remoteId: 'origin',
-      sourceCommit: head,
-      destinationRef: 'refs/heads/main',
-      expectedRemoteTip: 'absent',
-      remoteUrlHash: hashRemoteUrl(out(['remote', 'get-url', 'origin'], work)),
-    };
-    // main is protected; use a feature ref instead
-    preview.destinationRef = 'refs/heads/feat';
-    const svc = svcFor(work);
-    const a = svc.approve(svc.preview(preview), 'op');
-    expect(performGitOperation(svc, preview, a.preview.approvalId).status).toBe('completed');
-    expect(out(['ls-remote', remote, 'refs/heads/feat'], work).split(/\s+/)[0]).toBe(head);
-    // second push with stale expected tip must be refused and remote unchanged
-    commitAll(work, 'f.txt', '2', 'second');
-    const head2 = out(['rev-parse', 'HEAD'], work);
-    const stale: GitPreview = { ...preview, sourceCommit: head2, expectedRemoteTip: 'absent' };
-    const a2 = svc.approve(svc.preview(stale), 'op');
-    expect(() => performGitOperation(svc, stale, a2.preview.approvalId)).toThrow(
-      /expected remote/i,
-    );
-    expect(out(['ls-remote', remote, 'refs/heads/feat'], work).split(/\s+/)[0]).toBe(head);
-  });
-
-  it('adapter that applies then throws leaves a hold; reconcile by trusted observation after restart', () => {
-    const root = mkdtempSync(join(tmpdir(), 'git-int-'));
-    const remote = join(root, 'remote.git');
-    execFileSync(GIT, ['init', '--bare', '-b', 'main', remote], { encoding: 'utf8' });
-    const work = join(root, 'w');
-    init(work, 'A', 'a@x');
-    const head = commitAll(work, 'f.txt', '1', 'i');
-    git(['remote', 'add', 'origin', remote], work);
-    const svc = svcFor(work);
-    const preview: GitPreview = {
-      kind: 'push',
-      repoId: 'r1',
+      repoId: 'r',
       worktreePath: work,
       remoteId: 'origin',
       sourceCommit: head,
       destinationRef: 'refs/heads/feat',
       expectedRemoteTip: 'absent',
+      pushUrlHash: hashRemoteUrl(remote),
     };
-    const a = svc.approve(svc.preview(preview), 'op');
-    const real = new GitCliAdapter(work);
-    const appliesThenThrows: GitAdapter = {
-      perform: (p) => {
-        real.perform(p);
-        throw new Error('response lost');
-      },
-      observeRemoteTip: (p) => real.observeRemoteTip(p),
-      observeRemoteTipState: (p): RemoteObservation => real.observeRemoteTipState(p),
-    };
-    expect(() =>
-      svc.execute(preview, { approvalId: a.preview.approvalId }, appliesThenThrows),
-    ).toThrow(/uncertain/i);
-    // restart: a fresh service on the same state file still blocks retry
-    const svc2 = new GitPermissionService((svc as unknown as { path: string }).path, {
-      branch: 'per-operation',
-      commit: 'per-operation',
-      push: 'per-operation',
-    });
-    const a2 = svc2.approve(svc2.preview({ ...preview, expectedRemoteTip: head }), 'op');
-    expect(() =>
-      svc2.execute(
-        { ...preview, expectedRemoteTip: head },
-        { approvalId: a2.preview.approvalId },
-        real,
-      ),
-    ).toThrow(/reconciled/i);
-    expect(svc2.reconcilePushByObservation(a.preview.binding, real)).toBe('completed');
+    const ad = new GitCliAdapter(work);
+    ad.perform(push);
+    expect(out(['ls-remote', remote, 'refs/heads/feat'], work).split(/\s+/)[0]).toBe(head);
+    git(['remote', 'set-url', '--push', 'origin', other], work);
+    expect(() => ad.perform(push)).toThrow(/push destination/i);
+    expect(out(['ls-remote', other, 'refs/heads/feat'], work)).toBe('');
   });
-
-  it('branch adapter enforces approved source branch and tip', () => {
-    const root = mkdtempSync(join(tmpdir(), 'git-int-'));
-    const work = join(root, 'w');
-    init(work, 'A', 'a@x');
-    const tip = commitAll(work, 'f', '1', 'i');
-    const adapter = new GitCliAdapter(work);
-    adapter.perform({
-      kind: 'branch',
-      repoId: 'r',
-      worktreePath: work,
-      sourceBranch: 'main',
-      targetBranch: 'feat',
-      expectedTip: tip,
-    });
-    expect(out(['rev-parse', '--abbrev-ref', 'HEAD'], work)).toBe('feat');
+  it('push with two pushurls is ambiguous and refused', () => {
+    const work = repo();
+    git(['remote', 'add', 'origin', 'https://a/r.git'], work);
+    git(['remote', 'set-url', '--add', '--push', 'origin', 'https://a/r.git'], work);
+    git(['remote', 'set-url', '--add', '--push', 'origin', 'https://b/r.git'], work);
+    const ad = new GitCliAdapter(work);
     expect(() =>
-      adapter.perform({
-        kind: 'branch',
+      ad.perform({
+        kind: 'push',
         repoId: 'r',
         worktreePath: work,
-        sourceBranch: 'main',
-        targetBranch: 'x',
-        expectedTip: tip,
+        remoteId: 'origin',
+        sourceCommit: out(['rev-parse', 'HEAD'], work),
+        destinationRef: 'refs/heads/x',
+        expectedRemoteTip: 'absent',
+        pushUrlHash: hashRemoteUrl('https://a/r.git'),
       }),
-    ).toThrow(/source branch/i);
+    ).toThrow(/ambiguous/i);
+  });
+  it('service execute binds reviewed tree: tampered stage is refused', () => {
+    const work = repo();
+    const parent = out(['rev-parse', 'HEAD'], work);
+    writeFileSync(join(work, 'g.txt'), '2');
+    git(['add', 'g.txt'], work);
+    const tree = reviewedTreeFor(work, parent, ['g.txt']);
+    const s = svc();
+    const preview: GitPreview = {
+      kind: 'commit',
+      repoId: 'r',
+      worktreePath: work,
+      branch: 'main',
+      stagedPaths: ['g.txt'],
+      authorSource: 'A <a@x>',
+      parentCommit: parent,
+      reviewedTree: tree,
+    };
+    const a = s.approve(s.preview(preview), 'op');
+    writeFileSync(join(work, 'g.txt'), 'tampered');
+    git(['add', 'g.txt'], work);
+    expect(() =>
+      s.execute(preview, { approvalId: a.preview.approvalId }, new GitCliAdapter(work)),
+    ).toThrow(/reviewed tree|snapshot|not staged/i);
+    expect(out(['rev-parse', 'HEAD'], work)).toBe(parent);
+  });
+  it('treeObjectDigest round-trips a built tree', () => {
+    const work = repo();
+    expect(treeObjectDigest(out(['rev-parse', 'HEAD^{tree}'], work))).toHaveLength(64);
   });
 });

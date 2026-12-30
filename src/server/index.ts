@@ -12,7 +12,7 @@ import { registerRoutes } from './routes/index.js';
 import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
-import { authRoutes } from './routes/auth.js';
+import { authRoutes, requireSession } from './routes/auth.js';
 import {
   recoverAtStartup,
   acquireOwnershipLease,
@@ -29,6 +29,7 @@ import { runRoutes } from './routes/runs.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { recoveryRoutes } from './routes/recovery.js';
 import { operationsRoutes } from './routes/operations.js';
+import { s3s4Routes } from './routes/s3-s4.js';
 import { integrationRoutes } from './routes/integration.js';
 import { conversationRoutes } from './routes/conversation.js';
 import { attachmentRoutes } from './routes/attachments.js';
@@ -79,6 +80,13 @@ export interface CreateServerOptions {
    * serving entirely (tests and API-only deployments).
    */
   clientDir?: string | null;
+  /**
+   * M2 S3/S4: directory for git-permissions and routing state. When set
+   * (and auth is enabled), the session-guarded S3/S4 routes are
+   * registered; assistance stays disabled unless the embedding caller
+   * configures it through the routes factory.
+   */
+  s3s4StateDir?: string;
   /**
    * Database for the auth routes (F1). Resolution:
    * - an instance: that connection is used and NOT closed with the
@@ -534,6 +542,14 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       db: authDb,
       sessionDeps: options.sessionDeps,
     });
+    // M2 S3/S4: opt-in Git permissions and routing/assistance routes.
+    if (options.s3s4StateDir) {
+      await server.register(s3s4Routes, {
+        stateDir: options.s3s4StateDir,
+        assistanceConfig: { assistanceEnabled: false },
+        guard: requireSession(authDb, options.sessionDeps),
+      });
+    }
     // M1-5 integration: session-guarded acceptance and F6 apply.
     await server.register(integrationRoutes, {
       db: authDb,

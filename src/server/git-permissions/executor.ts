@@ -13,3 +13,12 @@ export function performGitOperation(
 ): ExecutionOutcome {
   return service.execute(preview, { approvalId }, new GitCliAdapter(preview.worktreePath));
 }
+
+/** Reconcile a held push using only the trusted adapter observation. */
+export function reconcileHeldPush(
+  service: GitPermissionService,
+  binding: string,
+  worktreePath: string,
+): 'completed' | 'not-pushed' | 'divergent' | 'unavailable' {
+  return service.reconcilePushByObservation(binding, new GitCliAdapter(worktreePath));
+}

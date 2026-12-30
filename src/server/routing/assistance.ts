@@ -1,15 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+
+import { StoreLockedError, withStoreLock } from '../store-lock.js';
 
 export type Preset = 'local-worker' | 'cloud-reviewer' | 'local-with-assistance';
 export interface RouteGrant {
@@ -19,6 +12,8 @@ export interface RouteGrant {
   triggers: string[];
   localOnlyCeiling: boolean;
   maxRoundsPerSegment: number;
+  /** When set, only these evidence identifiers may leave the local worker. */
+  evidenceIds?: string[];
   revision?: number;
 }
 export interface HandoffRequest {
@@ -34,6 +29,8 @@ export interface HandoffRequest {
 }
 export interface AssistanceConfig {
   assistanceEnabled: boolean;
+  reviewerRetryDelaysMs?: readonly number[];
+  reviewerFallbackAtMs?: number;
 }
 export interface RoutingDecision {
   id: string;
@@ -47,23 +44,36 @@ export interface RoutingDecision {
 export interface AuditEntry extends RoutingDecision {
   at: string;
 }
-export type LocalReceiptVerifier = (receiptId: string) => boolean;
+/** Scoped outbound payload: only approved fields, never the raw request. */
+export interface OutboundManifest {
+  id: string;
+  planSegment: string;
+  preset: string;
+  trigger: string;
+  destination: string;
+  dataClasses: string[];
+  role: string;
+  evidence: string[];
+  evidenceHash: string;
+}
+export interface ReceiptContext {
+  handoffId: string;
+  resultDigest: string;
+}
+export type LocalReceiptVerifier = (receiptId: string, ctx: ReceiptContext) => boolean;
 export class RoutingStoreCorruptError extends Error {
   constructor() {
     super('Routing state is corrupt; decisions blocked until recovery');
   }
 }
-export class RoutingStoreLockedError extends Error {
-  constructor() {
-    super('Routing state is locked by another writer');
-  }
-}
+export { StoreLockedError as RoutingStoreLockedError };
 interface Pending {
   decision: RoutingDecision;
   granted: boolean;
   grantRevision: number;
   role: string;
   evidenceHash: string;
+  evidence: string[];
   planSegment: string;
   budgetRemaining: number;
 }
@@ -79,13 +89,47 @@ const SUPPORTED: Preset[] = ['local-worker', 'cloud-reviewer', 'local-with-assis
 export const REVIEWER_RETRY_DELAYS_MS = [5000, 15000, 30000] as const;
 export const REVIEWER_FALLBACK_AT_MS = 60000;
 
-function evidenceHash(evidence: string[] | undefined): string {
+export function evidenceHash(evidence: string[] | undefined): string {
   return createHash('sha256')
     .update(JSON.stringify(evidence ?? []))
     .digest('hex');
 }
+export function resultDigest(result: string): string {
+  return createHash('sha256').update(result).digest('hex');
+}
 function isStrArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((x) => typeof x === 'string');
+}
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+function validGrant(g: unknown): g is RouteGrant {
+  return (
+    isPlainObject(g) &&
+    typeof g.destination === 'string' &&
+    typeof g.role === 'string' &&
+    isStrArray(g.dataClasses) &&
+    isStrArray(g.triggers) &&
+    typeof g.localOnlyCeiling === 'boolean' &&
+    typeof g.maxRoundsPerSegment === 'number' &&
+    (g.evidenceIds === undefined || isStrArray(g.evidenceIds)) &&
+    (g.revision === undefined || typeof g.revision === 'number')
+  );
+}
+function validPending(p: unknown): p is Pending {
+  return (
+    isPlainObject(p) &&
+    isPlainObject(p.decision) &&
+    typeof p.decision.id === 'string' &&
+    (p.decision.decision === 'approved' || p.decision.decision === 'paused') &&
+    typeof p.granted === 'boolean' &&
+    typeof p.grantRevision === 'number' &&
+    typeof p.role === 'string' &&
+    typeof p.evidenceHash === 'string' &&
+    isStrArray(p.evidence) &&
+    typeof p.planSegment === 'string' &&
+    typeof p.budgetRemaining === 'number'
+  );
 }
 function load(path: string): State {
   if (!existsSync(path)) {
@@ -104,24 +148,27 @@ function load(path: string): State {
   } catch {
     throw new RoutingStoreCorruptError();
   }
-  if (!p || typeof p !== 'object') {
+  if (!isPlainObject(p)) {
     throw new RoutingStoreCorruptError();
   }
   const s = p as Partial<State>;
-  if (
-    !isStrArray(s.revokedDestinations) ||
-    !isStrArray(s.usedReceiptIds) ||
-    !Array.isArray(s.grants) ||
-    !Array.isArray(s.audit) ||
-    typeof s.pending !== 'object' ||
-    !s.pending ||
-    Array.isArray(s.pending) ||
-    typeof s.roundsUsed !== 'object' ||
-    !s.roundsUsed
-  ) {
+  const valid =
+    isStrArray(s.revokedDestinations) &&
+    isStrArray(s.usedReceiptIds) &&
+    Array.isArray(s.grants) &&
+    s.grants.every(validGrant) &&
+    Array.isArray(s.audit) &&
+    s.audit.every(
+      (a) => isPlainObject(a) && typeof a.id === 'string' && typeof a.at === 'string',
+    ) &&
+    isPlainObject(s.pending) &&
+    Object.values(s.pending).every(validPending) &&
+    isPlainObject(s.roundsUsed) &&
+    Object.values(s.roundsUsed).every((v) => typeof v === 'number');
+  if (!valid) {
     throw new RoutingStoreCorruptError();
   }
-  return p as State;
+  return p as unknown as State;
 }
 function save(path: string, s: State): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -130,24 +177,7 @@ function save(path: string, s: State): void {
   renameSync(t, path);
 }
 function withLock<T>(path: string, fn: () => T): T {
-  mkdirSync(dirname(path), { recursive: true });
-  const lock = `${path}.lock`;
-  let fd: number;
-  try {
-    fd = openSync(lock, 'wx');
-  } catch {
-    throw new RoutingStoreLockedError();
-  }
-  try {
-    return fn();
-  } finally {
-    closeSync(fd);
-    try {
-      unlinkSync(lock);
-    } catch {
-      /* already gone */
-    }
-  }
+  return withStoreLock(path, fn, 'Routing state is locked by another writer');
 }
 
 export class AssistanceService {
@@ -156,6 +186,18 @@ export class AssistanceService {
     private readonly config: AssistanceConfig,
   ) {}
   registerRoute(grant: RouteGrant): void {
+    if (
+      !grant.destination ||
+      !grant.role ||
+      !isStrArray(grant.dataClasses) ||
+      !isStrArray(grant.triggers) ||
+      typeof grant.localOnlyCeiling !== 'boolean' ||
+      typeof grant.maxRoundsPerSegment !== 'number'
+    ) {
+      throw new Error(
+        'route grant requires destination, role, dataClasses, triggers, localOnlyCeiling and maxRoundsPerSegment',
+      );
+    }
     withLock(this.path, () => {
       const s = load(this.path);
       const prior = s.grants.find((g) => g.destination === grant.destination);
@@ -231,6 +273,9 @@ export class AssistanceService {
       if (req.dataClasses.some((c) => !grant.dataClasses.includes(c))) {
         return paused('unapproved data class in handoff');
       }
+      if (grant.evidenceIds && (req.evidence ?? []).some((e) => !grant.evidenceIds!.includes(e))) {
+        return paused('evidence identifier not approved for this route');
+      }
       if ((s.roundsUsed[req.planSegment] ?? 0) >= grant.maxRoundsPerSegment) {
         return paused('assistance round limit for plan segment exhausted');
       }
@@ -254,6 +299,7 @@ export class AssistanceService {
         grantRevision: grant.revision ?? 1,
         role: req.role,
         evidenceHash: evidenceHash(req.evidence),
+        evidence: [...(req.evidence ?? [])],
         planSegment: req.planSegment,
         budgetRemaining: req.budgetRemaining,
       };
@@ -262,9 +308,68 @@ export class AssistanceService {
       return d;
     });
   }
+  /** Scoped manifest for an approved, still-granted handoff; throws otherwise. */
+  buildManifest(id: string): OutboundManifest {
+    return withLock(this.path, () => {
+      const s = load(this.path);
+      const pending = s.pending[id];
+      if (!pending?.granted) {
+        throw new Error('no valid pending handoff (revoked, replayed, or never approved)');
+      }
+      if (s.revokedDestinations.includes(pending.decision.destination)) {
+        throw new Error('destination revoked while waiting');
+      }
+      const grant = s.grants.find((g) => g.destination === pending.decision.destination);
+      if (!grant || (grant.revision ?? 1) !== pending.grantRevision) {
+        throw new Error('route grant changed since approval');
+      }
+      return {
+        id,
+        planSegment: pending.planSegment,
+        preset: 'local-with-assistance',
+        trigger: pending.decision.trigger,
+        destination: pending.decision.destination,
+        dataClasses: [...pending.decision.dataClasses],
+        role: pending.role,
+        evidence: [...pending.evidence],
+        evidenceHash: pending.evidenceHash,
+      };
+    });
+  }
+  /** Live revalidation before any delivery; rechecks consent, grant, budget. */
+  revalidate(id: string, expectedEvidenceHash: string): void {
+    withLock(this.path, () => {
+      const s = load(this.path);
+      const pending = s.pending[id];
+      if (!pending?.granted) {
+        throw new Error('no valid pending handoff (revoked, replayed, or never approved)');
+      }
+      if (!this.config.assistanceEnabled) {
+        throw new Error('assistance disabled; handoff cannot proceed');
+      }
+      if (s.revokedDestinations.includes(pending.decision.destination)) {
+        throw new Error('destination revoked while waiting');
+      }
+      const grant = s.grants.find((g) => g.destination === pending.decision.destination);
+      if (
+        !grant ||
+        (grant.revision ?? 1) !== pending.grantRevision ||
+        grant.role !== pending.role ||
+        grant.localOnlyCeiling
+      ) {
+        throw new Error('route grant changed (narrowed or revoked) since approval');
+      }
+      if (pending.budgetRemaining <= 0) {
+        throw new Error('budget exhausted while waiting');
+      }
+      if (pending.evidenceHash !== expectedEvidenceHash) {
+        throw new Error('evidence changed while waiting');
+      }
+    });
+  }
   complete(
     id: string,
-    opts: { localReceiptId: string; verifyReceipt?: LocalReceiptVerifier },
+    opts: { localReceiptId: string; result: string; verifyReceipt: LocalReceiptVerifier },
   ): 'returned-to-local-worker' {
     return withLock(this.path, () => {
       const s = load(this.path);
@@ -293,8 +398,14 @@ export class AssistanceService {
       if (s.usedReceiptIds.includes(opts.localReceiptId)) {
         throw new Error('local receipt already used (replay)');
       }
-      if (opts.verifyReceipt && !opts.verifyReceipt(opts.localReceiptId)) {
-        throw new Error('local receipt not verified by the local worker');
+      // Receipt must be bound to this handoff and its result; verifier required.
+      if (
+        !opts.verifyReceipt(opts.localReceiptId, {
+          handoffId: id,
+          resultDigest: resultDigest(opts.result),
+        })
+      ) {
+        throw new Error('local receipt not verified for this handoff and result');
       }
       delete s.pending[id];
       s.usedReceiptIds.push(opts.localReceiptId);
@@ -313,10 +424,21 @@ export class AssistanceService {
       callId?: string;
     }>,
     nowMs: number,
+    waitIntervals: Array<{ startMs: number; endMs: number }> = [],
   ): boolean {
-    // Sliding window: only the last five events count.
+    // Sliding window: only the last five events count. Failed calls only
+    // count when they are the same call (same callId, else same revision);
+    // three unrelated failures do not indicate a stuck loop.
     const last5 = events.slice(-5);
-    if (last5.filter((e) => e.kind === 'failed-call').length >= 3) {
+    const groups = new Map<string, number>();
+    for (const e of last5) {
+      if (e.kind !== 'failed-call') {
+        continue;
+      }
+      const key = e.callId ?? e.revision ?? 'anonymous';
+      groups.set(key, (groups.get(key) ?? 0) + 1);
+    }
+    if ([...groups.values()].some((n) => n >= 3)) {
       return true;
     }
     const byRev = new Map<string, number>();
@@ -329,25 +451,32 @@ export class AssistanceService {
       return true;
     }
     const last = [...events].reverse().find((e) => e.kind !== 'no-change');
+    if (!last) {
+      return false;
+    }
+    let elapsed = nowMs - last.atMs;
+    for (const w of waitIntervals) {
+      const overlap = Math.max(0, Math.min(w.endMs, nowMs) - Math.max(w.startMs, last.atMs));
+      elapsed -= overlap;
+    }
     return (
-      !!last &&
-      nowMs - last.atMs >= 10 * 60_000 &&
-      events.some((e) => e.kind === 'no-change' && e.atMs > last.atMs)
+      elapsed >= 10 * 60_000 && events.some((e) => e.kind === 'no-change' && e.atMs > last.atMs)
     );
   }
   static reviewerFallback(
     attempt: number,
     elapsedMs: number,
     eligibleDestinations: string[],
+    schedule: { delaysMs?: readonly number[]; fallbackAtMs?: number } = {},
   ): { action: 'retry' | 'fallback' | 'pause'; destination?: string } {
+    const delays = schedule.delaysMs ?? REVIEWER_RETRY_DELAYS_MS;
+    const fallbackAt = schedule.fallbackAtMs ?? REVIEWER_FALLBACK_AT_MS;
     // Retry only once the delay for this attempt has elapsed; before that,
-    // pause (wait). Fallback only at/after 60s to an eligible destination.
-    if (attempt < REVIEWER_RETRY_DELAYS_MS.length) {
-      return elapsedMs >= REVIEWER_RETRY_DELAYS_MS[attempt]!
-        ? { action: 'retry' }
-        : { action: 'pause' };
+    // pause (wait). Fallback only at/after the configured time.
+    if (attempt < delays.length) {
+      return elapsedMs >= delays[attempt]! ? { action: 'retry' } : { action: 'pause' };
     }
-    if (elapsedMs >= REVIEWER_FALLBACK_AT_MS && eligibleDestinations.length) {
+    if (elapsedMs >= fallbackAt && eligibleDestinations.length) {
       return { action: 'fallback', destination: eligibleDestinations[0] };
     }
     return { action: 'pause' };

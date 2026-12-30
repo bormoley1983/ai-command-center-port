@@ -1,17 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-export function reviewedTreeDigest(entries: ReadonlyArray<readonly [string, string]>): string {
-  return createHash('sha256')
-    .update(
-      [...entries]
-        .sort((a, b) => a[0].localeCompare(b[0]))
-        .map(([f, b]) => `${f} ${b}`)
-        .join('\n'),
-    )
-    .digest('hex');
-}
-const createTreeDigest = reviewedTreeDigest;
 import {
   hashRemoteUrl,
   type GitAdapter,
@@ -19,12 +11,31 @@ import {
   type RemoteObservation,
 } from './service.js';
 
-function git(args: string[], cwd: string): string {
+/** Digest of a full tree: sorted `mode blob path` entries. */
+export function reviewedTreeDigest(
+  entries: ReadonlyArray<readonly [string, string, string]>,
+): string {
+  return createHash('sha256')
+    .update(
+      [...entries]
+        .sort((a, b) => a[2].localeCompare(b[2]))
+        .map(([mode, blob, f]) => `${mode} ${blob} ${f}`)
+        .join('\n'),
+    )
+    .digest('hex');
+}
+/** Digest used for an expected tree object id (reviewedTree previews). */
+export function treeObjectDigest(treeSha: string): string {
+  return createHash('sha256').update(treeSha).digest('hex');
+}
+
+function git(args: string[], cwd: string, env?: NodeJS.ProcessEnv): string {
   try {
     return execFileSync('git', args, {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...env },
     });
   } catch {
     throw new Error('git command failed');
@@ -35,9 +46,14 @@ function preDispatch(message: string): Error {
   e.preDispatch = true;
   return e;
 }
-function gitOk(args: string[], cwd: string): boolean {
+function gitOk(args: string[], cwd: string, env?: NodeJS.ProcessEnv): boolean {
   try {
-    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...env },
+    });
     return true;
   } catch {
     return false;
@@ -55,6 +71,50 @@ function verifyWorktree(adapterPath: string, approvedPath: string): void {
   if (normalizeTop(adapterTop) !== normalizeTop(approvedTop)) {
     throw preDispatch('worktree identity mismatch: adapter directory is not the approved worktree');
   }
+}
+/**
+ * Resolve the SINGLE push endpoint for an alias. Rejects multiple pushurl
+ * entries; returns the hash-checked URL, or throws preDispatch when the
+ * alias has no push endpoint or its hash differs from the approval.
+ */
+function resolvePushUrl(worktreePath: string, remoteId: string, pushUrlHash: string): string {
+  let pushUrls: string[] = [];
+  try {
+    pushUrls = git(['config', '--get-all', `remote.${remoteId}.pushurl`], worktreePath)
+      .split('\n')
+      .map((x) => x.trim())
+      .filter(Boolean);
+  } catch {
+    pushUrls = []; // no pushurl entries: fall back to the push URL of the alias
+  }
+  if (pushUrls.length > 1) {
+    throw preDispatch('remote has multiple push destinations; approval is ambiguous');
+  }
+  if (pushUrls.length === 1) {
+    if (hashRemoteUrl(pushUrls[0]!) !== pushUrlHash) {
+      throw preDispatch('push destination URL differs from the approved push endpoint');
+    }
+    return pushUrls[0]!;
+  }
+  const url = git(['remote', 'get-url', '--push', remoteId], worktreePath).trim();
+  if (!url || hashRemoteUrl(url) !== pushUrlHash) {
+    throw preDispatch('push destination URL differs from the approved push endpoint');
+  }
+  return url;
+}
+interface IndexEntry {
+  mode: string;
+  blob: string;
+  path: string;
+}
+function readIndexEntry(worktreePath: string, path: string): IndexEntry | undefined {
+  // ls-files pathspecs are literal for plain names (magic only via ':(...)' ).
+  const out = git(['ls-files', '-s', '--', path], worktreePath).trim();
+  if (!out) {
+    return undefined;
+  }
+  const m = /^(\S+) (\S+) \d+\t(.*)$/.exec(out);
+  return m ? { mode: m[1]!, blob: m[2]!, path: m[3]! } : undefined;
 }
 export class GitCliAdapter implements GitAdapter {
   constructor(private readonly worktreePath: string) {}
@@ -74,6 +134,9 @@ export class GitCliAdapter implements GitAdapter {
       if (git(['rev-parse', '--abbrev-ref', 'HEAD'], this.worktreePath).trim() !== p.branch) {
         throw preDispatch('commit operation requires the approved branch');
       }
+      if (git(['rev-parse', 'HEAD'], this.worktreePath).trim() !== p.parentCommit) {
+        throw preDispatch('commit parent has moved since approval');
+      }
       const m = /^(.+?) <([^<>]+)>$/.exec(p.authorSource!);
       if (!m) {
         throw new Error('authorSource must be "Name <email>"');
@@ -84,39 +147,66 @@ export class GitCliAdapter implements GitAdapter {
       ) {
         throw preDispatch('commit author does not match the approved author');
       }
-      // Enforce the approved snapshot: working tree must match the index for
-      // the reviewed paths, and the index tree must equal reviewedTree.
-      if (!gitOk(['diff', '--quiet', '--', ...p.stagedPaths!], this.worktreePath)) {
-        throw preDispatch('reviewed staged snapshot changed after approval');
-      }
-      // reviewedTree is the tree hash of the commit that --only would
-      // produce; compute it from the index blobs for the reviewed paths
-      // over the current HEAD tree via a temporary index is overkill, so
-      // verify per-path blob identity instead (index == working == HEAD).
-      const indexBlobs = p.stagedPaths!.map(
-        (f) => [f, git(['rev-parse', `:${f}`], this.worktreePath).trim()] as const,
-      );
-      const stagedTree = createTreeDigest(indexBlobs);
-      if (stagedTree !== p.reviewedTree) {
-        throw preDispatch('reviewed tree does not match the staged snapshot');
-      }
-      git(
-        ['commit', '--only', '--message', `S3 commit ${p.branch}`, '--', ...p.stagedPaths!],
-        this.worktreePath,
-      );
-      for (const [f, blob] of indexBlobs) {
-        if (git(['rev-parse', `HEAD:${f}`], this.worktreePath).trim() !== blob) {
-          throw preDispatch('resulting commit content differs from the reviewed snapshot');
+      const entries: IndexEntry[] = [];
+      for (const f of p.stagedPaths!) {
+        const entry = readIndexEntry(this.worktreePath, f);
+        if (!entry) {
+          throw preDispatch(`reviewed path ${f} is not staged`);
         }
+        entries.push(entry);
+        // Working tree must match the index for the reviewed path (literal).
+        if (f.startsWith(':(')) {
+          throw preDispatch(`reviewed path ${f} uses pathspec magic`);
+        }
+        if (!gitOk(['diff', '--quiet', '--', f], this.worktreePath)) {
+          throw preDispatch('reviewed staged snapshot changed after approval');
+        }
+      }
+      // Build the exact reviewed tree in a temporary index from the approved
+      // parent tree plus the staged entries; compare digest before any move.
+      const tmp = mkdtempSync(join(tmpdir(), 'git-s3-'));
+      try {
+        const env = { GIT_INDEX_FILE: join(tmp, 'index') };
+        git(['read-tree', `${p.parentCommit}^{tree}`], this.worktreePath, env);
+        for (const e of entries) {
+          git(
+            ['update-index', '--add', '--cacheinfo', `${e.mode},${e.blob},${e.path}`],
+            this.worktreePath,
+            env,
+          );
+        }
+        const built = git(['write-tree'], this.worktreePath, env).trim();
+        // reviewedTree is the digest of the full resulting tree object id.
+        if (treeObjectDigest(built) !== p.reviewedTree) {
+          throw preDispatch('reviewed tree does not match the staged snapshot');
+        }
+        const newCommit = git(
+          ['commit-tree', built, '-p', p.parentCommit!, '-m', `S3 commit ${p.branch}`],
+          this.worktreePath,
+        ).trim();
+        // Conditionally advance the branch only if HEAD is still the parent.
+        if (
+          !gitOk(
+            ['update-ref', `refs/heads/${p.branch}`, newCommit, p.parentCommit!],
+            this.worktreePath,
+          )
+        ) {
+          throw preDispatch('branch moved while committing');
+        }
+        if (git(['rev-parse', 'HEAD'], this.worktreePath).trim() !== newCommit) {
+          throw preDispatch('resulting commit differs from the reviewed snapshot');
+        }
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
       }
       return;
     }
     if (p.kind === 'push') {
-      const url = git(['remote', 'get-url', p.remoteId!], this.worktreePath).trim();
-      if (p.remoteUrlHash && hashRemoteUrl(url) !== p.remoteUrlHash) {
-        throw preDispatch('push destination URL differs from the approved remote');
+      if (!p.pushUrlHash) {
+        throw preDispatch('push requires an approved pushUrlHash');
       }
-      const obs = this.observeRemoteTipState(p);
+      const url = resolvePushUrl(this.worktreePath, p.remoteId!, p.pushUrlHash);
+      const obs = this.observeRemoteTipState({ ...p, remoteUrl: url });
       if (obs.kind === 'unavailable') {
         throw preDispatch('remote tip unavailable; push refused');
       }
@@ -142,7 +232,7 @@ export class GitCliAdapter implements GitAdapter {
           'push',
           '--atomic',
           `--force-with-lease=${p.destinationRef!}:${p.expectedRemoteTip === 'absent' ? '' : p.expectedRemoteTip}`,
-          p.remoteId!,
+          url,
           `${p.sourceCommit!}:${p.destinationRef!}`,
         ],
         this.worktreePath,
@@ -151,12 +241,15 @@ export class GitCliAdapter implements GitAdapter {
     }
     throw new Error(`unsupported Git operation kind: ${p.kind}`);
   }
-  observeRemoteTipState(p: GitPreview): RemoteObservation {
+  observeRemoteTipState(p: GitPreview & { remoteUrl?: string }): RemoteObservation {
     try {
-      const out = git(['ls-remote', p.remoteId!, p.destinationRef!], this.worktreePath).trim();
+      const url = p.remoteUrl ?? resolvePushUrl(this.worktreePath, p.remoteId!, p.pushUrlHash!);
+      const out = git(['ls-remote', url, p.destinationRef!], this.worktreePath).trim();
       const match = out.match(/^(\S+)/);
       return match ? { kind: 'present', tip: match[1]! } : { kind: 'absent' };
     } catch {
+      // Unresolvable endpoint (hash mismatch, missing remote) is unavailable:
+      // the hold stays and no caller-supplied tip can release it.
       return { kind: 'unavailable' };
     }
   }

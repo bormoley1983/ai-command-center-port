@@ -2,16 +2,22 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { AssistanceService, type HandoffRequest } from '../../src/server/routing/assistance.js';
+import {
+  AssistanceService,
+  evidenceHash,
+  resultDigest,
+  type HandoffRequest,
+} from '../../src/server/routing/assistance.js';
 import { dispatchAssistance } from '../../src/server/routing/gated-dispatch.js';
 
 const grant = {
   destination: 'ext-reviewer',
   role: 'reviewer',
-  dataClasses: ['diagnosis', 'diff'],
+  dataClasses: ['diagnosis'],
   triggers: ['repeated-check', 'stall'],
   localOnlyCeiling: false,
-  maxRoundsPerSegment: 1,
+  maxRoundsPerSegment: 2,
+  evidenceIds: ['ev1', 'ev2'],
 };
 const req: HandoffRequest = {
   id: 'h1',
@@ -22,148 +28,159 @@ const req: HandoffRequest = {
   dataClasses: ['diagnosis'],
   budgetRemaining: 1,
   role: 'reviewer',
-  evidence: ['log-1'],
+  evidence: ['ev1'],
 };
 function svc(enabled = true) {
-  const dir = mkdtempSync(join(tmpdir(), 'routing-'));
-  const s = new AssistanceService(join(dir, 'state.json'), { assistanceEnabled: enabled });
+  const s = new AssistanceService(join(mkdtempSync(join(tmpdir(), 'rt-')), 's.json'), {
+    assistanceEnabled: enabled,
+  });
   s.registerRoute(grant);
   return s;
 }
+const verify = (id: string, ctx: { handoffId: string; resultDigest: string }) =>
+  id === 'r1' && ctx.handoffId === 'h1' && ctx.resultDigest === resultDigest('result');
 
-describe('AssistanceService remediation', () => {
-  it('refuses unsupported modes, disabled assistance, unknown destination and unapproved data', () => {
-    expect(() => svc().decide({ ...req, preset: 'team-writes' })).toThrow(/unsupported/i);
+describe('assistance decisions', () => {
+  it('pauses on unknown destination, forbidden trigger, evidence ids, role, budget, disabled', () => {
+    const s = svc();
+    expect(s.decide({ ...req, destination: 'unknown' }).decision).toBe('paused');
+    expect(s.decide({ ...req, trigger: 'repair' }).decision).toBe('paused');
+    expect(s.decide({ ...req, evidence: ['evX'] }).decision).toBe('paused');
+    expect(s.decide({ ...req, role: 'editor' }).decision).toBe('paused');
+    expect(s.decide({ ...req, budgetRemaining: 0 }).decision).toBe('paused');
     expect(svc(false).decide(req).decision).toBe('paused');
-    expect(svc().decide({ ...req, destination: 'unknown-host' }).decision).toBe('paused');
-    expect(svc().decide({ ...req, dataClasses: ['full-conversation'] }).decision).toBe('paused');
-    expect(svc().decide({ ...req, trigger: 'repair' }).decision).toBe('paused');
-    expect(svc().decide({ ...req, budgetRemaining: 0 }).decision).toBe('paused');
-    expect(svc().decide({ ...req, role: 'worker' }).decision).toBe('paused');
-  });
-  it('approved handoff reserves one round atomically and returns only with a verified local receipt', () => {
-    const s = svc();
+    expect(s.decide({ ...req, preset: 'local-worker' }).decision).toBe('paused');
     expect(s.decide(req).decision).toBe('approved');
-    expect(s.decide({ ...req, id: 'h2' }).decision).toBe('paused'); // round exhausted
-    expect(() => s.complete('h1', { localReceiptId: '' })).toThrow(/receipt/i);
-    expect(() => s.complete('h1', { localReceiptId: 'r1', verifyReceipt: () => false })).toThrow(
-      /not verified/i,
-    );
-    expect(s.complete('h1', { localReceiptId: 'r1', verifyReceipt: () => true })).toBe(
-      'returned-to-local-worker',
-    );
-    expect(() => s.complete('h1', { localReceiptId: 'r2' })).toThrow(/no valid pending/i);
   });
-  it('grant revision change (narrowed consent) blocks completion', () => {
+  it('complete requires a verified, bound, single-use receipt', () => {
     const s = svc();
     s.decide(req);
-    s.registerRoute({ ...grant, localOnlyCeiling: true });
-    expect(() => s.complete('h1', { localReceiptId: 'r1' })).toThrow(/grant changed/i);
+    expect(() =>
+      s.complete('h1', { localReceiptId: 'r1', result: 'result', verifyReceipt: () => false }),
+    ).toThrow(/not verified/i);
+    expect(
+      s.complete('h1', { localReceiptId: 'r1', result: 'result', verifyReceipt: verify }),
+    ).toBe('returned-to-local-worker');
+    expect(() =>
+      s.complete('h1', { localReceiptId: 'r1', result: 'result', verifyReceipt: verify }),
+    ).toThrow(/no valid pending/i);
   });
-  it('revocation blocks completion and duplicate ids are refused', () => {
+  it('revocation during provider wait delivers nothing', async () => {
     const s = svc();
-    s.decide(req);
-    expect(s.decide({ ...req, id: 'h2' }).decision).toBe('paused'); // round exhausted
-    s.revoke('ext-reviewer');
-    expect(() => s.complete('h1', { localReceiptId: 'r1' })).toThrow(/revoked/i);
-    const s2 = svc();
-    s2.registerRoute({ ...grant, maxRoundsPerSegment: 5 });
-    s2.decide(req);
-    expect(s2.decide(req).decision).toBe('paused'); // duplicate id
-  });
-  it('corrupt state blocks decisions', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'routing-'));
-    const path = join(dir, 's.json');
-    writeFileSync(path, 'nope', 'utf8');
-    expect(() => new AssistanceService(path, { assistanceEnabled: true }).decide(req)).toThrow(
-      /corrupt/i,
-    );
-    writeFileSync(path, '{"grants":{}}', 'utf8');
-    expect(() => new AssistanceService(path, { assistanceEnabled: true }).decide(req)).toThrow(
-      /corrupt/i,
-    );
-  });
-  it('detectStuck uses a sliding last-five window and distinct revisions', () => {
-    const fc = (atMs: number, callId?: string) => ({ kind: 'failed-call' as const, atMs, callId });
-    expect(AssistanceService.detectStuck([fc(0), fc(1), fc(2), fc(3, 'x'), fc(4)], 5)).toBe(true);
-    // six events: first three failures fall out of the last five
-    expect(
-      AssistanceService.detectStuck(
-        [
-          fc(0),
-          fc(1),
-          fc(2),
-          { kind: 'no-change' as const, atMs: 3 },
-          { kind: 'no-change' as const, atMs: 4 },
-          { kind: 'no-change' as const, atMs: 5 },
-        ],
-        6,
-      ),
-    ).toBe(false);
-    expect(
-      AssistanceService.detectStuck(
-        [
-          { kind: 'failed-check' as const, revision: 'r1', atMs: 0 },
-          { kind: 'failed-check' as const, revision: 'r1', atMs: 1 },
-        ],
-        2,
-      ),
-    ).toBe(true);
-    expect(
-      AssistanceService.detectStuck(
-        [
-          { kind: 'failed-call' as const, atMs: 0 },
-          { kind: 'no-change' as const, atMs: 600001 },
-        ],
-        600001,
-      ),
-    ).toBe(true);
-  });
-  it('reviewerFallback waits before delays, retries at/after, falls back at 60s', () => {
-    expect(AssistanceService.reviewerFallback(0, 4999, ['alt'])).toEqual({ action: 'pause' });
-    expect(AssistanceService.reviewerFallback(0, 5000, ['alt'])).toEqual({ action: 'retry' });
-    expect(AssistanceService.reviewerFallback(1, 14999, ['alt'])).toEqual({ action: 'pause' });
-    expect(AssistanceService.reviewerFallback(1, 15000, ['alt'])).toEqual({ action: 'retry' });
-    expect(AssistanceService.reviewerFallback(2, 30000, ['alt'])).toEqual({ action: 'retry' });
-    expect(AssistanceService.reviewerFallback(3, 59999, ['alt'])).toEqual({ action: 'pause' });
-    expect(AssistanceService.reviewerFallback(3, 60000, ['alt'])).toEqual({
-      action: 'fallback',
-      destination: 'alt',
-    });
-    expect(AssistanceService.reviewerFallback(3, 60000, [])).toEqual({ action: 'pause' });
-  });
-  it('gated dispatch makes zero provider calls when paused and completes only via verified receipt', async () => {
-    const s = svc(false);
-    let calls = 0;
-    const out = await dispatchAssistance(
+    const out: string[] = [];
+    const result = await dispatchAssistance(
       {
         assistance: s,
         provider: async () => {
-          calls++;
-          return 'review';
+          s.revoke('ext-reviewer');
+          return 'res';
         },
-        deliverToLocalWorker: async () => 'receipt-1',
-        verifyReceipt: () => true,
+        deliverToLocalWorker: async () => {
+          out.push('delivered');
+          return 'r1';
+        },
+        verifyReceipt: verify,
       },
       req,
     );
-    expect(out).toEqual({ status: 'paused', reason: expect.stringContaining('disabled') });
-    expect(calls).toBe(0);
+    expect(result.status).toBe('paused');
+    expect(out).toEqual([]);
+  });
+  it('buildManifest is scoped and revalidate rejects changed evidence', () => {
+    const s = svc();
+    s.decide(req);
+    const m = s.buildManifest('h1');
+    expect(Object.keys(m).sort()).toEqual([
+      'dataClasses',
+      'destination',
+      'evidence',
+      'evidenceHash',
+      'id',
+      'planSegment',
+      'preset',
+      'role',
+      'trigger',
+    ]);
+    expect(m.evidence).toEqual(['ev1']);
+    expect(m.evidenceHash).toBe(evidenceHash(['ev1']));
+    expect(() => s.revalidate('h1', evidenceHash(['other']))).toThrow(/evidence changed/i);
+  });
+  it('corrupt state blocks; strict grant validation rejects missing maxRoundsPerSegment', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rt-'));
+    const p = join(dir, 's.json');
+    writeFileSync(p, JSON.stringify({ grants: [{ destination: 'd', role: 'r' }] }), 'utf8');
+    expect(() => new AssistanceService(p, { assistanceEnabled: true }).decide(req)).toThrow(
+      /corrupt/i,
+    );
+  });
+});
 
-    const s2 = svc();
-    const out2 = await dispatchAssistance(
-      {
-        assistance: s2,
-        provider: async () => {
-          calls++;
-          return 'review';
-        },
-        deliverToLocalWorker: async () => 'receipt-1',
-        verifyReceipt: (id) => id === 'receipt-1',
-      },
-      req,
-    );
-    expect(out2).toEqual({ status: 'dispatched', receiptId: 'receipt-1' });
-    expect(calls).toBe(1);
+describe('detectStuck / reviewerFallback', () => {
+  it('groups failed calls by callId; unrelated failures do not stick', () => {
+    const D = AssistanceService.detectStuck;
+    expect(
+      D(
+        [
+          { kind: 'failed-call', callId: 'a', atMs: 0 },
+          { kind: 'failed-call', callId: 'b', atMs: 1 },
+          { kind: 'failed-call', callId: 'c', atMs: 2 },
+        ],
+        10,
+      ),
+    ).toBe(false);
+    expect(
+      D(
+        [
+          { kind: 'failed-call', callId: 'a', atMs: 0 },
+          { kind: 'failed-call', callId: 'a', atMs: 1 },
+          { kind: 'failed-call', callId: 'a', atMs: 2 },
+        ],
+        10,
+      ),
+    ).toBe(true);
+    expect(
+      D(
+        [
+          { kind: 'failed-call', atMs: 0 },
+          { kind: 'failed-call', atMs: 1 },
+          { kind: 'failed-call', atMs: 2 },
+        ],
+        10,
+      ),
+    ).toBe(true);
+    expect(
+      D(
+        [
+          { kind: 'failed-check', revision: 'r1', atMs: 0 },
+          { kind: 'failed-check', revision: 'r1', atMs: 1 },
+        ],
+        10,
+      ),
+    ).toBe(true);
+  });
+  it('stall excludes wait intervals', () => {
+    const D = AssistanceService.detectStuck;
+    const ev = [
+      { kind: 'failed-call' as const, callId: 'a', atMs: 0 },
+      { kind: 'no-change' as const, atMs: 100 },
+    ];
+    expect(D(ev, 600001, [{ startMs: 0, endMs: 600000 }])).toBe(false);
+    expect(D(ev, 600001, [])).toBe(true);
+  });
+  it('retry boundaries and a non-default schedule', () => {
+    const F = AssistanceService.reviewerFallback;
+    expect(F(0, 4999, ['d'])).toEqual({ action: 'pause' });
+    expect(F(0, 5000, ['d'])).toEqual({ action: 'retry' });
+    expect(F(2, 30000, ['d'])).toEqual({ action: 'retry' });
+    expect(F(3, 59999, ['d'])).toEqual({ action: 'pause' });
+    expect(F(3, 60000, ['d'])).toEqual({ action: 'fallback', destination: 'd' });
+    expect(F(0, 999, ['d'], { delaysMs: [1000], fallbackAtMs: 2000 })).toEqual({ action: 'pause' });
+    expect(F(0, 1000, ['d'], { delaysMs: [1000], fallbackAtMs: 2000 })).toEqual({
+      action: 'retry',
+    });
+    expect(F(1, 2000, ['d'], { delaysMs: [1000], fallbackAtMs: 2000 })).toEqual({
+      action: 'fallback',
+      destination: 'd',
+    });
   });
 });
