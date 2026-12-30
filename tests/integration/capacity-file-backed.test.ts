@@ -166,4 +166,37 @@ describe('capacity across independent file-backed connections', () => {
     ).toBe(true);
     h2.close();
   });
+  it('two independent handles share the elapsed clock across a wall jump', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      "INSERT INTO capacity_policies (scope_type, scope_key, concurrency_limit, runtime_limit_ms, version, updated_at) VALUES ('project', 'project:shared', NULL, 5000, 1, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    admitCapacity(
+      h1,
+      {
+        projectKey: 'project:shared',
+        schedulerId: 's1',
+        invocationId: 'sh-a',
+        idempotencyKey: 'k-sh-a',
+      },
+      { now: () => new Date(10_000) },
+    );
+    const h2 = openDatabase({ path });
+    admitCapacity(
+      h2,
+      {
+        projectKey: 'project:shared',
+        schedulerId: 's2',
+        invocationId: 'sh-b',
+        idempotencyKey: 'k-sh-b',
+      },
+      { now: () => new Date(70_100) },
+    );
+    const u = unionRuntimeMs(h1, 'project', 'project:shared', 71_100);
+    expect(u.unionMs).toBeLessThan(500);
+    expect(u.aggregateMs).toBeLessThan(500);
+    h1.close();
+    h2.close();
+  });
 });

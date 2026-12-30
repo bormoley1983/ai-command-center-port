@@ -75,3 +75,17 @@ export const capacityElapsedTimelineMigration: Migration = {
     `UPDATE app_meta SET value = '88' WHERE key = 'schema_version'`,
   ],
 };
+
+/** M2 S5 shared elapsed clock + repair of v88 segment coordinates. Additive only. */
+export const capacityElapsedCoordinateRepairMigration: Migration = {
+  version: 89,
+  name: 'capacity_elapsed_coordinate_repair_s5',
+  sql: [
+    `CREATE TABLE IF NOT EXISTS capacity_elapsed_clock (id INTEGER PRIMARY KEY CHECK (id = 1), elapsed_ms INTEGER NOT NULL DEFAULT 0)`,
+    `INSERT OR IGNORE INTO capacity_elapsed_clock (id, elapsed_ms) VALUES (1, 0)`,
+    `UPDATE capacity_segments SET start_elapsed_ms = start_ms WHERE start_elapsed_ms = 0 AND start_ms > 0`,
+    `UPDATE capacity_segments SET end_elapsed_ms = end_ms WHERE end_ms IS NOT NULL`,
+    `UPDATE capacity_intervals SET elapsed_checkpoint_ms = checkpoint_at_ms WHERE state IN ('paused','closed')`,
+    `UPDATE app_meta SET value = '89' WHERE key = 'schema_version'`,
+  ],
+};

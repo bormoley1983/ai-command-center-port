@@ -976,7 +976,7 @@ describe('M2 S5 capacity', () => {
       ),
     ).toHaveLength(0);
   });
-  it('wall-domain intervals fall back when no elapsed clock is supplied', () => {
+  it('intervals fall back to wall when no elapsed clock is supplied', () => {
     setCapacityLimit(
       app,
       { scopeType: 'project', scopeKey: 'project:fb', runtimeMs: 10_000 },
@@ -992,23 +992,18 @@ describe('M2 S5 capacity', () => {
       },
       at(0),
     );
-    expect(checkpointCapacityInterval(app, 'fb-a', { now: () => new Date(1_000) })).toMatchObject({
-      paused: false,
-    });
-    pauseCapacityInterval(app, 'fb-a', { now: () => new Date(2_000) });
-    expect(unionRuntimeMs(app, 'project', 'project:fb', 2_500)).toEqual({
+    expect(checkpointCapacityInterval(app, 'fb-a', at(1_000))).toMatchObject({ paused: false });
+    pauseCapacityInterval(app, 'fb-a', at(2_000));
+    expect(unionRuntimeMs(app, 'project', 'project:fb', 2_500, 2_500)).toEqual({
       unionMs: 2_000,
       aggregateMs: 2_000,
     });
-    expect(resumeCapacityInterval(app, 'fb-a', { now: () => new Date(3_000) })).toMatchObject({
-      resumed: true,
-    });
-    closeCapacityInterval(app, 'fb-a', { now: () => new Date(4_000) });
+    expect(resumeCapacityInterval(app, 'fb-a', at(3_000))).toMatchObject({ resumed: true });
+    closeCapacityInterval(app, 'fb-a', at(4_000));
     expect(unionRuntimeMs(app, 'project', 'project:fb', 4_000)).toEqual({
       unionMs: 3_000,
       aggregateMs: 3_000,
     });
-    // clear a legacy pause with no required capabilities and no evidence
     const pauseId = Number(
       app
         .statement(
@@ -1019,5 +1014,44 @@ describe('M2 S5 capacity', () => {
     expect(() => clearCapacityPause(app, pauseId, { now: () => new Date(5_000) })).toThrow(
       /without supported evidence/,
     );
+  });
+  it('v87 to v89 upgrade preserves disjoint, overlapping, active and uncertain claims', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    const insertInterval = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+    ) => {
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:up', ?, ?, ?, ?, 424242, ?, NULL, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint, end === null ? 0 : end - start);
+      app
+        .statement(
+          'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)',
+        )
+        .run(id, start, end);
+    };
+    insertInterval('up-a', 'closed', 10_000, 11_000, 11_000);
+    insertInterval('up-b', 'closed', 12_000, 13_000, 13_000);
+    insertInterval('up-c', 'closed', 10_500, 11_500, 11_500);
+    insertInterval('up-d', 'active', 20_000, null, 20_000);
+    insertInterval('up-e', 'uncertain', 30_000, null, 30_400);
+    runMigrations(app, allMigrations);
+    expect(
+      app
+        .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
+        .get()!.value,
+    ).toBe('89');
+    expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
+      unionMs: 2_500,
+      aggregateMs: 3_000,
+    });
   });
 });
