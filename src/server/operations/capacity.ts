@@ -79,6 +79,7 @@ export function productionElapsedMs(): number {
   return monoEpoch + (performance.now() - monoStart);
 }
 const sharedClockState = new WeakMap<object, { perf: number; elapsed: number }>();
+const clockVerified = new WeakSet<object>();
 /** Advance the DB-backed shared elapsed clock by this process's monotonic delta. Comparable across schedulers on the host. */
 export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps): number {
   if (deps.elapsedMs) {
@@ -108,6 +109,7 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       .run(advanced, wall, perf);
   });
   sharedClockState.set(app, { perf, elapsed: advanced });
+  clockVerified.add(app);
   return advanced;
 }
 function resolveMono(app: AppDatabase, deps: CapacityDeps): number {
@@ -661,13 +663,9 @@ export function admitCapacity(
         : { admitted: false, reason: 'paused' };
       return { ...reason, pauseId: pp.id };
     }
-    const denial = checkAllScopes(app, input, ms, elapsedResolver(app, deps));
-    if (denial) {
-      return denial;
-    }
     if (
       !deps.elapsedMs &&
-      !sharedClockState.has(app) &&
+      !clockVerified.has(app) &&
       policiesFor(app, input).some((pol) => pol.runtimeMs !== null)
     ) {
       const row = app
@@ -678,6 +676,10 @@ export function admitCapacity(
       if (row && row.elapsed_ms > 0) {
         return { admitted: false, reason: 'paused' };
       }
+    }
+    const denial = checkAllScopes(app, input, ms, elapsedResolver(app, deps));
+    if (denial) {
+      return denial;
     }
     const id = Number(
       app
@@ -808,6 +810,20 @@ export function resumeCapacityInterval(
     const pauses = activePauses(app, scopes);
     if (pauses.length > 0) {
       return { resumed: false, reason: 'paused', pauseId: pauses[0]!.id };
+    }
+    if (
+      !deps.elapsedMs &&
+      !clockVerified.has(app) &&
+      policiesFor(app, scopes).some((pol) => pol.runtimeMs !== null)
+    ) {
+      const row = app
+        .statement<{ elapsed_ms: number }>(
+          'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get();
+      if (row && row.elapsed_ms > 0) {
+        return { resumed: false, reason: 'paused' };
+      }
     }
     const denial = checkAllScopes(app, scopes, ms, elapsedResolver(app, deps));
     if (denial) {

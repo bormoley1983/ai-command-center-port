@@ -252,8 +252,10 @@ describe('capacity across independent file-backed connections', () => {
       },
       { now: () => new Date(11_000) },
     );
-    expect(res.admitted).toBe(true);
-    expect(unionRuntimeMs(h2, 'project', 'project:hold', 11_000).aggregateMs).toBeGreaterThan(0);
+    expect(res.admitted).toBe(false);
+    if (!res.admitted) {
+      expect(res.reason).toBe('paused');
+    }
     h1.close();
     h2.close();
   });
