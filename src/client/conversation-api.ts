@@ -114,3 +114,63 @@ export function discardDraft(
     },
   );
 }
+export type QueuedStatus =
+  'queued' | 'claimed' | 'delivered' | 'withdrawn' | 'failed' | 'uncertain';
+export interface QueuedMessage {
+  id: number;
+  user: string;
+  projectId: number;
+  cardId: number;
+  seq: number;
+  body: string;
+  deliveryKind: 'queued';
+  status: QueuedStatus;
+  clientIntent: string;
+  draftPurpose: string | null;
+  draftRevision: number | null;
+  historyEntryId: number | null;
+  createdAt: string;
+  claimedAt: string | null;
+  deliveredAt: string | null;
+}
+const csrfHeaders = (): Record<string, string> => ({
+  'content-type': 'application/json',
+  'x-csrf-token': readCsrfToken() ?? '',
+});
+export function fetchQueuedMessages(
+  projectId: number,
+  cardId: number,
+): Promise<{ messages: QueuedMessage[] }> {
+  return request(`/api/v1/cards/${String(cardId)}/messages?projectId=${String(projectId)}`);
+}
+export function enqueueMessage(
+  projectId: number,
+  cardId: number,
+  body: string,
+  clientIntent: string,
+  purpose?: string,
+  expectedDraftRevision?: number,
+): Promise<{ message: QueuedMessage }> {
+  const headers = csrfHeaders();
+  headers['idempotency-key'] = clientIntent;
+  return request(`/api/v1/cards/${String(cardId)}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      projectId,
+      body,
+      deliveryKind: 'queued',
+      ...(purpose !== undefined ? { purpose, expectedDraftRevision } : {}),
+    }),
+  });
+}
+export function withdrawQueuedMessage(
+  projectId: number,
+  cardId: number,
+  messageId: number,
+): Promise<{ message: QueuedMessage }> {
+  return request(
+    `/api/v1/cards/${String(cardId)}/messages/${String(messageId)}/withdraw?projectId=${String(projectId)}`,
+    { method: 'POST', headers: { 'x-csrf-token': readCsrfToken() ?? '' } },
+  );
+}

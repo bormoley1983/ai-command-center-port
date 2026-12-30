@@ -32,6 +32,7 @@ const EXPECTED_TABLES = [
   'command_grant_claims',
   'conversation_drafts',
   'conversation_entries',
+  'conversation_queued_messages',
   'credentials',
   'events',
   'f6_resolutions',
@@ -123,15 +124,15 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 75 inventoried tables — no more, no less', () => {
+  it('creates exactly the 76 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 78 (the verified head)', () => {
+  it('tracks the schema marker at version 79 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('78');
+    expect(meta.value).toBe('79');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {
@@ -141,11 +142,12 @@ describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => 
 });
 
 describe('retention contract — pinned category facts (ADR 0010 §3)', () => {
-  it('has only the P08 D3a conversation storage and NO attachment storage', () => {
+  it('has only P08 D3a/D3b conversation storage and NO attachment storage', () => {
     const names = tableNames().map((name) => name.toLowerCase());
     expect(names.filter((name) => name.includes('conversation'))).toEqual([
       'conversation_drafts',
       'conversation_entries',
+      'conversation_queued_messages',
     ]);
     expect(names.filter((name) => name.includes('attachment'))).toEqual([]);
   });

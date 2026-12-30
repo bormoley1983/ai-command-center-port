@@ -9,7 +9,16 @@ import * as api from '../../src/client/conversation-api.js';
 
 vi.mock('../../src/client/conversation-api.js', async (orig) => {
   const actual = await orig<typeof import('../../src/client/conversation-api.js')>();
-  return { ...actual, fetchHistory: vi.fn(), fetchDraft: vi.fn(), saveDraft: vi.fn() };
+  return {
+    ...actual,
+    fetchHistory: vi.fn(),
+    fetchDraft: vi.fn(),
+    saveDraft: vi.fn(),
+    fetchQueuedMessages: vi.fn(),
+    enqueueMessage: vi.fn(),
+    withdrawQueuedMessage: vi.fn(),
+    discardDraft: vi.fn(),
+  };
 });
 
 let container: HTMLDivElement;
@@ -42,6 +51,65 @@ beforeEach(() => {
     ],
     hasMore: false,
     nextBeforeSeq: null,
+  });
+  vi.mocked(api.fetchQueuedMessages).mockResolvedValue({
+    messages: [
+      {
+        id: 7,
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        seq: 1,
+        body: 'pending',
+        deliveryKind: 'queued',
+        status: 'queued',
+        clientIntent: 'q1',
+        draftPurpose: null,
+        draftRevision: null,
+        historyEntryId: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        claimedAt: null,
+        deliveredAt: null,
+      },
+    ],
+  });
+  vi.mocked(api.enqueueMessage).mockResolvedValue({
+    message: {
+      id: 8,
+      user: 'owner',
+      projectId: 1,
+      cardId: 2,
+      seq: 2,
+      body: 'typed',
+      deliveryKind: 'queued',
+      status: 'queued',
+      clientIntent: 'q2',
+      draftPurpose: 'follow-up',
+      draftRevision: 3,
+      historyEntryId: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      claimedAt: null,
+      deliveredAt: null,
+    },
+  });
+  vi.mocked(api.withdrawQueuedMessage).mockResolvedValue({
+    message: {
+      id: 7,
+      user: 'owner',
+      projectId: 1,
+      cardId: 2,
+      seq: 1,
+      body: 'pending',
+      deliveryKind: 'queued',
+      status: 'withdrawn',
+      clientIntent: 'q1',
+      draftPurpose: null,
+      draftRevision: null,
+      historyEntryId: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      claimedAt: null,
+      deliveredAt: null,
+    },
   });
   vi.mocked(api.saveDraft).mockResolvedValue({
     draft: {
@@ -192,5 +260,338 @@ describe('ConversationPanel', () => {
       await new Promise((r) => setTimeout(r, 0));
     });
     expect(container.querySelector('textarea')).toBeNull();
+  });
+});
+
+describe('ConversationPanel queue', () => {
+  it('shows pending queue and queues/withdraws via API', async () => {
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    expect(container.textContent).toContain('pending');
+    const buttons = [...container.querySelectorAll('button')];
+    await act(async () => {
+      buttons.find((b) => b.textContent === 'Withdraw')?.click();
+      await flush();
+    });
+    expect(vi.mocked(api.withdrawQueuedMessage)).toHaveBeenCalledWith(1, 2, 7);
+  });
+});
+describe('ConversationPanel queue submission', () => {
+  it('queues typed draft text with purpose and revision', async () => {
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'queued text');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(vi.mocked(api.enqueueMessage)).toHaveBeenCalledWith(
+      1,
+      2,
+      'queued text',
+      expect.stringContaining('queue-'),
+      'follow-up',
+      3,
+    );
+  });
+});
+describe('ConversationPanel queue/autosave race', () => {
+  it('cancels pending autosave on queue and discards a draft recreated with the queued body', async () => {
+    vi.mocked(api.discardDraft).mockResolvedValue({ discarded: true });
+    // Second fetchDraft (queue reconciliation) reports a draft holding the
+    // queued text, as if an in-flight save landed after enqueue.
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'saved',
+        revision: 3,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'queued text',
+        revision: 4,
+        updatedAt: '2026-01-01T00:00:01.000Z',
+      },
+    });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'queued text');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(vi.mocked(api.enqueueMessage)).toHaveBeenCalledWith(
+      1,
+      2,
+      'queued text',
+      expect.stringContaining('queue-'),
+      'follow-up',
+      3,
+    );
+    expect(vi.mocked(api.discardDraft)).toHaveBeenCalledWith(1, 2, 'follow-up');
+    // Wait past the autosave interval: the cancelled timer must not save
+    // an empty (or stale) draft after queuing.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(vi.mocked(api.saveDraft)).not.toHaveBeenCalledWith(
+      1,
+      2,
+      'follow-up',
+      '',
+      expect.anything(),
+    );
+    expect(textarea.value).toBe('');
+  });
+});
+describe('ConversationPanel queue failure paths', () => {
+  it('restores unsaved state when enqueue fails and tolerates reconcile failure', async () => {
+    vi.mocked(api.enqueueMessage).mockRejectedValueOnce(new Error('down'));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'keep me');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(textarea.value).toBe('keep me');
+    expect(container.textContent).toContain('Could not queue message.');
+    // Now enqueue succeeds but reconcile fetchDraft fails: queue still loads.
+    vi.mocked(api.fetchDraft).mockRejectedValueOnce(new Error('down'));
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(textarea.value).toBe('');
+  });
+});
+describe('ConversationPanel queue reconcile mismatch', () => {
+  it('preserves a newer draft whose body differs from the queued text', async () => {
+    vi.mocked(api.discardDraft).mockResolvedValue({ discarded: true });
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'saved',
+        revision: 3,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'newer typing',
+        revision: 4,
+        updatedAt: '2026-01-01T00:00:01.000Z',
+      },
+    });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'queued text');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(vi.mocked(api.discardDraft)).not.toHaveBeenCalled();
+  });
+});
+describe('ConversationPanel stale autosave', () => {
+  it('ignores an autosave that resolves after queue submission took ownership', async () => {
+    let resolveSave: (value: Awaited<ReturnType<typeof api.saveDraft>>) => void = () => undefined;
+    vi.mocked(api.saveDraft).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'in-flight');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(container.textContent).toContain('Saving');
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    await act(async () => {
+      resolveSave({
+        draft: {
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          purpose: 'follow-up',
+          body: 'in-flight',
+          revision: 4,
+          updatedAt: '2026-01-01T00:00:01.000Z',
+        },
+      });
+      await flush();
+    });
+    expect(textarea.value).toBe('');
+    expect(container.textContent).not.toContain('Saved');
+  });
+});
+describe('ConversationPanel typing while enqueue pending', () => {
+  it('preserves newer text typed while enqueue is pending', async () => {
+    let resolveEnqueue: (value: Awaited<ReturnType<typeof api.enqueueMessage>>) => void = () =>
+      undefined;
+    vi.mocked(api.enqueueMessage).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEnqueue = resolve;
+        }),
+    );
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'original',
+        revision: 3,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    const type = async (v: string): Promise<void> => {
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          window.HTMLTextAreaElement.prototype,
+          'value',
+        )!.set!;
+        setter.call(textarea, v);
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    await type('original');
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+    });
+    await type('newer typing');
+    await act(async () => {
+      resolveEnqueue({
+        message: {
+          id: 9,
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          seq: 1,
+          body: 'original',
+          deliveryKind: 'queued',
+          status: 'queued',
+          clientIntent: 'q',
+          draftPurpose: 'follow-up',
+          draftRevision: 3,
+          historyEntryId: null,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          claimedAt: null,
+          deliveredAt: null,
+        },
+      });
+      await flush();
+    });
+    expect(vi.mocked(api.enqueueMessage)).toHaveBeenCalledWith(
+      1,
+      2,
+      'original',
+      expect.stringContaining('queue-'),
+      'follow-up',
+      3,
+    );
+    expect(textarea.value).toBe('newer typing');
+    expect(vi.mocked(api.discardDraft)).not.toHaveBeenCalled();
   });
 });
