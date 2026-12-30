@@ -88,6 +88,8 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
   const perf = performance.now();
   const wall = (deps.now?.() ?? new Date()).getTime();
   let advanced = 0;
+  let firstTouch = true;
+  let storedPerf = 0;
   withWriteTransaction(app, () => {
     const row = app
       .statement<{ elapsed_ms: number; wall_ms: number; perf_ms: number }>(
@@ -96,6 +98,8 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       .get();
     const stored = row?.elapsed_ms ?? 0;
     const prev = sharedClockState.get(app);
+    firstTouch = !prev;
+    storedPerf = row?.perf_ms ?? 0;
     const perfEstimate = prev
       ? prev.elapsed + (perf - prev.perf)
       : row
@@ -109,8 +113,20 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       .run(advanced, wall, perf);
   });
   sharedClockState.set(app, { perf, elapsed: advanced });
-  clockVerified.add(app);
+  if (firstTouch && (!storedPerf || perf >= storedPerf)) {
+    clockVerified.add(app);
+  }
   return advanced;
+}
+function hasOpenClaims(app: AppDatabase, scopes: ScopeKeys): boolean {
+  void scopes;
+  return (
+    app
+      .statement<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain','paused')",
+      )
+      .get()!.n > 0
+  );
 }
 function resolveMono(app: AppDatabase, deps: CapacityDeps): number {
   return deps.elapsedMs ? deps.elapsedMs() : advanceSharedElapsedClock(app, deps);
@@ -673,7 +689,7 @@ export function admitCapacity(
           'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
         .get();
-      if (row && row.elapsed_ms > 0) {
+      if (row && row.elapsed_ms > 0 && hasOpenClaims(app, input)) {
         return { admitted: false, reason: 'paused' };
       }
     }
@@ -821,7 +837,7 @@ export function resumeCapacityInterval(
           'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
         .get();
-      if (row && row.elapsed_ms > 0) {
+      if (row && row.elapsed_ms > 0 && hasOpenClaims(app, scopes)) {
         return { resumed: false, reason: 'paused' };
       }
     }
