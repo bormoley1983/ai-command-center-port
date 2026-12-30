@@ -136,3 +136,18 @@ export const capacityElapsedOpenRebaseMigration: Migration = {
     `UPDATE app_meta SET value = '93' WHERE key = 'schema_version'`,
   ],
 };
+
+/** Open-only upgrades: rebase wall-marked open segments by the earliest open start when no closed history sets the offset, normalize active anchors/checkpoints to the rebased timeline, backfill segment-less intervals (uncertain rows never got a v86 segment), and anchor the clock at confirmed open checkpoints too. Additive only. */
+export const capacityElapsedOpenOnlyRebaseMigration: Migration = {
+  version: 94,
+  name: 'capacity_elapsed_open_only_rebase_s5',
+  sql: [
+    `UPDATE capacity_segments SET start_elapsed_ms = start_elapsed_ms - (SELECT COALESCE((SELECT start_ms - start_elapsed_ms FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms <> start_ms ORDER BY id LIMIT 1), (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NULL AND start_elapsed_ms = start_ms), 0)) WHERE end_ms IS NULL AND start_elapsed_ms = start_ms AND start_ms > 0 AND COALESCE((SELECT start_ms - start_elapsed_ms FROM capacity_segments WHERE end_ms IS NOT NULL AND start_elapsed_ms <> start_ms ORDER BY id LIMIT 1), (SELECT MIN(start_ms) FROM capacity_segments WHERE end_ms IS NULL AND start_elapsed_ms = start_ms), 0) > 0`,
+    `UPDATE capacity_intervals AS ci SET elapsed_total_ms = ci.checkpoint_at_ms - ci.started_at_ms, elapsed_anchor_mono_ms = (SELECT cs.start_elapsed_ms + (ci.checkpoint_at_ms - cs.start_ms) FROM capacity_segments cs WHERE cs.invocation_id = ci.invocation_id ORDER BY cs.id DESC LIMIT 1) WHERE ci.state = 'active' AND ci.elapsed_checkpoint_ms = ci.checkpoint_at_ms AND ci.checkpoint_at_ms >= ci.started_at_ms AND EXISTS (SELECT 1 FROM capacity_segments cs WHERE cs.invocation_id = ci.invocation_id)`,
+    `UPDATE capacity_intervals AS ci SET elapsed_checkpoint_ms = (SELECT cs.start_elapsed_ms + (ci.checkpoint_at_ms - cs.start_ms) FROM capacity_segments cs WHERE cs.invocation_id = ci.invocation_id ORDER BY cs.id DESC LIMIT 1) WHERE ci.elapsed_checkpoint_ms = ci.checkpoint_at_ms AND EXISTS (SELECT 1 FROM capacity_segments cs WHERE cs.invocation_id = ci.invocation_id)`,
+    `INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) SELECT invocation_id, started_at_ms, NULL, 0 FROM capacity_intervals WHERE checkpoint_at_ms >= started_at_ms AND NOT EXISTS (SELECT 1 FROM capacity_segments cs WHERE cs.invocation_id = capacity_intervals.invocation_id)`,
+    `UPDATE capacity_intervals SET elapsed_checkpoint_ms = checkpoint_at_ms - started_at_ms, elapsed_anchor_mono_ms = NULL WHERE state = 'uncertain' AND elapsed_checkpoint_ms = checkpoint_at_ms AND checkpoint_at_ms >= started_at_ms`,
+    `UPDATE capacity_elapsed_clock SET elapsed_ms = (SELECT COALESCE(MAX(elapsed_checkpoint_ms), 0) FROM capacity_intervals WHERE elapsed_checkpoint_ms IS NOT NULL), perf_ms = 0, wall_ms = 0 WHERE (SELECT COALESCE(MAX(elapsed_checkpoint_ms), 0) FROM capacity_intervals WHERE elapsed_checkpoint_ms IS NOT NULL) > elapsed_ms`,
+    `UPDATE app_meta SET value = '94' WHERE key = 'schema_version'`,
+  ],
+};

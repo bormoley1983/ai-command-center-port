@@ -1053,7 +1053,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('93');
+    ).toBe('94');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,
@@ -1178,5 +1178,101 @@ describe('M2 S5 capacity', () => {
         { now: () => new Date(13_500), elapsedMs: () => 3_400 },
       ),
     ).toMatchObject({ admitted: false, reason: 'runtime_limit' });
+  });
+
+  it('open-only v87 upgrade anchors production checkpoint and pause at confirmed checkpoint, not wall time', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('oo-d', 's', 'admit', 'k-oo-d', 'project:oo', 'active', 10000, NULL, 12500, 424242, 2500, 2500, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    app
+      .statement('INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)')
+      .run('oo-d', 10_000, null);
+    runMigrations(app, allMigrations);
+    expect(
+      app
+        .statement<{ elapsed_ms: number }>(
+          'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.elapsed_ms,
+    ).toBeGreaterThanOrEqual(2_500);
+    expect(unionRuntimeMs(app, 'project', 'project:oo', 20_000, () => 2_500)).toEqual({
+      unionMs: 2_500,
+      aggregateMs: 2_500,
+    });
+    expect(checkpointCapacityInterval(app, 'oo-d', { now: () => new Date(12_600) })).toMatchObject({
+      checkpointed: true,
+      paused: false,
+    });
+    pauseCapacityInterval(app, 'oo-d', { now: () => new Date(12_700) });
+    const seg = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'oo-d'",
+      )
+      .get()!;
+    expect(seg.end_elapsed_ms).toBeGreaterThanOrEqual(2_500);
+    expect(seg.end_elapsed_ms).toBeLessThan(3_000);
+  });
+
+  it('v85 upgrade backfills a segment-less uncertain claim and preserves its confirmed portion', () => {
+    const v85 = allMigrations.filter((m) => m.version <= 85);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v85);
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, created_at) VALUES ('un-a', 's', 'admit', 'k-un-a', 'project:un', 'uncertain', 10000, NULL, 10400, 424242, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    runMigrations(app, allMigrations);
+    expect(
+      app
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'un-a'",
+        )
+        .get()!.state,
+    ).toBe('uncertain');
+    expect(
+      app
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM capacity_segments WHERE invocation_id = 'un-a'",
+        )
+        .get()!.n,
+    ).toBe(1);
+    expect(unionRuntimeMs(app, 'project', 'project:un', 20_000)).toEqual({
+      unionMs: 400,
+      aggregateMs: 400,
+    });
+  });
+
+  it('legacy small perf stamp is re-anchored at stored elapsed, not interpreted as an epoch', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('lg-a', 's', 'admit', 'k-lg-a', 'project:lg', 'active', 10000, NULL, 10000, 1, 0, 100, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) VALUES (?, ?, NULL, 0)',
+      )
+      .run('lg-a', 10_000);
+    app
+      .statement(
+        'UPDATE capacity_elapsed_clock SET elapsed_ms = 100, perf_ms = 100, wall_ms = 10000 WHERE id = 1',
+      )
+      .run();
+    const u = unionRuntimeMs(app, 'project', 'project:lg', 10_300);
+    expect(u.unionMs).toBeLessThan(1_000);
+    expect(u.unionMs).toBeGreaterThanOrEqual(100);
+    expect(
+      app
+        .statement<{ perf_ms: number }>('SELECT perf_ms FROM capacity_elapsed_clock WHERE id = 1')
+        .get()!.perf_ms,
+    ).toBeGreaterThanOrEqual(1e11);
   });
 });
