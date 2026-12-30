@@ -106,8 +106,8 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     // advance thereafter only by its own monotonic delta.
     const perfEstimate = prev
       ? prev.elapsed + (perf - prev.perf)
-      : row && row.perf_ms >= 1e11 && comparable - row.perf_ms <= 5_000
-        ? stored + Math.max(0, comparable - row.perf_ms)
+      : row && row.perf_ms >= 1e11
+        ? stored + Math.min(5_000, Math.max(0, comparable - row.perf_ms))
         : stored;
     advanced = Math.max(stored, perfEstimate);
     app

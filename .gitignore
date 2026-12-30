@@ -16,3 +16,4 @@ data/*.sqlite-wal
 /workflows/
 docs/dev/done/
 .env.container
+coverage2/
