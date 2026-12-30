@@ -1,4 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -7,6 +9,7 @@ import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   admitCapacity,
+  getCapacityStatus,
   recordCapacityWait,
   reconcileCapacityOnRestart,
 } from '../../src/server/operations/capacity.js';
@@ -81,5 +84,33 @@ describe('capacity across independent file-backed connections', () => {
     expect(waits.n).toBe(1);
     h2.close();
     h3.close();
+  });
+
+  it('three concurrent processes contend for two slots; exactly two admitted', async () => {
+    const worker = fileURLToPath(new URL('./capacity-worker.ts', import.meta.url));
+    const runs = ['w1', 'w2', 'w3'].map(
+      (inv) =>
+        new Promise<{ inv: string; result: unknown }>((resolve, reject) => {
+          const out = join(dir, `${inv}.json`);
+          const child = spawn(process.execPath, ['--import', 'tsx', worker, path, inv, out], {
+            cwd: process.cwd(),
+            stdio: 'ignore',
+          });
+          child.on('exit', (code) => {
+            if (code !== 0) {
+              return reject(new Error(`worker ${inv} exited ${code}`));
+            }
+            resolve({ inv, result: JSON.parse(readFileSync(out, 'utf8')) as unknown });
+          });
+          child.on('error', reject);
+        }),
+    );
+    const results = await Promise.all(runs);
+    expect(
+      results.filter((r) => (r.result as { admitted?: boolean }).admitted === true),
+    ).toHaveLength(2);
+    const db = openDatabase({ path });
+    expect(getCapacityStatus(db, { projectKey: 'project:conc' }).remaining.concurrency).toBe(0);
+    db.close();
   });
 });

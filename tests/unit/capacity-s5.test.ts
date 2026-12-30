@@ -733,4 +733,89 @@ describe('M2 S5 capacity', () => {
       ),
     ).toBeGreaterThan(0);
   });
+  it('monotonic floors, capability-bound replay, merged pause requirements, projectKey guard', () => {
+    setCapacityLimit(app, { scopeType: 'project', scopeKey: 'project:9', concurrency: 5 }, at(0));
+    admitCapacity(
+      app,
+      { projectKey: 'project:9', schedulerId: 's', invocationId: 'mono', idempotencyKey: 'k-mono' },
+      at(10_000),
+    );
+    pauseCapacityInterval(app, 'mono', at(4_000));
+    expect(unionRuntimeMs(app, 'project', 'project:9', 20_000).unionMs).toBe(0);
+    closeCapacityInterval(app, 'mono', at(1_000));
+    expect(unionRuntimeMs(app, 'project', 'project:9', 20_000).unionMs).toBe(0);
+    expect(() =>
+      admitCapacity(
+        app,
+        {
+          projectKey: 'project:9',
+          schedulerId: 's',
+          invocationId: 'mono',
+          idempotencyKey: 'k-mono',
+          requiredCapabilities: ['extra'],
+        },
+        at(20_000),
+      ),
+    ).toThrow(CapacityError);
+    expect(() =>
+      admitCapacity(
+        app,
+        {
+          schedulerId: 's',
+          invocationId: 'npk',
+          idempotencyKey: 'k-npk',
+          requiredCapabilities: ['capX'],
+        },
+        at(0),
+      ),
+    ).toThrow(CapacityError);
+    // two evidence failures merge into one pause requiring both capabilities
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:9', capability: 'capA', status: 'unsupported', evidenceRef: 'e1' },
+      at(0),
+    );
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:9', capability: 'capB', status: 'unsupported', evidenceRef: 'e2' },
+      at(0),
+    );
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:9',
+        schedulerId: 's',
+        invocationId: 'm1',
+        idempotencyKey: 'k-m1',
+        requiredCapabilities: ['capA'],
+      },
+      at(0),
+    );
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:9',
+        schedulerId: 's',
+        invocationId: 'm2',
+        idempotencyKey: 'k-m2',
+        requiredCapabilities: ['capB'],
+      },
+      at(1),
+    );
+    const st = getCapacityStatus(app, { projectKey: 'project:9' }, at(2));
+    expect(st.pauses).toHaveLength(1);
+    expect(st.binding.concurrency).toEqual({ type: 'project', key: 'project:9' });
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:9', capability: 'capA', status: 'supported', evidenceRef: 'e3' },
+      at(3),
+    );
+    expect(() => clearCapacityPause(app, st.pauses[0]!.id, at(4))).toThrow(CapacityError);
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:9', capability: 'capB', status: 'supported', evidenceRef: 'e4' },
+      at(5),
+    );
+    expect(clearCapacityPause(app, st.pauses[0]!.id, at(6)).state).toBe('cleared');
+  });
 });
