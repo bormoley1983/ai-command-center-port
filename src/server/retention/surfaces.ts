@@ -61,6 +61,27 @@ export interface SurfaceDeps {
 function count(db: AppDatabase, sql: string, params: Array<number | string> = []): number {
   return (db.statement(sql).get(...params) as { count: number } | undefined)?.count ?? 0;
 }
+function serializeRow(row: Record<string, unknown>): string {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = v instanceof Uint8Array ? { __blob_b64: Buffer.from(v).toString('base64') } : v;
+  }
+  return JSON.stringify(out);
+}
+function reviveRow(payload: string): Record<string, unknown> {
+  const parsed = JSON.parse(payload) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(parsed)) {
+    if (
+      v &&
+      typeof v === 'object' &&
+      '__blob_b64' in v &&
+      typeof (v as { __blob_b64: unknown }).__blob_b64 === 'string'
+    ) {
+      parsed[k] = Buffer.from((v as { __blob_b64: string }).__blob_b64, 'base64');
+    }
+  }
+  return parsed;
+}
 function canonical(value: unknown): string {
   if (Array.isArray(value)) {
     return JSON.stringify(value.map(canonical));
@@ -105,8 +126,8 @@ function scopeOf(
     ),
     attachment_links: count(
       db,
-      "SELECT COUNT(*) count FROM attachment_links WHERE attachment_id IN (SELECT id FROM attachments WHERE project_id = ? AND state IN ('staged','removed'))",
-      [projectId],
+      "SELECT COUNT(*) count FROM attachment_links WHERE attachment_id IN (SELECT id FROM attachments WHERE project_id = ? AND state IN ('staged','removed')) OR message_id IN (SELECT id FROM conversation_queued_messages WHERE project_id = ? AND status IN ('delivered','withdrawn','failed'))",
+      [projectId, projectId],
     ),
   };
   if (includeDrafts) {
@@ -130,10 +151,11 @@ function scopeOf(
       category: 'attached_attachments',
       count: count(
         db,
-        "SELECT COUNT(*) count FROM attachments WHERE project_id = ? AND state = 'attached'",
+        "SELECT COUNT(*) count FROM attachments WHERE project_id = ? AND state = 'attached' AND EXISTS (SELECT 1 FROM attachment_links l JOIN conversation_queued_messages m ON m.id = l.message_id WHERE l.attachment_id = attachments.id AND m.status IN ('queued','claimed','uncertain'))",
         [projectId],
       ),
-      reason: 'attached attachments survive while linked to a retained message',
+      reason:
+        'attached attachments survive while linked to a retained (live) message; links to eligible messages are detached with their message',
     },
   ];
   if (!includeDrafts) {
@@ -256,14 +278,27 @@ export function placeRetentionHold(
     return { id: Number(r.lastInsertRowid), projectId, surface };
   });
 }
-export function releaseRetentionHold(db: AppDatabase, holdId: number, deps: SurfaceDeps): void {
-  withWriteTransaction(db, () => {
+export function releaseRetentionHold(
+  db: AppDatabase,
+  projectId: number,
+  holdId: number,
+  deps: SurfaceDeps,
+): { holdId: number; projectId: number; releasedAt: string } {
+  return withWriteTransaction(db, () => {
+    assertProject(db, projectId);
+    const releasedAt = (deps.now?.() ?? new Date()).toISOString();
     const r = db
-      .statement('UPDATE retention_holds SET released_at = ? WHERE id = ? AND released_at IS NULL')
-      .run((deps.now?.() ?? new Date()).toISOString(), holdId);
+      .statement(
+        'UPDATE retention_holds SET released_at = ? WHERE project_id = ? AND id = ? AND released_at IS NULL',
+      )
+      .run(releasedAt, projectId, holdId);
     if (r.changes === 0) {
-      throw new BoardError(404, `Retention hold not found or already released: ${holdId}`);
+      throw new BoardError(
+        404,
+        `Retention hold not found in project ${projectId} or already released: ${holdId}`,
+      );
     }
+    return { holdId, projectId, releasedAt };
   });
 }
 
@@ -285,7 +320,7 @@ function tombstoneAndDelete(
   for (const row of rows) {
     db.statement(
       'INSERT INTO retention_tombstones (batch_id, project_id, surface, row_id, payload, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(batchId, projectId, surface, row.id, JSON.stringify(row), actor, nowIso);
+    ).run(batchId, projectId, surface, row.id, serializeRow(row), actor, nowIso);
   }
   db.statement(deleteSql).run(...params);
   return rows.length;
@@ -309,13 +344,25 @@ export function removeRetentionSurfaces(
     const batchId = randomUUID();
     const nowIso = now.toISOString();
     const removed: Record<string, number> = {};
-    removed.attachment_links = Number(
-      db
-        .statement(
-          "DELETE FROM attachment_links WHERE attachment_id IN (SELECT id FROM attachments WHERE project_id = ? AND state IN ('staged','removed'))",
-        )
-        .run(projectId).changes,
-    );
+    // Detach derived index rows first: links to eligible queued messages
+    // (attachment_links.message_id has no ON DELETE CASCADE) and links
+    // of staged/removed attachments. Attached bytes survive; only the
+    // link to the removed message is dropped.
+    removed.attachment_links =
+      Number(
+        db
+          .statement(
+            "DELETE FROM attachment_links WHERE message_id IN (SELECT id FROM conversation_queued_messages WHERE project_id = ? AND status IN ('delivered','withdrawn','failed'))",
+          )
+          .run(projectId).changes,
+      ) +
+      Number(
+        db
+          .statement(
+            "DELETE FROM attachment_links WHERE attachment_id IN (SELECT id FROM attachments WHERE project_id = ? AND state IN ('staged','removed'))",
+          )
+          .run(projectId).changes,
+      );
     const atts = db
       .statement("SELECT * FROM attachments WHERE project_id = ? AND state IN ('staged','removed')")
       .all(projectId) as Row[];
@@ -368,7 +415,7 @@ export function removeRetentionSurfaces(
       for (const d of drafts) {
         db.statement(
           'INSERT INTO retention_tombstones (batch_id, project_id, surface, row_id, payload, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        ).run(batchId, projectId, 'conversation_drafts', 0, JSON.stringify(d), deps.actor, nowIso);
+        ).run(batchId, projectId, 'conversation_drafts', 0, serializeRow(d), deps.actor, nowIso);
       }
       removed.conversation_drafts = Number(
         db.statement('DELETE FROM conversation_drafts WHERE project_id = ?').run(projectId).changes,
@@ -404,6 +451,7 @@ export function recoverRetentionSurfaces(
         `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
       ).run(...cols.map((c) => row[c] as never));
     };
+    const recoveredIds: number[] = [];
     for (const surface of [
       'attachments',
       'conversation_queued_messages',
@@ -413,20 +461,22 @@ export function recoverRetentionSurfaces(
       let n = 0;
       for (const r of rows.filter((x) => x.surface === surface)) {
         try {
-          insertRow(surface, JSON.parse(r.payload) as Record<string, unknown>);
+          insertRow(surface, reviveRow(r.payload));
+          recoveredIds.push(r.id);
           n += 1;
         } catch {
-          /* duplicate/conflict: skip, batch remains partially recoverable */
+          /* duplicate/conflict: keep this tombstone for a later recovery attempt */
         }
       }
       if (n) {
         restored[surface] = n;
       }
     }
-    db.statement('DELETE FROM retention_tombstones WHERE project_id = ? AND batch_id = ?').run(
-      projectId,
-      batchId,
-    );
+    if (recoveredIds.length > 0) {
+      db.statement(
+        `DELETE FROM retention_tombstones WHERE id IN (${recoveredIds.map(() => '?').join(', ')})`,
+      ).run(...recoveredIds);
+    }
     return { projectId, batchId, restored };
   });
 }

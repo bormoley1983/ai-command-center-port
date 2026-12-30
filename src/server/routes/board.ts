@@ -358,15 +358,17 @@ export async function boardRoutes(
   const surfaceMutation: (
     path: string,
     resourceType: string,
+    schema: Record<string, unknown>,
     apply: (request: FastifyRequest, id: number) => unknown,
   ) => void = (
     path: string,
     resourceType: string,
+    schema: Record<string, unknown>,
     apply: (request: FastifyRequest, id: number) => unknown,
   ) =>
     server.post<{ Body: Record<string, unknown>; Params: { id: string } }>(
       path,
-      { preHandler: guard },
+      { preHandler: guard, schema: schema as never },
       async (request, reply: FastifyReply) => {
         assertCsrf(request);
         const id = parseIdParam(request.params.id);
@@ -386,6 +388,14 @@ export async function boardRoutes(
   surfaceMutation(
     '/api/v1/projects/:id/retention/surfaces/hold',
     'project.retention.surface.hold',
+    {
+      body: {
+        type: 'object' as const,
+        required: ['surface'] as const,
+        additionalProperties: false,
+        properties: { surface: { type: 'string', minLength: 1, maxLength: 64 } },
+      },
+    },
     (req, id) =>
       placeRetentionHold(db, id, String((req.body as Record<string, unknown>).surface), {
         actor: actorFor(req),
@@ -395,6 +405,17 @@ export async function boardRoutes(
   surfaceMutation(
     '/api/v1/projects/:id/retention/surfaces/remove',
     'project.retention.surface.remove',
+    {
+      body: {
+        type: 'object' as const,
+        required: ['token'] as const,
+        additionalProperties: false,
+        properties: {
+          token: { type: 'string', minLength: 1, maxLength: 256 },
+          includePrivateDrafts: { type: 'boolean' },
+        },
+      },
+    },
     (req, id) =>
       removeRetentionSurfaces(db, id, String((req.body as Record<string, unknown>).token), {
         actor: actorFor(req),
@@ -405,6 +426,14 @@ export async function boardRoutes(
   surfaceMutation(
     '/api/v1/projects/:id/retention/surfaces/recover',
     'project.retention.surface.recover',
+    {
+      body: {
+        type: 'object' as const,
+        required: ['batchId'] as const,
+        additionalProperties: false,
+        properties: { batchId: { type: 'string', minLength: 1, maxLength: 128 } },
+      },
+    },
     (req, id) =>
       recoverRetentionSurfaces(db, id, String((req.body as Record<string, unknown>).batchId), {
         actor: actorFor(req),
@@ -414,6 +443,14 @@ export async function boardRoutes(
   surfaceMutation(
     '/api/v1/projects/:id/retention/surfaces/cleanup',
     'project.retention.surface.cleanup',
+    {
+      body: {
+        type: 'object' as const,
+        required: ['permanent'] as const,
+        additionalProperties: false,
+        properties: { permanent: { type: 'boolean' } },
+      },
+    },
     (req, id) =>
       purgeRetentionTombstones(db, id, {
         actor: actorFor(req),
@@ -421,14 +458,22 @@ export async function boardRoutes(
         permanent: (req.body as Record<string, unknown>).permanent === true,
       }),
   );
-  server.post<{ Body: { holdId: number }; Params: { id: string } }>(
+  surfaceMutation(
     '/api/v1/projects/:id/retention/surfaces/hold-release',
-    { preHandler: guard },
-    async (request, reply: FastifyReply) => {
-      assertCsrf(request);
-      releaseRetentionHold(db, request.body.holdId, { actor: actorFor(request), now: opts.now });
-      return reply.code(200).send({ released: request.body.holdId });
+    'project.retention.surface.hold-release',
+    {
+      body: {
+        type: 'object' as const,
+        required: ['holdId'] as const,
+        additionalProperties: false,
+        properties: { holdId: { type: 'integer', minimum: 1 } },
+      },
     },
+    (req, id) =>
+      releaseRetentionHold(db, id, Number((req.body as Record<string, unknown>).holdId), {
+        actor: actorFor(req),
+        now: opts.now,
+      }),
   );
 
   // --- PUT /api/v1/projects/:id/retention (F5-5 slice 2) -----------------

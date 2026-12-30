@@ -135,7 +135,7 @@ describe('R2 retention surfaces', () => {
     expect(() =>
       removeRetentionSurfaces(app, pid, preview.token, { actor: 'test', now: NOW }),
     ).toThrow(/hold/i);
-    releaseRetentionHold(app, hold.id, { actor: 'test', now: NOW });
+    releaseRetentionHold(app, pid, hold.id, { actor: 'test', now: NOW });
     const preview2 = previewRetentionSurfaces(app, pid, NOW);
     expect(preview2.held).toEqual([]);
     // tamper: insert another entry -> token stale
@@ -158,8 +158,8 @@ describe('R2 retention surfaces', () => {
       /Invalid/,
     );
     const hold = placeRetentionHold(app, pid, 'attachments', { actor: 'test', now: NOW });
-    releaseRetentionHold(app, hold.id, { actor: 'test', now: NOW });
-    expect(() => releaseRetentionHold(app, hold.id, { actor: 'test', now: NOW })).toThrow(
+    releaseRetentionHold(app, pid, hold.id, { actor: 'test', now: NOW });
+    expect(() => releaseRetentionHold(app, pid, hold.id, { actor: 'test', now: NOW })).toThrow(
       /404|not found/i,
     );
     expect(() =>
@@ -187,6 +187,64 @@ describe('R2 retention surfaces', () => {
     expect(() =>
       removeRetentionSurfaces(app, pid, futurePreview.token, { actor: 'test', now: NOW }),
     ).toThrow(/future/i);
+  });
+
+  it('recovers attachment bytes byte-for-byte (BLOB round-trip)', () => {
+    const pid = newProject();
+    const card = newCard(pid);
+    seed(pid, card);
+    const preview = previewRetentionSurfaces(app, pid, NOW);
+    const result = removeRetentionSurfaces(app, pid, preview.token, { actor: 'test', now: NOW });
+    expect(result.removed.attachments).toBe(1);
+    const recovered = recoverRetentionSurfaces(app, pid, result.batchId, {
+      actor: 'test',
+      now: NOW,
+    });
+    expect(recovered.restored.attachments).toBe(1);
+    const row = app.statement('SELECT bytes FROM attachments WHERE sha256 = ?').get('abc') as {
+      bytes: Buffer;
+    };
+    expect(Buffer.from(row.bytes).toString()).toBe('data');
+  });
+
+  it('removing a delivered message detaches its attached attachment link instead of failing on FK', () => {
+    const pid = newProject();
+    const card = newCard(pid);
+    seed(pid, card);
+    const qid = Number(
+      (
+        app
+          .statement("SELECT id FROM conversation_queued_messages WHERE status = 'delivered'")
+          .get() as { id: number }
+      ).id,
+    );
+    const attId = Number(
+      (app.statement("SELECT id FROM attachments WHERE sha256 = 'def'").get() as { id: number }).id,
+    );
+    app
+      .statement(
+        'INSERT INTO attachment_links (attachment_id, message_id, attached_at) VALUES (?, ?, ?)',
+      )
+      .run(attId, qid, NOW_ISO);
+    const preview = previewRetentionSurfaces(app, pid, NOW);
+    expect(preview.affected.attachment_links).toBe(1);
+    const result = removeRetentionSurfaces(app, pid, preview.token, { actor: 'test', now: NOW });
+    expect(result.removed.attachment_links).toBe(1);
+    expect(app.statement('SELECT COUNT(*) c FROM attachment_links').get()).toEqual({ c: 0 });
+    // attached bytes survive; only the link to the removed message was dropped
+    expect(app.statement("SELECT COUNT(*) c FROM attachments WHERE sha256 = 'def'").get()).toEqual({
+      c: 1,
+    });
+  });
+
+  it('hold release is scoped to the owning project', () => {
+    const pid = newProject();
+    const other = newProject();
+    const hold = placeRetentionHold(app, pid, 'attachments', { actor: 'test', now: NOW });
+    expect(() => releaseRetentionHold(app, other, hold.id, { actor: 'test', now: NOW })).toThrow();
+    expect(previewRetentionSurfaces(app, pid, NOW).held).toContain('attachments');
+    releaseRetentionHold(app, pid, hold.id, { actor: 'test', now: NOW });
+    expect(previewRetentionSurfaces(app, pid, NOW).held).toEqual([]);
   });
 
   it('includePrivateDrafts removes drafts separately from archive scope', () => {
