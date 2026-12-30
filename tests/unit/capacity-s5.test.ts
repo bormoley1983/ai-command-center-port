@@ -27,7 +27,7 @@ beforeEach(() => {
 });
 afterEach(() => app.close());
 
-const at = (ms: number) => ({ now: () => new Date(ms) });
+const at = (ms: number) => ({ now: () => new Date(ms), elapsedMs: () => ms });
 const scope = {
   projectKey: 'project:1',
   taskKey: 'task:1',
@@ -634,7 +634,7 @@ describe('M2 S5 capacity', () => {
     admitCapacity(
       app,
       { projectKey: 'project:7', schedulerId: 's', invocationId: 'np', idempotencyKey: 'k-np' },
-      { now: () => new Date(0), pid: 5 },
+      { now: () => new Date(0), pid: 5, elapsedMs: () => 0 },
     );
     expect(checkpointCapacityInterval(app, 'np', at(100))).toEqual({
       checkpointed: true,
@@ -861,5 +861,27 @@ describe('M2 S5 capacity', () => {
     const st = getCapacityStatus(app, { projectKey: 'project:11', taskKey: 'task:11' }, at(1));
     expect(st.remaining.concurrency).toBe(0);
     expect(st.binding.concurrency).toEqual({ type: 'task', key: 'task:11' });
+  });
+  it('forward wall jump while active does not inflate elapsed usage', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:12', runtimeMs: 2_000 },
+      at(0),
+    );
+    let wall = 10_000;
+    let mono = 0;
+    const deps = () => ({ now: () => new Date(wall), elapsedMs: () => mono });
+    admitCapacity(
+      app,
+      { projectKey: 'project:12', schedulerId: 's', invocationId: 'fj', idempotencyKey: 'k-fj' },
+      deps(),
+    );
+    wall = 70_000;
+    mono = 100;
+    expect(checkpointCapacityInterval(app, 'fj', deps())).toMatchObject({ paused: false });
+    pauseCapacityInterval(app, 'fj', deps());
+    expect(unionRuntimeMs(app, 'project', 'project:12', 99_999).unionMs).toBe(100);
+    closeCapacityInterval(app, 'fj', deps());
+    expect(unionRuntimeMs(app, 'project', 'project:12', 99_999).unionMs).toBe(100);
   });
 });

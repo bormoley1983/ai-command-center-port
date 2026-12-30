@@ -12,6 +12,7 @@ import {
   checkpointCapacityInterval,
   getCapacityStatus,
   recordCapacityWait,
+  unionRuntimeMs,
   reconcileCapacityOnRestart,
 } from '../../src/server/operations/capacity.js';
 
@@ -22,7 +23,7 @@ beforeEach(() => {
   path = join(dir, 'app.db');
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
-const at = (ms: number) => ({ now: () => new Date(ms) });
+const at = (ms: number) => ({ now: () => new Date(ms), elapsedMs: () => ms });
 const scope = {
   projectKey: 'project:1',
   taskKey: 'task:1',
@@ -131,6 +132,38 @@ describe('capacity across independent file-backed connections', () => {
     expect(
       checkpointCapacityInterval(h2, 'el', { now: () => new Date(4_000), elapsedMs: () => 2_500 }),
     ).toMatchObject({ paused: true });
+    h2.close();
+  });
+  it('rollback checkpoint retains elapsed usage through reopen and reconciliation', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      "INSERT INTO capacity_policies (scope_type, scope_key, concurrency_limit, runtime_limit_ms, version, updated_at) VALUES ('project', 'project:rb', NULL, 5000, 1, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    admitCapacity(
+      h1,
+      { projectKey: 'project:rb', schedulerId: 's', invocationId: 'rb', idempotencyKey: 'k-rb' },
+      { now: () => new Date(10_000), pid: 424242, elapsedMs: () => 0 },
+    );
+    expect(
+      checkpointCapacityInterval(h1, 'rb', { now: () => new Date(4_000), elapsedMs: () => 2_500 }),
+    ).toMatchObject({ paused: false });
+    h1.close();
+    const h2 = openDatabase({ path });
+    const rec = reconcileCapacityOnRestart(h2, {
+      now: () => new Date(99_999),
+      isProcessAlive: () => false,
+    });
+    expect(rec.uncertain).toBe(1);
+    expect(unionRuntimeMs(h2, 'project', 'project:rb', 99_999)).toEqual({
+      unionMs: 2_500,
+      aggregateMs: 2_500,
+    });
+    expect(
+      getCapacityStatus(h2, { projectKey: 'project:rb' }).pauses.some(
+        (pp) => pp.reason === 'uncertain_ownership',
+      ),
+    ).toBe(true);
     h2.close();
   });
 });
