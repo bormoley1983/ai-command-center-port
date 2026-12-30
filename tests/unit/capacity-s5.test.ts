@@ -1041,14 +1041,19 @@ describe('M2 S5 capacity', () => {
     insertInterval('up-a', 'closed', 10_000, 11_000, 11_000);
     insertInterval('up-b', 'closed', 12_000, 13_000, 13_000);
     insertInterval('up-c', 'closed', 10_500, 11_500, 11_500);
-    insertInterval('up-d', 'active', 20_000, null, 20_000);
+    insertInterval('up-d', 'active', 10_000, null, 12_500);
+    app
+      .statement(
+        "UPDATE capacity_intervals SET elapsed_total_ms = 2500, elapsed_anchor_mono_ms = 2500 WHERE invocation_id = 'up-d'",
+      )
+      .run();
     insertInterval('up-e', 'uncertain', 30_000, null, 30_400);
     runMigrations(app, allMigrations);
     expect(
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('90');
+    ).toBe('91');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 2_900,
       aggregateMs: 3_400,

@@ -98,10 +98,10 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     const perfEstimate = prev
       ? prev.elapsed + (perf - prev.perf)
       : stored + Math.max(0, perf - (row?.perf_ms ?? perf));
-    advanced = perfEstimate;
+    advanced = Math.max(stored, perfEstimate);
     app
       .statement(
-        'UPDATE capacity_elapsed_clock SET elapsed_ms = MAX(elapsed_ms, ?), wall_ms = ?, perf_ms = ? WHERE id = 1',
+        'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ? WHERE id = 1',
       )
       .run(advanced, wall, perf);
   });

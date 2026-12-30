@@ -92,6 +92,7 @@ import {
   capacityElapsedTimelineMigration,
   capacityElapsedCoordinateRepairMigration,
   capacityElapsedClockStampMigration,
+  capacityElapsedEndRepairCorrectionMigration,
   capacityMigration,
   capacitySegmentsMigration,
 } from './migrations-capacity.js';
@@ -195,4 +196,5 @@ export const allMigrations: readonly Migration[] = [
   capacityElapsedTimelineMigration,
   capacityElapsedCoordinateRepairMigration,
   capacityElapsedClockStampMigration,
+  capacityElapsedEndRepairCorrectionMigration,
 ];

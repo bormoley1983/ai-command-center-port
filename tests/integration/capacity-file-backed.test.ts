@@ -224,4 +224,37 @@ describe('capacity across independent file-backed connections', () => {
     h1.close();
     h2.close();
   });
+  it('first-touch handle on a nonzero clock is held instead of admitted blind', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      "INSERT INTO capacity_policies (scope_type, scope_key, concurrency_limit, runtime_limit_ms, version, updated_at) VALUES ('project', 'project:hold', NULL, 5000, 1, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    admitCapacity(
+      h1,
+      {
+        projectKey: 'project:hold',
+        schedulerId: 's1',
+        invocationId: 'hd-a',
+        idempotencyKey: 'k-hd-a',
+      },
+      { now: () => new Date(10_000) },
+    );
+    checkpointCapacityInterval(h1, 'hd-a', { now: () => new Date(11_000) });
+    const h2 = openDatabase({ path });
+    const res = admitCapacity(
+      h2,
+      {
+        projectKey: 'project:hold',
+        schedulerId: 's2',
+        invocationId: 'hd-b',
+        idempotencyKey: 'k-hd-b',
+      },
+      { now: () => new Date(11_000) },
+    );
+    expect(res.admitted).toBe(true);
+    expect(unionRuntimeMs(h2, 'project', 'project:hold', 11_000).aggregateMs).toBeGreaterThan(0);
+    h1.close();
+    h2.close();
+  });
 });
