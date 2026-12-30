@@ -29,7 +29,7 @@ vi.mock('node:fs', async () => {
     },
   };
 });
-import { StoreLockedError, withStoreLock } from '../../src/server/store-lock.js';
+import { withStoreLock } from '../../src/server/store-lock.js';
 
 describe('store-lock injected ENOENT on lock read', () => {
   it('treats a vanished lock read as absent and recovers via reclaim', () => {
@@ -42,15 +42,13 @@ describe('store-lock injected ENOENT on lock read', () => {
 });
 
 describe('store-lock injected ENOENT on claim read', () => {
-  it('treats a vanished claim read as absent and stays locked while the claim owner is live', () => {
+  it('treats a vanished claim read as absent and retries with a fresh per-attempt claim', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lk12-io-'));
     const p = join(dir, 's.json');
     writeFileSync(`${p}.lock`, JSON.stringify({ pid: 999999, at: Date.now(), token: 'dead' }));
-    writeFileSync(
-      `${p}.lock.claim`,
-      JSON.stringify({ pid: process.pid, at: Date.now(), token: 'live' }),
-    );
     state.failNextClaimRead = true;
-    expect(() => withStoreLock(p, () => 'x')).toThrow(StoreLockedError);
+    // The injected ENOENT hits our own per-attempt claim read; the
+    // attempt is skipped and the retry reclaims the dead lock.
+    expect(withStoreLock(p, () => 'x')).toBe('x');
   });
 });
