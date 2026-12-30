@@ -121,11 +121,19 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     } else {
       advanced = stored;
     }
-    app
-      .statement(
-        'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
-      )
-      .run(advanced, perf, comparable, gap);
+    if (prev) {
+      app
+        .statement(
+          'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ? WHERE id = 1',
+        )
+        .run(advanced, perf, comparable);
+    } else {
+      app
+        .statement(
+          'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+        )
+        .run(advanced, perf, comparable, gap);
+    }
   });
   sharedClockState.set(app, { perf, elapsed: advanced });
   return advanced;
@@ -143,16 +151,22 @@ export function reconcileUnverifiedGap(app: AppDatabase): number {
     const prev = sharedClockState.get(app);
     const gap = row?.unverified_gap_ms ?? 0;
     const base = row?.elapsed_ms ?? 0;
-    reconciled = gap > 0 && prev ? base + gap + Math.max(0, perf - prev.perf) : base;
-    if (gap > 0) {
+    if (gap > 0 && prev) {
+      reconciled = base + gap + Math.max(0, perf - prev.perf);
       app
         .statement(
           'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, unverified_gap_ms = 0 WHERE id = 1',
         )
         .run(reconciled);
+      sharedClockState.set(app, { perf, elapsed: reconciled });
+    } else if (gap > 0) {
+      // Fresh handle with no prior sample: keep the hold; resolveMono will
+      // prime prev from the persisted stamp and a later owner write reconciles.
+      reconciled = base;
+    } else {
+      reconciled = base;
     }
   });
-  sharedClockState.set(app, { perf, elapsed: reconciled });
   return reconciled;
 }
 function hasOpenClaims(
@@ -219,8 +233,57 @@ function openSegmentEndElapsed(
   if (!seg || anchor === undefined || anchor === null) {
     return null;
   }
+  const base = seg.base_elapsed_total_ms ?? 0;
+  const confirmedEnd = seg.start_elapsed_ms + Math.max(0, row!.elapsed_total_ms - base);
+  if (anchor > confirmedEnd) {
+    return anchor + Math.max(0, mono - anchor);
+  }
   const lifetime = row!.elapsed_total_ms + Math.max(0, mono - anchor);
-  return seg.start_elapsed_ms + Math.max(0, lifetime - (seg.base_elapsed_total_ms ?? 0));
+  return seg.start_elapsed_ms + Math.max(0, lifetime - base);
+}
+/** Migrated open segment: close the confirmed span at confirmedEnd and open a
+ * continuing segment at the upgrade boundary so the idle gap is never charged.
+ * Returns true when a split was performed. */
+function splitOpenSegmentAtBoundary(
+  app: AppDatabase,
+  invocationId: string,
+  mono: number,
+  endMs: number,
+): boolean {
+  const seg = app
+    .statement<{
+      start_elapsed_ms: number;
+      base_elapsed_total_ms: number | null;
+    }>(
+      'SELECT start_elapsed_ms, base_elapsed_total_ms FROM capacity_segments WHERE invocation_id = ? AND end_ms IS NULL ORDER BY id DESC LIMIT 1',
+    )
+    .get(invocationId);
+  const row = app
+    .statement<ElapsedRow>(
+      'SELECT elapsed_total_ms, elapsed_anchor_mono_ms FROM capacity_intervals WHERE invocation_id = ?',
+    )
+    .get(invocationId);
+  const anchor = row?.elapsed_anchor_mono_ms;
+  if (!seg || anchor === undefined || anchor === null) {
+    return false;
+  }
+  const confirmedEnd =
+    seg.start_elapsed_ms + Math.max(0, row!.elapsed_total_ms - (seg.base_elapsed_total_ms ?? 0));
+  if (anchor <= confirmedEnd) {
+    return false;
+  }
+  app
+    .statement(
+      'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+    )
+    .run(endMs, confirmedEnd, invocationId);
+  const continuingEnd = anchor + Math.max(0, mono - anchor);
+  app
+    .statement(
+      'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, end_elapsed_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    .run(invocationId, endMs, endMs, continuingEnd, anchor, row!.elapsed_total_ms);
+  return true;
 }
 function elapsedTotal(app: AppDatabase, invocationId: string, monoNow: number | undefined): number {
   const row = app
@@ -471,7 +534,7 @@ export function unionRuntimeMs(
       )
       .all(iv.invocation_id);
     for (const s of segs) {
-      const startE = s.start_elapsed_ms ?? s.start_ms - iv.started_at_ms;
+      let startE = s.start_elapsed_ms ?? s.start_ms - iv.started_at_ms;
       let endE: number;
       if (s.end_elapsed_ms !== null && s.end_elapsed_ms !== undefined) {
         endE = s.end_elapsed_ms;
@@ -486,15 +549,33 @@ export function unionRuntimeMs(
           elapsedNow === undefined ||
           (typeof elapsedNow === 'function' &&
             (elapsedNow as { sharedClock?: boolean }).sharedClock === true);
-        endE = sharedClock
-          ? Math.max(
+        if (sharedClock) {
+          const confirmedEnd =
+            startE + Math.max(0, (iv.elapsed_total_ms ?? 0) - (s.base_elapsed_total_ms ?? 0));
+          if (iv.elapsed_anchor_mono_ms > confirmedEnd) {
+            // Migrated claim: confirmed history stays put; ongoing work is
+            // appended at the shared upgrade boundary, not merged into it.
+            if (confirmedEnd > startE) {
+              segments.push([startE, confirmedEnd]);
+              aggregate += confirmedEnd - startE;
+            }
+            endE = Math.max(
+              iv.elapsed_anchor_mono_ms + Math.max(0, mono - iv.elapsed_anchor_mono_ms),
+              confirmedEnd,
+            );
+            startE = iv.elapsed_anchor_mono_ms;
+          } else {
+            endE = Math.max(
               startE +
                 (iv.elapsed_total_ms ?? 0) +
                 Math.max(0, mono - iv.elapsed_anchor_mono_ms) -
                 (s.base_elapsed_total_ms ?? 0),
               iv.elapsed_checkpoint_ms ?? startE,
-            )
-          : Math.max(mono, iv.elapsed_checkpoint_ms ?? startE);
+            );
+          }
+        } else {
+          endE = Math.max(mono, iv.elapsed_checkpoint_ms ?? startE);
+        }
       } else {
         endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
       }
@@ -896,11 +977,13 @@ export function pauseCapacityInterval(
       row.elapsed_anchor_mono_ms !== null
         ? openSegmentEndElapsed(app, invocationId, mono ?? 0)
         : null;
-    app
-      .statement(
-        'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
-      )
-      .run(end, sharedEnd ?? Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0), invocationId);
+    if (!splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end)) {
+      app
+        .statement(
+          'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+        )
+        .run(end, sharedEnd ?? Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0), invocationId);
+    }
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
@@ -1029,15 +1112,17 @@ export function checkpointCapacityInterval(
         unionRuntimeMs(app, pol.type, pol.key, effective, elapsedResolver(app, deps)).unionMs >=
           pol.runtimeMs
       ) {
-        app
-          .statement(
-            'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
-          )
-          .run(
-            effective,
-            sharedCheckpoint ?? Math.max(mono, row.elapsed_checkpoint_ms ?? 0),
-            invocationId,
-          );
+        if (!splitOpenSegmentAtBoundary(app, invocationId, mono, effective)) {
+          app
+            .statement(
+              'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+            )
+            .run(
+              effective,
+              sharedCheckpoint ?? Math.max(mono, row.elapsed_checkpoint_ms ?? 0),
+              invocationId,
+            );
+        }
         app
           .statement(
             "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
@@ -1087,7 +1172,7 @@ export function closeCapacityInterval(
       row.state === 'active' && row.elapsed_anchor_mono_ms !== null
         ? openSegmentEndElapsed(app, invocationId, mono ?? 0)
         : null;
-    if (row.state === 'active') {
+    if (row.state === 'active' && !splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end)) {
       app
         .statement(
           'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',

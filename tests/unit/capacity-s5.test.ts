@@ -1638,6 +1638,231 @@ describe('M2 S5 capacity', () => {
     expect(closed.end_elapsed_ms).toBeLessThan(11_010);
   });
 
+  it('pause on a migrated claim splits confirmed and continuing spans at the upgrade boundary', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    const ins = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+    ) =>
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:sp2', ?, ?, ?, ?, 1, ?, NULL, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint, end === null ? 0 : end - start);
+    ins('sp-d', 'active', 0, null, 2500);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('sp-d', 0);
+    ins('sp-e', 'uncertain', 20000, null, 20400);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('sp-e', 20000);
+    runMigrations(app, allMigrations);
+    pauseCapacityInterval(app, 'sp-d', { elapsedMs: () => 3_100 });
+    const ends = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'sp-d' ORDER BY id",
+      )
+      .all()
+      .map((r) => r.end_elapsed_ms);
+    expect(ends).toEqual([2_500, 20_400]);
+    const row = app
+      .statement<{ elapsed_total_ms: number }>(
+        "SELECT elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'sp-d'",
+      )
+      .get()!;
+    expect(row.elapsed_total_ms).toBe(2_500);
+  });
+
+  it('reconcile with no clock row is a no-op', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    expect(reconcileUnverifiedGap(db)).toBe(0);
+    db.close();
+  });
+
+  it('reconcile on a fresh handle without a prior sample keeps the hold', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms, unverified_gap_ms) VALUES (1, 500, 0, ?, 10000)',
+    ).run(productionElapsedMs());
+    expect(reconcileUnverifiedGap(db)).toBe(500);
+    expect(
+      db
+        .statement<{ unverified_gap_ms: number }>(
+          'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.unverified_gap_ms,
+    ).toBe(10_000);
+    db.close();
+  });
+
+  it('checkpoint forcing pause on a migrated claim uses the split path', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    const ins = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+    ) =>
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:cp', ?, ?, ?, ?, 1, ?, NULL, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint, end === null ? 0 : end - start);
+    ins('cp-d', 'active', 0, null, 2500);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('cp-d', 0);
+    ins('cp-e', 'uncertain', 20000, null, 20400);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('cp-e', 20000);
+    runMigrations(app, allMigrations);
+    setCapacityLimit(app, { scopeType: 'project', scopeKey: 'project:cp', runtimeMs: 2000 });
+    const res = checkpointCapacityInterval(app, 'cp-d', { elapsedMs: () => 3_100 });
+    expect(res.paused).toBe(true);
+    const ends = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'cp-d' ORDER BY id",
+      )
+      .all()
+      .map((r) => r.end_elapsed_ms);
+    expect(ends).toEqual([2_500, 20_400]);
+  });
+
+  it('union skips a zero-duration confirmed span on a migrated claim', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    const ins = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+    ) =>
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:zero', ?, ?, ?, ?, 1, ?, NULL, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint, end === null ? 0 : end - start);
+    ins('z-d', 'active', 0, null, 0);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('z-d', 0);
+    ins('z-e', 'uncertain', 20000, null, 20400);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('z-e', 20000);
+    runMigrations(app, allMigrations);
+    expect(unionRuntimeMs(app, 'project', 'project:zero', 20_000).unionMs).toBe(400);
+  });
+
+  it('held gap survives repeated reads and reconcile preserves prior monotonic sample', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, ?)',
+    ).run(productionElapsedMs() - 10_000);
+    expect(advanceSharedElapsedClock(db, {})).toBe(0);
+    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThanOrEqual(0);
+    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThanOrEqual(0);
+    expect(
+      db
+        .statement<{ unverified_gap_ms: number }>(
+          'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.unverified_gap_ms,
+    ).toBeGreaterThanOrEqual(9_800);
+    expect(reconcileUnverifiedGap(db)).toBeGreaterThanOrEqual(9_800);
+    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThanOrEqual(9_800);
+    expect(
+      db
+        .statement<{ unverified_gap_ms: number }>(
+          'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.unverified_gap_ms,
+    ).toBe(0);
+    db.close();
+  });
+
+  it('multi-segment v87-to-head upgrade preserves prior closed durations in elapsed_total_ms', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('ms-a', 's', 'admit', 'k-ms-a', 'project:ms', 'active', 20000, NULL, 20400, 1, 0, 20000, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    app
+      .statement('INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)')
+      .run('ms-a', 10_000, 11_000);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('ms-a', 20_000);
+    runMigrations(app, allMigrations);
+    const row = app
+      .statement<{ elapsed_total_ms: number }>(
+        "SELECT elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'ms-a'",
+      )
+      .get()!;
+    expect(row.elapsed_total_ms).toBe(1_400);
+    const open = app
+      .statement<{ base_elapsed_total_ms: number }>(
+        "SELECT base_elapsed_total_ms FROM capacity_segments WHERE invocation_id = 'ms-a' AND end_ms IS NULL",
+      )
+      .get()!;
+    expect(open.base_elapsed_total_ms).toBe(1_000);
+    closeCapacityInterval(app, 'ms-a', { now: () => new Date(20_400) });
+    const closed = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'ms-a' AND end_ms IS NOT NULL ORDER BY id DESC LIMIT 1",
+      )
+      .get()!;
+    // Resumed segment spans [10000, 10400] (400 ms of confirmed work);
+    // elapsed_total_ms preserves the prior 1000 ms closed duration.
+    expect(closed.end_elapsed_ms).toBeGreaterThanOrEqual(10_400);
+    expect(closed.end_elapsed_ms).toBeLessThan(10_410);
+    const resumed = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'ms-a' AND start_elapsed_ms = 10000",
+      )
+      .get()!;
+    expect(resumed.end_elapsed_ms).toBe(closed.end_elapsed_ms);
+  });
+
   it('checkpoint on a closed interval throws', () => {
     const a = admitCapacity(
       app,
