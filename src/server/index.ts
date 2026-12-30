@@ -217,14 +217,24 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   // owner. Auth routes register BEFORE static serving so /api/v1/session
   // matches as a route, not through the typed-404 handler.
   let ownedDb: AppDatabase | null = null;
+  let stagedCleanupTimer: ReturnType<typeof setInterval> | null = null;
   let authDb: AppDatabase | null;
   if (options.db === undefined) {
     ownedDb = openDatabase({ path: options.dbPath ?? config.dbPath });
     runMigrations(ownedDb, allMigrations);
     // Reclaim abandoned staged attachment uploads (BLOB bytes included)
-    // at startup and hourly; attached rows are never touched.
+    // at startup and hourly; attached rows are never touched. The timer
+    // is cleared in onClose (below, before the db closes) and its
+    // callback swallows errors so a transient failure cannot kill the
+    // process.
     cleanupStagedAttachments(ownedDb);
-    const stagedCleanupTimer = setInterval(() => { cleanupStagedAttachments(ownedDb!); }, 60 * 60 * 1000);
+    stagedCleanupTimer = setInterval(() => {
+      try {
+        if (ownedDb !== null) { cleanupStagedAttachments(ownedDb); }
+      } catch (e) {
+        console.error(`staged attachment cleanup failed: ${(e as Error).message}`);
+      }
+    }, 60 * 60 * 1000);
     stagedCleanupTimer.unref();
     // Ownership lease: recovery with abandonAll is refused while a
     // fresh lease is held by another process.
@@ -269,6 +279,10 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     server.addHook('onClose', () => {
       leaseClosing = true;
       clearInterval(leaseTimer);
+      if (stagedCleanupTimer !== null) {
+        clearInterval(stagedCleanupTimer);
+        stagedCleanupTimer = null;
+      }
     });
     authDb = ownedDb;
   } else {

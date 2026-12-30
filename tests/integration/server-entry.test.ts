@@ -6,6 +6,9 @@
  * exercised by `npm run smoke:dist` on all three platforms.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer as createNetServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
@@ -72,6 +75,22 @@ describe('startServer', () => {
 
     await server.close();
     server = undefined;
+  });
+
+  it('starts with an owned database (startup staged-cleanup runs) and closes cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p08-entry-'));
+    try {
+      const port = await getFreePort();
+      server = await startServer({ port, host: '127.0.0.1', dbPath: join(dir, 'app.db') });
+      expect(server.server.listening).toBe(true);
+      await server.close();
+      // Closing again must not throw against the closed owned database:
+      // the staged-cleanup timer was cleared by the first onClose.
+      await expect(server.close()).resolves.toBeUndefined();
+      server = undefined;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
