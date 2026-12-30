@@ -84,8 +84,21 @@ export const capacityElapsedCoordinateRepairMigration: Migration = {
     `CREATE TABLE IF NOT EXISTS capacity_elapsed_clock (id INTEGER PRIMARY KEY CHECK (id = 1), elapsed_ms INTEGER NOT NULL DEFAULT 0)`,
     `INSERT OR IGNORE INTO capacity_elapsed_clock (id, elapsed_ms) VALUES (1, 0)`,
     `UPDATE capacity_segments SET start_elapsed_ms = start_ms WHERE start_elapsed_ms = 0 AND start_ms > 0`,
-    `UPDATE capacity_segments SET end_elapsed_ms = end_ms WHERE end_ms IS NOT NULL`,
+    `UPDATE capacity_segments SET end_elapsed_ms = end_ms WHERE end_ms IS NOT NULL AND end_elapsed_ms = MAX(0, end_ms - start_ms)`,
     `UPDATE capacity_intervals SET elapsed_checkpoint_ms = checkpoint_at_ms WHERE state IN ('paused','closed')`,
+    `UPDATE capacity_intervals SET elapsed_checkpoint_ms = checkpoint_at_ms WHERE elapsed_checkpoint_ms IS NULL AND state IN ('active','uncertain')`,
     `UPDATE app_meta SET value = '89' WHERE key = 'schema_version'`,
+  ],
+};
+
+/** M2 S5 shared clock wall stamp + preserve active/uncertain checkpoints. Additive only. */
+export const capacityElapsedClockStampMigration: Migration = {
+  version: 90,
+  name: 'capacity_elapsed_clock_stamp_s5',
+  sql: [
+    `ALTER TABLE capacity_elapsed_clock ADD COLUMN wall_ms INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE capacity_elapsed_clock ADD COLUMN perf_ms INTEGER NOT NULL DEFAULT 0`,
+    `UPDATE capacity_intervals SET elapsed_checkpoint_ms = checkpoint_at_ms WHERE elapsed_checkpoint_ms IS NULL AND state IN ('active','uncertain')`,
+    `UPDATE app_meta SET value = '90' WHERE key = 'schema_version'`,
   ],
 };

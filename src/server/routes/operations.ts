@@ -6,7 +6,7 @@ import type { AppDatabase } from '../db/database.js';
 import { requireSession } from './auth.js';
 import type { SessionDeps } from '../auth/sessions.js';
 import { buildActiveRunsView } from '../operations/active-runs.js';
-import { getCapacityStatus, productionElapsedMs } from '../operations/capacity.js';
+import { getCapacityStatus } from '../operations/capacity.js';
 
 export class OperationsFilterError extends Error {
   readonly statusCode = 400;
@@ -62,7 +62,7 @@ export async function operationsRoutes(
         planKey: key(request.query.planId, 'plan'),
         parentKey: key(request.query.parentId, 'parent'),
       },
-      { now: options.now, elapsedMs: () => productionElapsedMs() },
+      { now: options.now },
     );
   });
 }

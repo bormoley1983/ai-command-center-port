@@ -199,4 +199,29 @@ describe('capacity across independent file-backed connections', () => {
     h1.close();
     h2.close();
   });
+  it('fresh handle sees elapsed time advanced since the last write', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      "INSERT INTO capacity_policies (scope_type, scope_key, concurrency_limit, runtime_limit_ms, version, updated_at) VALUES ('project', 'project:delay', NULL, 5000, 1, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    admitCapacity(
+      h1,
+      {
+        projectKey: 'project:delay',
+        schedulerId: 's1',
+        invocationId: 'dl-a',
+        idempotencyKey: 'k-dl-a',
+      },
+      { now: () => new Date(10_000) },
+    );
+    const start = Date.now();
+    while (Date.now() - start < 300) {
+      /* wait for real elapsed time */
+    }
+    const h2 = openDatabase({ path });
+    expect(unionRuntimeMs(h2, 'project', 'project:delay', 10_300).unionMs).toBeGreaterThan(200);
+    h1.close();
+    h2.close();
+  });
 });

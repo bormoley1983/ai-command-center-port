@@ -163,6 +163,7 @@ describe('GET /api/v1/operations/active-runs', () => {
       headers: headers(jar),
     });
     expect(res.statusCode).toBe(200);
+    expect(res.json().remaining.runtimeMs).toBeGreaterThan(59_000);
     expect(res.json().remaining.runtimeMs).toBeLessThanOrEqual(60_000);
   });
 });

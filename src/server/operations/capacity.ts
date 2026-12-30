@@ -85,17 +85,26 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     return deps.elapsedMs();
   }
   const perf = performance.now();
-  const stored =
-    app
-      .statement<{ elapsed_ms: number }>(
-        'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+  const wall = (deps.now?.() ?? new Date()).getTime();
+  let advanced = 0;
+  withWriteTransaction(app, () => {
+    const row = app
+      .statement<{ elapsed_ms: number; wall_ms: number; perf_ms: number }>(
+        'SELECT elapsed_ms, wall_ms, perf_ms FROM capacity_elapsed_clock WHERE id = 1',
       )
-      .get()?.elapsed_ms ?? 0;
-  const prev = sharedClockState.get(app);
-  const advanced = prev ? Math.max(stored, prev.elapsed + (perf - prev.perf)) : stored;
-  if (advanced !== stored) {
-    app.statement('UPDATE capacity_elapsed_clock SET elapsed_ms = ? WHERE id = 1').run(advanced);
-  }
+      .get();
+    const stored = row?.elapsed_ms ?? 0;
+    const prev = sharedClockState.get(app);
+    const perfEstimate = prev
+      ? prev.elapsed + (perf - prev.perf)
+      : stored + Math.max(0, perf - (row?.perf_ms ?? perf));
+    advanced = perfEstimate;
+    app
+      .statement(
+        'UPDATE capacity_elapsed_clock SET elapsed_ms = MAX(elapsed_ms, ?), wall_ms = ?, perf_ms = ? WHERE id = 1',
+      )
+      .run(advanced, wall, perf);
+  });
   sharedClockState.set(app, { perf, elapsed: advanced });
   return advanced;
 }
