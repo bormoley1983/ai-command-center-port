@@ -107,6 +107,17 @@ describe('GitCliAdapter edges', () => {
         destinationRef: 'refs/heads/x',
       }),
     ).toBeNull();
+    const bare = join(root, 'bare.git');
+    git(['init', '--bare', '-b', 'main', bare], root);
+    git(['remote', 'add', 'origin', bare], work);
+    expect(
+      adapter.observeRemoteTip({
+        kind: 'push',
+        repoId: 'r',
+        remoteId: 'origin',
+        destinationRef: 'refs/heads/nope',
+      }),
+    ).toBeNull();
     expect(() =>
       adapter.perform({
         kind: 'push',
