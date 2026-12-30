@@ -88,8 +88,6 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
   const perf = performance.now();
   const wall = (deps.now?.() ?? new Date()).getTime();
   let advanced = 0;
-  let firstTouch = true;
-  let storedPerf = 0;
   withWriteTransaction(app, () => {
     const row = app
       .statement<{ elapsed_ms: number; wall_ms: number; perf_ms: number }>(
@@ -98,8 +96,6 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       .get();
     const stored = row?.elapsed_ms ?? 0;
     const prev = sharedClockState.get(app);
-    firstTouch = !prev;
-    storedPerf = row?.perf_ms ?? 0;
     const perfEstimate = prev
       ? prev.elapsed + (perf - prev.perf)
       : row
@@ -113,25 +109,28 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       .run(advanced, wall, perf);
   });
   sharedClockState.set(app, { perf, elapsed: advanced });
-  if (firstTouch && (!storedPerf || perf >= storedPerf)) {
-    clockVerified.add(app);
-  }
   return advanced;
 }
 function hasOpenClaims(app: AppDatabase, scopes: ScopeKeys): boolean {
-  const keys = [scopes.projectKey, scopes.taskKey, scopes.planKey, scopes.parentKey].filter(
-    Boolean,
-  ) as string[];
-  if (keys.length === 0) {
+  const conditions: string[] = [];
+  const params: string[] = [];
+  for (const type of SCOPE_TYPES) {
+    const key = scopes[KEY_FIELD[type]];
+    if (!key) {
+      continue;
+    }
+    conditions.push(`${type}_key = ?`);
+    params.push(key);
+  }
+  if (conditions.length === 0) {
     return false;
   }
-  const placeholders = keys.map(() => '?').join(',');
   return (
     app
       .statement<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain','paused') AND (project_key IN (${placeholders}) OR task_key IN (${placeholders}) OR plan_key IN (${placeholders}) OR parent_key IN (${placeholders}))`,
+        `SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain','paused') AND (${conditions.join(' OR ')})`,
       )
-      .get(...keys, ...keys, ...keys, ...keys)!.n > 0
+      .get(...params)!.n > 0
   );
 }
 function resolveMono(app: AppDatabase, deps: CapacityDeps): number {
@@ -698,6 +697,7 @@ export function admitCapacity(
       if (row && (row.elapsed_ms > 0 || row.perf_ms > 0) && hasOpenClaims(app, input)) {
         return { admitted: false, reason: 'paused' };
       }
+      clockVerified.add(app);
     }
     const denial = checkAllScopes(app, input, ms, elapsedResolver(app, deps));
     if (denial) {
@@ -846,6 +846,7 @@ export function resumeCapacityInterval(
       if (row && (row.elapsed_ms > 0 || row.perf_ms > 0) && hasOpenClaims(app, scopes)) {
         return { resumed: false, reason: 'paused' };
       }
+      clockVerified.add(app);
     }
     const denial = checkAllScopes(app, scopes, ms, elapsedResolver(app, deps));
     if (denial) {
