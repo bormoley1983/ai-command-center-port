@@ -102,6 +102,17 @@ import {
 import { claimCommandGrant } from './grant-claims.js';
 import type { ContainmentAdapter, SuspendedStartAdapter } from './containment.js';
 import { runCommandProcess, type CommandProcessResult } from './process.js';
+import {
+  evaluateOperation,
+  platformCapabilityRecord,
+  resolveEffectiveAccess,
+  type AccessPolicy,
+  type EffectiveAccess,
+  type OperatorCeiling,
+  type PlatformCapabilityRecord,
+  type Role,
+} from '../access/policy.js';
+import { hasExpansionReview } from '../access/store.js';
 
 // ---------------------------------------------------------------------------
 // Context + containment status
@@ -137,6 +148,20 @@ export interface CommandGateContext {
    * double to exercise the launch wiring.
    */
   suspendedStartAdapter?: SuspendedStartAdapter;
+  /**
+   * Authoritative access-policy inputs (project defaults, task
+   * override, operator ceiling, role). When supplied, BOTH the
+   * pre-approval display and execution enforcement use these exact
+   * inputs — no fixed workspace/full-access defaults. When omitted,
+   * legacy contained/unrestricted defaults apply (back-compat only).
+   */
+  accessPolicyInput?: {
+    projectDefaults: AccessPolicy;
+    taskOverride?: Partial<AccessPolicy> | null;
+    ceiling: OperatorCeiling;
+    role?: Role;
+    revisionDigest?: string;
+  };
 }
 
 /** Capabilities contained mode requires (tree kill included). */
@@ -175,6 +200,17 @@ export function containmentStatus(
       id: 'process.containment',
       status: ctx.containmentAdapter?.verified === true ? 'supported' : 'unsupported',
     });
+    // Displayed availability must match launch requirements: the same
+    // independent boundary claims gateEffectiveAccess enforces.
+    const claims = capabilitiesFromReport(ctx, mode);
+    for (const [id, value] of [
+      ['filesystem-isolation', claims.filesystemIsolation],
+      ['network-restriction', claims.networkRestriction],
+      ['link-handling', claims.linkHandling],
+      ['write-proof', claims.writeProof],
+    ] as const) {
+      capabilities.push({ id, status: value === 'supported' ? 'supported' : 'unavailable' });
+    }
   }
   const missing = capabilities.filter((entry) => entry.status !== 'supported');
   return {
@@ -384,6 +420,82 @@ export interface ResolvedCommandDisplay {
   /** Human-readable access effects for the approval screen. */
   accessEffects: string[];
   containmentStatus: ContainmentStatus;
+  /** M2 S1/S2: effective-access preview shown before execution. */
+  effectiveAccess?: EffectiveAccess;
+}
+
+/** Derive each capability claim from the ACTUAL probe results.
+ *  The adapter alone never proves filesystem/network/descendant
+ *  claims; network restriction has no probe, so it stays
+ *  unavailable (honest) unless separately verified evidence is
+ *  passed in — which the gate never fabricates. */
+export function capabilitiesFromReport(
+  ctx: Pick<CommandGateContext, 'capabilities' | 'containmentAdapter'>,
+  mode: 'contained' | 'unrestricted',
+): PlatformCapabilityRecord {
+  const sup = (id: string): boolean =>
+    ctx.capabilities.results.some((r) => r.id === id && r.status === 'supported');
+  const adapterVerified = mode === 'contained' && ctx.containmentAdapter?.verified === true;
+  // Filesystem isolation, network restriction and write proof have
+  // no host probe that proves the boundary itself (canonical identity
+  // only proves path canonicalization), so only a verified adapter's
+  // own independently verified claims can assert them — never the
+  // adapter flag alone.
+  const claims = adapterVerified ? ctx.containmentAdapter!.verifiedClaims : undefined;
+  return platformCapabilityRecord(ctx.capabilities.platform, {
+    containmentAdapterVerified: adapterVerified,
+    filesystemIsolation: claims?.filesystemIsolation === 'supported' ? 'supported' : 'unavailable',
+    networkRestriction: claims?.networkRestriction === 'supported' ? 'supported' : 'unavailable',
+    processOwnership:
+      sup('process.spawn') && sup('process.termination') ? 'supported' : 'unavailable',
+    descendantTermination:
+      adapterVerified && sup('process.group-termination') ? 'supported' : 'unavailable',
+    linkHandling: sup('fs.symlinks') && sup('fs.reparse-detection') ? 'supported' : 'unavailable',
+    writeProof: claims?.writeProof === 'supported' ? 'supported' : 'unavailable',
+    evidenceRef: mode === 'unrestricted' ? 'gate:unrestricted-opt-in' : null,
+  });
+}
+
+/** Build the M2 effective-access view for a gate mode from the live
+ *  containment status (the same facts enforcement re-checks). */
+export function gateEffectiveAccess(
+  ctx: Pick<CommandGateContext, 'capabilities' | 'containmentAdapter' | 'accessPolicyInput'>,
+  mode: 'contained' | 'unrestricted',
+): EffectiveAccess {
+  const capabilities = capabilitiesFromReport(ctx, mode);
+  const input = ctx.accessPolicyInput;
+  const projectDefaults = input?.projectDefaults ?? {
+    accessMode: 'workspace' as const,
+    approval: 'request-confirmation' as const,
+    containment: 'contained' as const,
+  };
+  const effective = resolveEffectiveAccess({
+    projectDefaults,
+    taskOverride:
+      input?.taskOverride !== undefined
+        ? input.taskOverride
+        : mode === 'unrestricted' && projectDefaults.accessMode !== 'read-only'
+          ? // Never replace stored read-only project defaults with
+            // full-access; expansion of a stored default requires a
+            // recorded review (below).
+            { accessMode: 'full-access', containment: 'none' }
+          : undefined,
+    ceiling: input?.ceiling ?? {
+      accessMode: 'full-access',
+      approval: 'request-confirmation',
+      containment: 'none',
+      maxAccessMode: 'full-access',
+    },
+    role: input?.role ?? 'worker',
+    revisionDigest: input?.revisionDigest,
+    capabilities,
+  });
+  // No exemption for legacy contexts without stored policy:
+  // unrestricted still expands beyond the (synthetic) workspace
+  // default, so it requires a recorded review like any expansion.
+  // The grant / risk acknowledgment bind the command and mode, not
+  // the policy change.
+  return effective;
 }
 
 /**
@@ -433,6 +545,7 @@ export function resolveCommandDisplay(
     containment: mode,
     accessEffects,
     containmentStatus: status,
+    effectiveAccess: gateEffectiveAccess(ctx, mode),
   };
 }
 
@@ -586,6 +699,29 @@ export async function executeApprovedCommand(
   //    a VERIFIED OS-backed containment adapter — the process
   //    capabilities alone do not restrict what a child can access).
   const status = containmentStatus(ctx, mode);
+  // M2 S1/S2 enforcement boundary: re-evaluate against the effective
+  // policy at execution time (preview is not authority). A pause/deny
+  // here blocks launch — no silent downgrade.
+  const effective = gateEffectiveAccess(ctx, mode);
+  const verdict = evaluateOperation(effective, {
+    kind: 'command',
+    target: `${executable} ${command.arguments.join(' ')}`,
+    approved: true,
+    explicitOptIn: mode === 'unrestricted',
+    grant: { target: `${executable} ${command.arguments.join(' ')}`, kind: 'command' },
+    // Expansion authority is a recorded review bound to the exact
+    // effective policy — the risk acknowledgment / grant bind the
+    // command and mode, not the policy change. Unrestricted expansion
+    // is also a recorded review (revocable, current-revision only).
+    expansionReviewed: effective.requiresReview
+      ? hasExpansionReview(ctx.app, ctx.runId, effective.policy, effective.revisionDigest)
+      : true,
+  });
+  if (verdict.decision !== 'allow') {
+    throw commandContainmentUnavailableError(
+      `${mode} command unavailable: blocked by effective-access enforcement: ${verdict.reason} — the run pauses`,
+    );
+  }
   if (!status.available) {
     throw commandContainmentUnavailableError(
       `${mode} command execution is unavailable on this platform: ${status.reason ?? 'capabilities unproven'} — ` +

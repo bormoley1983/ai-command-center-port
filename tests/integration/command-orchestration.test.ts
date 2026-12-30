@@ -71,6 +71,9 @@ import {
   type CommandOrchestrationDeps,
 } from '../../src/server/commands/orchestration.js';
 import { getProposal } from '../../src/server/proposals/store.js';
+import { setAccessPolicy } from '../../src/server/access/store.js';
+import { reviewExpansion, setTaskOverride } from '../../src/server/access/service.js';
+import { gateEffectiveAccess } from '../../src/server/commands/gate.js';
 import {
   claimReviewerInvocation,
   completeReviewerInvocation,
@@ -93,6 +96,11 @@ const PROCESS_CAPS = ['process.spawn', 'process.termination', 'process.group-ter
 const FAKE_ADAPTER: ContainmentAdapter = {
   id: 'test-fake-containment',
   verified: true,
+  verifiedClaims: {
+    filesystemIsolation: 'supported',
+    networkRestriction: 'supported',
+    writeProof: 'supported',
+  },
   description: 'test double (wiring only; not a containment claim)',
   launch: (request) =>
     spawn(request.executable, [...request.args], {
@@ -122,8 +130,21 @@ const DEPS = {
   suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER,
 };
 
-function fakeCapabilities(supportedIds: readonly string[] = PROCESS_CAPS): CapabilityReport {
-  const ids = [...PROCESS_CAPS, 'process.containment', 'fs.canonical-identity'];
+function fakeCapabilities(
+  supportedIds: readonly string[] = [
+    ...PROCESS_CAPS,
+    'fs.canonical-identity',
+    'fs.symlinks',
+    'fs.reparse-detection',
+  ],
+): CapabilityReport {
+  const ids = [
+    ...PROCESS_CAPS,
+    'process.containment',
+    'fs.canonical-identity',
+    'fs.symlinks',
+    'fs.reparse-detection',
+  ];
   const results: CapabilityResult[] = ids.map((id) => ({
     id,
     category: id.startsWith('process') ? 'process' : 'filesystem',
@@ -437,6 +458,55 @@ describe('buildCommandGateContext', () => {
     // The cached report is reused on the next call.
     const ctx2 = await buildCommandGateContext(app, runId, deps);
     expect(ctx2.capabilities).toBe(ctx.capabilities);
+  });
+});
+
+describe('M2 access policy — durable tightening after approval', () => {
+  it('blocks launch when the stored task policy is tightened to read-only after approval', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const deps = workingDeps();
+    const ws = ensureRunWorkspace(app, runId, deps);
+    const canonicalWorkspace = realpathSync(ws.root);
+    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    const { display } = await requestCommandApproval(
+      app,
+      runId,
+      CMD_A,
+      { expectedStateVersion: getRun(app, runId)!.stateVersion },
+      deps,
+    );
+    expect(display.effectiveAccess?.policy.accessMode).toBe('workspace');
+    applyDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId: CMD_A,
+          executable: CMD_A_DEF.executable,
+          arguments: CMD_A_DEF.args,
+          workingDirectory: canonicalWorkspace,
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    // Tighten the durable policy AFTER approval; execution must re-read it.
+    setAccessPolicy(
+      app,
+      'task-override',
+      runId,
+      { accessMode: 'read-only' },
+      new Date('2026-12-07T12:00:00.000Z'),
+    );
+    const ctx = await buildCommandGateContext(app, runId, deps);
+    expect(gateEffectiveAccess(ctx, 'contained').policy.accessMode).toBe('read-only');
+    await expectStatusAsync(() => executeRunCommand(app, runId, CMD_A, {}, deps), 409);
   });
 });
 
@@ -1725,6 +1795,17 @@ describe('executeRunCommand — the post-grant execution', () => {
     });
     const ws = ensureRunWorkspace(app, runId, deps);
     seedGrant(CMD_A_DEF, realpathSync(ws.root), 'unrestricted');
+    // Unrestricted expands the stored workspace default: a recorded
+    // review bound to the exact effective policy is required.
+    const ctx = await buildCommandGateContext(app, runId, deps);
+    reviewExpansion(
+      app,
+      runId,
+      gateEffectiveAccess(ctx, 'unrestricted').policy,
+      'owner',
+      new Date('2026-12-07T12:00:00.000Z'),
+      projectId,
+    );
     const result = await executeRunCommand(
       app,
       runId,
@@ -1736,6 +1817,67 @@ describe('executeRunCommand — the post-grant execution', () => {
       deps,
     );
     expect(result.containment).toBe('unrestricted');
+    expect(result.process.exitCode).toBe(0);
+  });
+});
+
+describe('M2 access policy — production service path', () => {
+  it('override -> preview flags expansion -> launch blocked -> review -> launch succeeds', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const deps = workingDeps();
+    const ws = ensureRunWorkspace(app, runId, deps);
+    const canonicalWorkspace = realpathSync(ws.root);
+    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    const { display } = await requestCommandApproval(
+      app,
+      runId,
+      CMD_A,
+      { expectedStateVersion: getRun(app, runId)!.stateVersion },
+      deps,
+    );
+    expect(display.effectiveAccess?.requiresReview).toBe(false);
+    applyDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId: CMD_A,
+          executable: CMD_A_DEF.executable,
+          arguments: CMD_A_DEF.args,
+          workingDirectory: canonicalWorkspace,
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    // Production write path: task override expands scope.
+    setTaskOverride(
+      app,
+      runId,
+      { accessMode: 'full-access' },
+      'owner',
+      new Date('2026-12-07T12:00:00.000Z'),
+    );
+    const ctx = await buildCommandGateContext(app, runId, deps);
+    expect(gateEffectiveAccess(ctx, 'contained').requiresReview).toBe(true);
+    await expectStatusAsync(() => executeRunCommand(app, runId, CMD_A, {}, deps), 409);
+    // Recorded review bound to the exact effective policy unblocks launch.
+    const effective = gateEffectiveAccess(ctx, 'contained');
+    reviewExpansion(
+      app,
+      runId,
+      effective.policy,
+      'reviewer-1',
+      new Date('2026-12-07T12:00:00.000Z'),
+      projectId,
+    );
+    const result = await executeRunCommand(app, runId, CMD_A, {}, deps);
     expect(result.process.exitCode).toBe(0);
   });
 });

@@ -66,6 +66,13 @@ import {
 import { answerRunQuestion, applyDecision, askRunQuestion, planRun } from '../runs/planner.js';
 import { RunError, invalidRunInputError, runNotFoundError } from '../runs/errors.js';
 import { loadProviderSettings, evaluateLocalOnlyRoute } from '../provider/settings.js';
+import {
+  reviewExpansion,
+  revokeExpansionReviewService,
+  setProjectDefaults,
+  setTaskOverride,
+} from '../access/service.js';
+import type { AccessPolicy } from '../access/policy.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
 import type { RoleCallDeps } from '../provider/client.js';
 import {
@@ -1732,6 +1739,147 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       });
     },
   );
+
+  // --- M2 S1/S2 access-policy write path -----------------------------------
+  // Authenticated + CSRF-guarded; actor is the session user. Writes
+  // persist durably (migration v80/v81) and are re-read at preview
+  // and launch, so a tightening after approval takes effect.
+  const accessPolicyBody = {
+    type: 'object' as const,
+    required: ['accessMode', 'approval', 'containment'] as const,
+    additionalProperties: false,
+    properties: {
+      accessMode: {
+        type: 'string',
+        enum: ['read-only', 'workspace', 'planned-files', 'full-access'],
+      },
+      approval: { type: 'string', enum: ['request-confirmation', 'never-ask', 'automatic-review'] },
+      containment: { type: 'string', enum: ['contained', 'none'] },
+    },
+  };
+  server.post<{
+    Body: { accessMode: string; approval: string; containment: string };
+    Params: { id: string };
+  }>(
+    '/api/v1/projects/:id/access-defaults',
+    { preHandler: guard, schema: { body: accessPolicyBody } },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const actor = actorFor(request);
+      const projectId = parseIdParam(request.params.id);
+      const key = idempotencyKeyHeader(request);
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'project.access-defaults',
+          intent: { projectId, body: request.body },
+          apply: () =>
+            setProjectDefaults(
+              db,
+              projectId,
+              request.body as AccessPolicy,
+              actor,
+              (opts.now ?? ((): Date => new Date()))(),
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+  server.post<{ Body: Partial<AccessPolicy>; Params: { id: string } }>(
+    '/api/v1/runs/:id/access-override',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: {
+            accessMode: {
+              type: 'string',
+              enum: ['read-only', 'workspace', 'planned-files', 'full-access'],
+            },
+            approval: {
+              type: 'string',
+              enum: ['request-confirmation', 'never-ask', 'automatic-review'],
+            },
+            containment: { type: 'string', enum: ['contained', 'none'] },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      if (getRun(db, runId) === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const key = idempotencyKeyHeader(request);
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.access-override',
+          intent: { runId, body: request.body },
+          apply: () =>
+            setTaskOverride(
+              db,
+              runId,
+              request.body,
+              actor,
+              (opts.now ?? ((): Date => new Date()))(),
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+  for (const [path, service, resourceType] of [
+    ['/api/v1/runs/:id/access-review', reviewExpansion, 'run.access-review'],
+    [
+      '/api/v1/runs/:id/access-review/revoke',
+      revokeExpansionReviewService,
+      'run.access-review.revoke',
+    ],
+  ] as const) {
+    server.post<{ Body: AccessPolicy; Params: { id: string } }>(
+      path,
+      { preHandler: guard, schema: { body: accessPolicyBody } },
+      async (request, reply: FastifyReply) => {
+        assertCsrf(request);
+        const actor = actorFor(request);
+        const runId = parseIdParam(request.params.id);
+        const run = getRun(db, runId);
+        if (run === undefined) {
+          throw runNotFoundError(runId);
+        }
+        const key = idempotencyKeyHeader(request);
+        const outcome = runIdempotent(
+          db,
+          {
+            key,
+            resourceType,
+            intent: { runId, body: request.body },
+            apply: () =>
+              service(
+                db,
+                runId,
+                request.body,
+                actor,
+                (opts.now ?? ((): Date => new Date()))(),
+                run.projectId,
+              ),
+          },
+          { now: opts.now },
+        );
+        return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+      },
+    );
+  }
 
   // --- POST /api/v1/runs/:id/cancel ----------------------------------------
   server.post<{ Body: { expectedStateVersion: number; reason?: string }; Params: { id: string } }>(

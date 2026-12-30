@@ -70,11 +70,13 @@ import {
 import {
   containmentStatus,
   executeApprovedCommand,
+  gateEffectiveAccess,
   payloadDigest,
   resolveCommandDisplay,
   resolveCommandExecutable,
   type CommandGateContext,
 } from '../../src/server/commands/gate.js';
+import { recordExpansionReview } from '../../src/server/access/store.js';
 import {
   clearOwnershipRegistry,
   getOwnership,
@@ -185,6 +187,11 @@ const PROCESS_CAPS = ['process.spawn', 'process.termination', 'process.group-ter
 const FAKE_ADAPTER: ContainmentAdapter = {
   id: 'test-fake-containment',
   verified: true,
+  verifiedClaims: {
+    filesystemIsolation: 'supported',
+    networkRestriction: 'supported',
+    writeProof: 'supported',
+  },
   description: 'test double (wiring only; not a containment claim)',
   // The imported spawn is the conditionally-mocked module spawn: fake
   // mode returns the fake child; real mode spawns for real.
@@ -230,8 +237,21 @@ const DEPS = {
 
 /** A fake capability report (tests inject support sets; the real probes
  *  are exercised by tests/unit/capabilities.test.ts). */
-function fakeCapabilities(supportedIds: readonly string[] = PROCESS_CAPS): CapabilityReport {
-  const ids = [...PROCESS_CAPS, 'process.containment', 'fs.canonical-identity'];
+function fakeCapabilities(
+  supportedIds: readonly string[] = [
+    ...PROCESS_CAPS,
+    'fs.canonical-identity',
+    'fs.symlinks',
+    'fs.reparse-detection',
+  ],
+): CapabilityReport {
+  const ids = [
+    ...PROCESS_CAPS,
+    'process.containment',
+    'fs.canonical-identity',
+    'fs.symlinks',
+    'fs.reparse-detection',
+  ];
   const results: CapabilityResult[] = ids.map((id) => ({
     id,
     category: id.startsWith('process') ? 'process' : 'filesystem',
@@ -598,7 +618,7 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
     await expectStatusAsync(
       () => executeApprovedCommand(ctx, { commandId: CMD_A }),
       409,
-      'unavailable on this platform',
+      'blocked by effective-access enforcement',
     );
     // No operation was recorded (the gate refused BEFORE launch).
     expect(listOperations(app, { runId })).toHaveLength(0);
@@ -674,6 +694,18 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
   });
 });
 
+/** Legacy unrestricted (no stored policy) still requires a recorded
+ *  expansion review for the exact effective policy. */
+function reviewUnrestricted(ctx: CommandGateContext): void {
+  recordExpansionReview(
+    ctx.app,
+    ctx.runId,
+    gateEffectiveAccess(ctx, 'unrestricted').policy,
+    'owner',
+    new Date('2026-12-07T12:00:00.000Z'),
+  );
+}
+
 describe('executeApprovedCommand — unrestricted path', () => {
   it('requires the explicit per-call opt-in (a contained grant does not cover it)', async () => {
     seedPlan([{ id: CMD_A }]);
@@ -688,8 +720,10 @@ describe('executeApprovedCommand — unrestricted path', () => {
   it('requires a persisted risk acknowledgment', async () => {
     seedPlan([{ id: CMD_A }]);
     seedGrant(CMD_A_DEF, 'unrestricted');
+    const ctx = makeCtx();
+    reviewUnrestricted(ctx);
     await expectStatusAsync(
-      () => executeApprovedCommand(makeCtx(), { commandId: CMD_A, unrestricted: true }),
+      () => executeApprovedCommand(ctx, { commandId: CMD_A, unrestricted: true }),
       403,
       'risk acknowledgment',
     );
@@ -705,6 +739,7 @@ describe('executeApprovedCommand — unrestricted path', () => {
     const ctx = makeCtx({
       capabilities: fakeCapabilities(['process.spawn', 'process.termination']),
     });
+    reviewUnrestricted(ctx);
     const result = await executeApprovedCommand(ctx, {
       commandId: CMD_A,
       unrestricted: true,
@@ -898,9 +933,19 @@ describe('payload digest + containment status', () => {
     const contained = containmentStatus(ctx, 'contained');
     expect(contained.available).toBe(false);
     // The three process capabilities PLUS the synthetic containment
-    // adapter entry (F4 review #1).
-    expect(contained.capabilities).toHaveLength(4);
+    // adapter entry (F4 review #1) PLUS the four independent boundary
+    // claims (filesystem isolation, network restriction, link
+    // handling, write proof) — displayed availability matches launch.
+    expect(contained.capabilities).toHaveLength(8);
     expect(contained.capabilities.map((entry) => entry.id)).toContain('process.containment');
+    expect(contained.capabilities.map((entry) => entry.id)).toContain('write-proof');
+    expect(contained.capabilities.find((entry) => entry.id === 'write-proof')?.status).toBe(
+      'supported',
+    );
+    // FAKE_ADAPTER now claims filesystem isolation; the remaining
+    // gap is descendant termination (no process.group-termination probe).
+    expect(contained.reason).toContain('process.group-termination');
+    expect(contained.reason).not.toContain('filesystem-isolation');
     const unrestricted = containmentStatus(ctx, 'unrestricted');
     expect(unrestricted.available).toBe(true);
     expect(unrestricted.capabilities).toHaveLength(2);
@@ -1024,7 +1069,9 @@ describe('gate — remaining refusal + reconciliation paths', () => {
     seedPlan([{ id: CMD_A }]);
     seedGrant(CMD_A_DEF, 'unrestricted');
     const acknowledgment = 'I understand the risks';
-    const first = await executeApprovedCommand(makeCtx(), {
+    const ctx = makeCtx();
+    reviewUnrestricted(ctx);
+    const first = await executeApprovedCommand(ctx, {
       commandId: CMD_A,
       unrestricted: true,
       riskAcknowledgment: acknowledgment,
@@ -1603,7 +1650,7 @@ describe('containment adapter fails closed (F4 review #1)', () => {
       () =>
         executeApprovedCommand(makeCtx({ containmentAdapter: undefined }), { commandId: CMD_A }),
       409,
-      'unavailable on this platform',
+      'blocked by effective-access enforcement',
     );
     expect(listOperations(app, { runId })).toHaveLength(0);
   });
@@ -1616,7 +1663,7 @@ describe('containment adapter fails closed (F4 review #1)', () => {
       () =>
         executeApprovedCommand(makeCtx({ containmentAdapter: unverified }), { commandId: CMD_A }),
       409,
-      'unavailable on this platform',
+      'blocked by effective-access enforcement',
     );
   });
 

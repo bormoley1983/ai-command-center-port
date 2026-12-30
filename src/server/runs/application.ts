@@ -190,10 +190,9 @@ export function verifyExecutionAuthorization(app: AppDatabase, operationId: stri
       candidate.planRevisionId === operation.planRevisionId,
   );
   if (
-    proposal === undefined ||
-    proposal.status !== 'accepted' ||
-    proposal.projectId !== operation.projectId ||
-    identity.proposalId !== proposal.id
+    proposal?.status !== 'accepted' ||
+    proposal?.projectId !== operation.projectId ||
+    identity.proposalId !== proposal?.id
   ) {
     throw invalidOperationError(
       `operation ${operationId} digest no longer matches the accepted reviewed proposal for this plan revision`,

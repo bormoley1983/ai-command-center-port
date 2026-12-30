@@ -65,6 +65,7 @@ import {
   type CommandExecutionResult,
   type ResolvedCommandDisplay,
 } from './gate.js';
+import { loadAccessPolicyInput, type AccessPolicyInput } from '../access/store.js';
 
 export interface CommandOrchestrationDeps {
   /** Base directory under which per-run workspaces are materialized. */
@@ -90,6 +91,9 @@ export interface CommandOrchestrationDeps {
   /** Re-checked inside the approval write transaction, after async
    *  discovery: throws to refuse persisting a stale prompt. */
   validateAuthority?: () => void;
+  /** Test-only authoritative policy input. Production loads it from
+   *  durable storage (migration v80) in buildCommandGateContext. */
+  accessPolicy?: AccessPolicyInput;
 }
 
 export interface RunWorkspace {
@@ -239,6 +243,7 @@ export async function buildCommandGateContext(
     capabilities,
     containmentAdapter: deps.containmentAdapter ?? getContainmentAdapter(),
     suspendedStartAdapter: deps.suspendedStartAdapter ?? getSuspendedStartAdapter(),
+    accessPolicyInput: deps.accessPolicy ?? loadAccessPolicyInput(app, run.projectId, runId),
   };
 }
 

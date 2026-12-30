@@ -66,6 +66,9 @@ import { workerStepRootIdentityMigration } from './migrations-worker-step-root-i
 import { operationsAccountingMigration } from './migrations-operations-accounting.js';
 import { conversationMigration } from './migrations-conversation.js';
 import { queuedMessagesMigration } from './migrations-queued-messages.js';
+import { accessPoliciesMigration } from './migrations-access-policies.js';
+import { accessExpansionEventsMigration } from './migrations-access-expansion-events.js';
+import { accessRevisionsMigration } from './migrations-access-revisions.js';
 import { workerStepClaimMigration } from './migrations-worker-step-claim.js';
 import {
   teamExecutionMigration,
@@ -169,4 +172,7 @@ export const allMigrations: readonly Migration[] = [
   operationsAccountingMigration,
   conversationMigration,
   queuedMessagesMigration,
+  accessPoliciesMigration,
+  accessExpansionEventsMigration,
+  accessRevisionsMigration,
 ];

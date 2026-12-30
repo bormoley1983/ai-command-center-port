@@ -1568,3 +1568,69 @@ describe('questions + cancel/resume', () => {
     await server.close();
   });
 });
+
+describe('M2 access-policy routes', () => {
+  async function createRun(server: FastifyInstance, jar: Jar): Promise<number> {
+    const created = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs',
+      payload: { cardId, projectId, goal: 'Implement the feature' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(created.statusCode).toBe(201);
+    return (created.json() as { run: { id: number } }).run.id;
+  }
+  it('sets project defaults and task override over HTTP, rejecting unknown runs', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const defaults = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${String(projectId)}/access-defaults`,
+      payload: {
+        accessMode: 'workspace',
+        approval: 'request-confirmation',
+        containment: 'contained',
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(defaults.statusCode).toBe(200);
+    const runId = await createRun(server, jar);
+    const override = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/access-override`,
+      payload: { accessMode: 'read-only' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(override.statusCode).toBe(200);
+    expect(override.json().policy).toEqual({ accessMode: 'read-only' });
+    const missing = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/9999/access-override',
+      payload: { accessMode: 'read-only' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(missing.statusCode).toBe(404);
+    const review = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/access-review`,
+      payload: { accessMode: 'full-access', approval: 'request-confirmation', containment: 'none' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(review.statusCode).toBe(200);
+    const revoke = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/access-review/revoke`,
+      payload: { accessMode: 'full-access', approval: 'request-confirmation', containment: 'none' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(revoke.statusCode).toBe(200);
+    const bad = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/access-review`,
+      payload: { accessMode: 'anywhere', approval: 'request-confirmation', containment: 'none' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(bad.statusCode).toBe(400);
+  });
+});
