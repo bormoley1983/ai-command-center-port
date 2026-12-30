@@ -13,6 +13,7 @@ import {
 } from '../../src/server/auth/credentials.js';
 import { authRoutes } from '../../src/server/routes/auth.js';
 import { operationsRoutes } from '../../src/server/routes/operations.js';
+import { admitCapacity, setCapacityLimit } from '../../src/server/operations/capacity.js';
 import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { SESSION_COOKIE_NAME } from '../../src/server/auth/sessions.js';
 import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
@@ -136,5 +137,32 @@ describe('GET /api/v1/operations/active-runs', () => {
     expect(
       (await server.inject({ method: 'GET', url: '/api/v1/operations/capacity' })).statusCode,
     ).toBe(401);
+  });
+
+  it('capacity endpoint measures an active interval through the production clock', async () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:1', runtimeMs: 60_000 },
+      { now: () => new Date(1_000) },
+    );
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:1',
+        schedulerId: 's',
+        invocationId: 'route-a',
+        idempotencyKey: 'k-route-a',
+      },
+      { now: () => new Date(1_000) },
+    );
+    const server = await build();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: '/api/v1/operations/capacity?projectId=1',
+      headers: headers(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().remaining.runtimeMs).toBeLessThanOrEqual(60_000);
   });
 });

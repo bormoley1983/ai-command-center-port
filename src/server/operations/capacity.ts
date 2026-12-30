@@ -84,6 +84,9 @@ function resolveMono(deps: CapacityDeps, anchor: number | null): number | undefi
   }
   return anchor !== null && anchor > 1e11 ? productionElapsedMs() : undefined;
 }
+function elapsedResolver(deps: CapacityDeps): () => number {
+  return deps.elapsedMs ? (): number => deps.elapsedMs!() : (): number => productionElapsedMs();
+}
 function floorMs(ms: number, checkpoint: number): number {
   return Math.max(ms, checkpoint);
 }
@@ -284,6 +287,7 @@ interface IntervalRow {
   owner_pid: number | null;
   elapsed_total_ms: number;
   elapsed_anchor_mono_ms: number | null;
+  elapsed_checkpoint_ms: number | null;
   required_capabilities: string | null;
   project_key: string | null;
   task_key: string | null;
@@ -305,7 +309,7 @@ export function unionRuntimeMs(
   scopeType: ScopeType,
   scopeKey: string,
   now: number,
-  elapsedNow?: number,
+  elapsedNow?: number | (() => number),
 ): { unionMs: number; aggregateMs: number } {
   validateScope(scopeType, scopeKey);
   const intervals = app
@@ -316,36 +320,44 @@ export function unionRuntimeMs(
       started_at_ms: number;
       elapsed_total_ms: number;
       elapsed_anchor_mono_ms: number | null;
+      elapsed_checkpoint_ms: number | null;
     }>(
-      `SELECT invocation_id, state, checkpoint_at_ms, started_at_ms, elapsed_total_ms, elapsed_anchor_mono_ms FROM capacity_intervals WHERE ${KEY_COLUMN[scopeType]} = ?`,
+      `SELECT invocation_id, state, checkpoint_at_ms, started_at_ms, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE ${KEY_COLUMN[scopeType]} = ?`,
     )
     .all(scopeKey);
   const segments: [number, number][] = [];
   let aggregate = 0;
   for (const iv of intervals) {
     const segs = app
-      .statement<{ start_ms: number; end_ms: number | null }>(
-        'SELECT start_ms, end_ms FROM capacity_segments WHERE invocation_id = ?',
+      .statement<{
+        start_ms: number;
+        end_ms: number | null;
+        start_elapsed_ms: number;
+        end_elapsed_ms: number | null;
+      }>(
+        'SELECT start_ms, end_ms, start_elapsed_ms, end_elapsed_ms FROM capacity_segments WHERE invocation_id = ? ORDER BY id',
       )
       .all(iv.invocation_id);
     for (const s of segs) {
-      let end = s.end_ms;
-      if (end === null) {
-        if (iv.state === 'uncertain') {
-          end = iv.checkpoint_at_ms;
-        } else if (
-          elapsedNow !== undefined &&
-          iv.elapsed_anchor_mono_ms !== null &&
-          s.start_ms === iv.started_at_ms
-        ) {
-          end = s.start_ms + Math.max(0, elapsedNow - iv.elapsed_anchor_mono_ms);
+      const startE = s.start_elapsed_ms ?? s.start_ms - iv.started_at_ms;
+      let endE: number;
+      if (s.end_elapsed_ms !== null && s.end_elapsed_ms !== undefined) {
+        endE = s.end_elapsed_ms;
+      } else if (iv.state === 'uncertain') {
+        endE = iv.elapsed_checkpoint_ms ?? startE;
+      } else if (iv.elapsed_anchor_mono_ms !== null) {
+        const mono = typeof elapsedNow === 'function' ? elapsedNow() : elapsedNow;
+        if (mono !== undefined && (iv.elapsed_anchor_mono_ms > 1e11 || mono <= 1e11)) {
+          endE = mono;
         } else {
-          end = Math.max(now, iv.checkpoint_at_ms);
+          endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
         }
+      } else {
+        endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
       }
-      if (end > s.start_ms) {
-        segments.push([s.start_ms, end]);
-        aggregate += end - s.start_ms;
+      if (endE > startE) {
+        segments.push([startE, endE]);
+        aggregate += endE - startE;
       }
     }
   }
@@ -483,7 +495,7 @@ function checkAllScopes(
   app: AppDatabase,
   scopes: ScopeKeys,
   ms: number,
-  elapsedNow?: number,
+  elapsedNow?: number | (() => number),
 ): ScopeDenial {
   for (const pol of policiesFor(app, scopes)) {
     if (pol.concurrency !== null && countOccupying(app, pol.type, pol.key) >= pol.concurrency) {
@@ -619,7 +631,7 @@ export function admitCapacity(
         : { admitted: false, reason: 'paused' };
       return { ...reason, pauseId: pp.id };
     }
-    const denial = checkAllScopes(app, input, ms, deps.elapsedMs?.());
+    const denial = checkAllScopes(app, input, ms, elapsedResolver(deps));
     if (denial) {
       return denial;
     }
@@ -648,9 +660,9 @@ export function admitCapacity(
     );
     app
       .statement(
-        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) VALUES (?, ?, NULL, ?)',
       )
-      .run(input.invocationId, ms);
+      .run(input.invocationId, ms, deps.elapsedMs?.() ?? productionElapsedMs());
     return { admitted: true, intervalId: id, invocationId: input.invocationId };
   });
 }
@@ -717,14 +729,14 @@ export function pauseCapacityInterval(
         : effective;
     app
       .statement(
-        'UPDATE capacity_segments SET end_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+        'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
       )
-      .run(end, invocationId);
+      .run(end, mono ?? end, invocationId);
     app
       .statement(
-        "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
+        "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
       )
-      .run(end, end, elapsed, invocationId);
+      .run(end, end, elapsed, mono ?? end, invocationId);
   });
 }
 export function resumeCapacityInterval(
@@ -753,15 +765,27 @@ export function resumeCapacityInterval(
     if (pauses.length > 0) {
       return { resumed: false, reason: 'paused', pauseId: pauses[0]!.id };
     }
-    const denial = checkAllScopes(app, scopes, ms, deps.elapsedMs?.());
+    const denial = checkAllScopes(app, scopes, ms, elapsedResolver(deps));
     if (denial) {
       return { resumed: false, reason: denial.reason, pauseId: denial.pauseId };
     }
+    const lastEndElapsed = app
+      .statement<{ end_elapsed_ms: number | null }>(
+        'SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = ? ORDER BY id DESC LIMIT 1',
+      )
+      .get(invocationId);
+    const resumeElapsed =
+      deps.elapsedMs?.() ??
+      (lastEndElapsed?.end_elapsed_ms !== null &&
+      lastEndElapsed?.end_elapsed_ms !== undefined &&
+      lastEndElapsed.end_elapsed_ms <= 1e11
+        ? floorMs(ms, row.checkpoint_at_ms)
+        : productionElapsedMs());
     app
       .statement(
-        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) VALUES (?, ?, NULL, ?)',
       )
-      .run(invocationId, floorMs(ms, row.checkpoint_at_ms));
+      .run(invocationId, floorMs(ms, row.checkpoint_at_ms), resumeElapsed);
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'active', started_at_ms = ?, ended_at_ms = NULL, checkpoint_at_ms = ?, elapsed_anchor_mono_ms = ? WHERE invocation_id = ?",
@@ -769,7 +793,7 @@ export function resumeCapacityInterval(
       .run(
         floorMs(ms, row.checkpoint_at_ms),
         floorMs(ms, row.checkpoint_at_ms),
-        deps.elapsedMs?.() ?? productionElapsedMs(),
+        resumeElapsed,
         invocationId,
       );
     return { resumed: true };
@@ -797,8 +821,16 @@ export function checkpointCapacityInterval(
           )
         : Math.max(ms, row.checkpoint_at_ms);
     app
-      .statement('UPDATE capacity_intervals SET checkpoint_at_ms = ? WHERE invocation_id = ?')
-      .run(effective, invocationId);
+      .statement(
+        'UPDATE capacity_intervals SET checkpoint_at_ms = ?, elapsed_checkpoint_ms = ? WHERE invocation_id = ?',
+      )
+      .run(
+        effective,
+        mono !== undefined && row.elapsed_anchor_mono_ms !== null
+          ? Math.max(row.elapsed_checkpoint_ms ?? -Infinity, mono)
+          : row.elapsed_checkpoint_ms,
+        invocationId,
+      );
     const scopes: ScopeKeys = {
       projectKey: row.project_key ?? undefined,
       taskKey: row.task_key ?? undefined,
@@ -808,18 +840,25 @@ export function checkpointCapacityInterval(
     for (const pol of policiesFor(app, scopes)) {
       if (
         pol.runtimeMs !== null &&
-        unionRuntimeMs(app, pol.type, pol.key, effective, mono).unionMs >= pol.runtimeMs
+        unionRuntimeMs(app, pol.type, pol.key, effective, elapsedResolver(deps)).unionMs >=
+          pol.runtimeMs
       ) {
         app
           .statement(
-            'UPDATE capacity_segments SET end_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+            'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
           )
-          .run(effective, invocationId);
+          .run(effective, mono ?? effective, invocationId);
         app
           .statement(
-            "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
+            "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
           )
-          .run(effective, effective, elapsedTotal(app, invocationId, mono), invocationId);
+          .run(
+            effective,
+            effective,
+            elapsedTotal(app, invocationId, mono),
+            mono ?? elapsedTotal(app, invocationId, mono),
+            invocationId,
+          );
         return {
           checkpointed: true,
           paused: true,
@@ -854,15 +893,15 @@ export function closeCapacityInterval(
     if (row.state === 'active') {
       app
         .statement(
-          'UPDATE capacity_segments SET end_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+          'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
         )
-        .run(end, invocationId);
+        .run(end, mono ?? end, invocationId);
     }
     app
       .statement(
-        "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
+        "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
       )
-      .run(end, end, elapsed, invocationId);
+      .run(end, end, elapsed, mono ?? end, invocationId);
   });
 }
 
@@ -892,7 +931,7 @@ export function reconcileCapacityOnRestart(
       }
       const res = app
         .statement(
-          "UPDATE capacity_intervals SET state = 'uncertain' WHERE invocation_id = ? AND state = 'active'",
+          "UPDATE capacity_intervals SET state = 'uncertain', elapsed_anchor_mono_ms = NULL WHERE invocation_id = ? AND state = 'active'",
         )
         .run(r.invocation_id);
       if (Number(res.changes) > 0) {
@@ -1033,7 +1072,7 @@ export function getCapacityStatus(
   pauses: PauseRow[];
 } {
   const ms = nowMs(deps);
-  const elapsedNow = deps.elapsedMs?.();
+  const elapsedNow = elapsedResolver(deps);
   const effective = resolveEffective(app, scopes);
   let unionMs = 0;
   let aggregateMs = 0;

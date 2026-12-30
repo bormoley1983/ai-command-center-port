@@ -89,6 +89,7 @@ import { preferencesMigration } from './migrations-preferences.js';
 import { retentionSurfacesMigration } from './migrations-retention-surfaces.js';
 import {
   capacityElapsedMigration,
+  capacityElapsedTimelineMigration,
   capacityMigration,
   capacitySegmentsMigration,
 } from './migrations-capacity.js';
@@ -189,4 +190,5 @@ export const allMigrations: readonly Migration[] = [
   capacityMigration,
   capacitySegmentsMigration,
   capacityElapsedMigration,
+  capacityElapsedTimelineMigration,
 ];

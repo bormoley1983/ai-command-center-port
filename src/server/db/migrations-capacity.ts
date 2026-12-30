@@ -61,3 +61,17 @@ export const capacityElapsedMigration: Migration = {
     `UPDATE app_meta SET value = '87' WHERE key = 'schema_version'`,
   ],
 };
+
+/** M2 S5 unified elapsed timeline: segment coordinates and checkpoint elapsed markers. Additive only. */
+export const capacityElapsedTimelineMigration: Migration = {
+  version: 88,
+  name: 'capacity_elapsed_timeline_s5',
+  sql: [
+    `ALTER TABLE capacity_segments ADD COLUMN start_elapsed_ms INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE capacity_segments ADD COLUMN end_elapsed_ms INTEGER`,
+    `ALTER TABLE capacity_intervals ADD COLUMN elapsed_checkpoint_ms INTEGER`,
+    `UPDATE capacity_segments SET end_elapsed_ms = MAX(0, end_ms - start_ms) WHERE end_ms IS NOT NULL`,
+    `UPDATE capacity_intervals SET elapsed_checkpoint_ms = elapsed_total_ms WHERE state IN ('paused','closed')`,
+    `UPDATE app_meta SET value = '88' WHERE key = 'schema_version'`,
+  ],
+};

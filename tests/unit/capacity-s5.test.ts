@@ -884,4 +884,140 @@ describe('M2 S5 capacity', () => {
     closeCapacityInterval(app, 'fj', deps());
     expect(unionRuntimeMs(app, 'project', 'project:12', 99_999).unionMs).toBe(100);
   });
+  it('overlapping segments across a wall jump union on the elapsed timeline', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:ov', runtimeMs: 2_000 },
+      at(10_000),
+    );
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:ov',
+        schedulerId: 's',
+        invocationId: 'ov-a',
+        idempotencyKey: 'k-ov-a',
+      },
+      { now: () => new Date(10_000), elapsedMs: () => 0 },
+    );
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:ov',
+        schedulerId: 's',
+        invocationId: 'ov-b',
+        idempotencyKey: 'k-ov-b',
+      },
+      { now: () => new Date(70_000), elapsedMs: () => 100 },
+    );
+    expect(unionRuntimeMs(app, 'project', 'project:ov', 71_100, () => 1_100)).toEqual({
+      unionMs: 1_100,
+      aggregateMs: 2_100,
+    });
+  });
+
+  it('resume across a wall jump uses elapsed timeline, not wall', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:rj', runtimeMs: 5_000 },
+      at(10_000),
+    );
+    admitCapacity(
+      app,
+      { projectKey: 'project:rj', schedulerId: 's', invocationId: 'rj', idempotencyKey: 'k-rj' },
+      { now: () => new Date(10_000), elapsedMs: () => 0 },
+    );
+    pauseCapacityInterval(app, 'rj', { now: () => new Date(11_000), elapsedMs: () => 1_000 });
+    expect(
+      resumeCapacityInterval(app, 'rj', { now: () => new Date(90_000), elapsedMs: () => 1_100 }),
+    ).toMatchObject({ resumed: true });
+    expect(unionRuntimeMs(app, 'project', 'project:rj', 90_500, () => 1_600)).toEqual({
+      unionMs: 1_500,
+      aggregateMs: 1_500,
+    });
+  });
+
+  it('default production clock path does not spuriously pause on wall jump', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:def', runtimeMs: 60_000 },
+      { now: () => new Date(10_000) },
+    );
+    expect(
+      admitCapacity(
+        app,
+        {
+          projectKey: 'project:def',
+          schedulerId: 's',
+          invocationId: 'def-a',
+          idempotencyKey: 'k-def-a',
+        },
+        { now: () => new Date(10_000) },
+      ).admitted,
+    ).toBe(true);
+    expect(checkpointCapacityInterval(app, 'def-a', { now: () => new Date(70_000) })).toMatchObject(
+      { paused: false },
+    );
+    expect(
+      admitCapacity(
+        app,
+        {
+          projectKey: 'project:def',
+          schedulerId: 's',
+          invocationId: 'def-b',
+          idempotencyKey: 'k-def-b',
+        },
+        { now: () => new Date(70_000) },
+      ).admitted,
+    ).toBe(true);
+    expect(
+      getCapacityStatus(app, { projectKey: 'project:def' }).pauses.filter(
+        (pp) => pp.reason === 'runtime_limit',
+      ),
+    ).toHaveLength(0);
+  });
+  it('wall-domain intervals fall back when no elapsed clock is supplied', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:fb', runtimeMs: 10_000 },
+      at(0),
+    );
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:fb',
+        schedulerId: 's',
+        invocationId: 'fb-a',
+        idempotencyKey: 'k-fb-a',
+      },
+      at(0),
+    );
+    expect(checkpointCapacityInterval(app, 'fb-a', { now: () => new Date(1_000) })).toMatchObject({
+      paused: false,
+    });
+    pauseCapacityInterval(app, 'fb-a', { now: () => new Date(2_000) });
+    expect(unionRuntimeMs(app, 'project', 'project:fb', 2_500)).toEqual({
+      unionMs: 2_000,
+      aggregateMs: 2_000,
+    });
+    expect(resumeCapacityInterval(app, 'fb-a', { now: () => new Date(3_000) })).toMatchObject({
+      resumed: true,
+    });
+    closeCapacityInterval(app, 'fb-a', { now: () => new Date(4_000) });
+    expect(unionRuntimeMs(app, 'project', 'project:fb', 4_000)).toEqual({
+      unionMs: 3_000,
+      aggregateMs: 3_000,
+    });
+    // clear a legacy pause with no required capabilities and no evidence
+    const pauseId = Number(
+      app
+        .statement(
+          "INSERT INTO capacity_pauses (scope_type, scope_key, reason, state, created_at) VALUES ('project', 'project:fb', 'missing_platform_evidence', 'active', ?)",
+        )
+        .run(5_000).lastInsertRowid,
+    );
+    expect(() => clearCapacityPause(app, pauseId, { now: () => new Date(5_000) })).toThrow(
+      /without supported evidence/,
+    );
+  });
 });
