@@ -16,6 +16,8 @@ export interface GatedDispatchDeps {
   provider: (manifest: OutboundManifest) => Promise<string>;
   deliverToLocalWorker: (manifest: OutboundManifest, result: string) => Promise<string>;
   verifyReceipt: LocalReceiptVerifier;
+  /** Authoritative budget source; re-read at revalidation. */
+  budgetReader?: (planSegment: string) => number | undefined;
 }
 export async function dispatchAssistance(
   deps: GatedDispatchDeps,
@@ -38,7 +40,14 @@ export async function dispatchAssistance(
   }
   try {
     // Revalidate live consent/budget/evidence before any delivery.
-    deps.assistance.revalidate(req.id, manifest.evidenceHash, req.budgetRemaining);
+    // The budget is re-read from the authoritative reader when configured;
+    // the caller-supplied figure is never trusted here.
+    deps.assistance.revalidate(
+      req.id,
+      manifest.evidenceHash,
+      deps.budgetReader?.(req.planSegment),
+      req.planSegment,
+    );
   } catch (e) {
     return { status: 'paused', reason: (e as Error).message };
   }

@@ -21,6 +21,11 @@ describe('createServer S3/S4 entry point', () => {
       username: 'owner',
       credential: { salt: 'aa', hash: 'bb', n: 1, r: 1, p: 1 },
     });
+    app
+      .statement(
+        "INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', ?, 1, '2026-01-01T00:00:00Z')",
+      )
+      .run('/wt');
     const session = createSession(app, { accountId, generation: 1 });
     const cookie = `${SESSION_COOKIE_NAME}=${session.token}`;
     const server = await createServer({
@@ -42,7 +47,7 @@ describe('createServer S3/S4 entry point', () => {
         payload: {
           preview: {
             kind: 'branch',
-            repoId: 'r',
+            repoId: '1',
             worktreePath: '/wt',
             sourceBranch: 'main',
             targetBranch: 'x',
@@ -58,7 +63,7 @@ describe('createServer S3/S4 entry point', () => {
         payload: {
           preview: {
             kind: 'branch',
-            repoId: 'r',
+            repoId: '1',
             worktreePath: '/wt',
             sourceBranch: 'main',
             targetBranch: 'x',

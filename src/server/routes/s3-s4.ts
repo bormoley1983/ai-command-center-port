@@ -33,6 +33,10 @@ export interface S3S4RoutesOptions {
   guard?: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
   /** Resolve the acting account from the session; body-supplied actor is ignored when set. */
   actorResolver?: (request: FastifyRequest) => string | undefined;
+  /** Trusted repository registry: canonical worktree + policy ceiling per repoId. */
+  repositoryRegistry?: import('../git-permissions/service.js').RepositoryRegistry;
+  /** Authoritative budget source; re-read at decision and revalidation. */
+  budgetReader?: (planSegment: string) => number | undefined;
 }
 
 export function createS3S4Services(options: S3S4RoutesOptions): {
@@ -48,11 +52,12 @@ export function createS3S4Services(options: S3S4RoutesOptions): {
         commit: 'per-operation',
         push: 'per-operation',
       },
+      options.repositoryRegistry,
     ),
-    assistance: new AssistanceService(
-      join(options.stateDir, 'assistance.json'),
-      options.assistanceConfig ?? { assistanceEnabled: false },
-    ),
+    assistance: new AssistanceService(join(options.stateDir, 'assistance.json'), {
+      ...(options.assistanceConfig ?? { assistanceEnabled: false }),
+      ...(options.budgetReader ? { budgetReader: options.budgetReader } : {}),
+    }),
   };
 }
 
@@ -80,7 +85,11 @@ export async function s3s4Routes(
   server.post('/api/v1/git-permissions/approve', preHandler, async (request, reply) => {
     try {
       const b = bodyOf(request);
-      const approvedBy = options.actorResolver?.(request) ?? String(b.approvedBy ?? '');
+      const resolved = options.actorResolver ? options.actorResolver(request) : undefined;
+      if (options.actorResolver && !resolved) {
+        return fail(reply, 400, 'session-derived actor required');
+      }
+      const approvedBy = resolved ?? String(b.approvedBy ?? '');
       if (!approvedBy) {
         return fail(reply, 400, 'approvedBy is required');
       }
@@ -119,12 +128,15 @@ export async function s3s4Routes(
       return fail(reply, 503, 'assistance provider not configured; handoffs disabled');
     }
     try {
-      const req = bodyOf(request).request as HandoffRequest;
-      // Reserve the round exactly once: decide here, then dispatch
-      // without deciding again.
-      const decision = assistance.decide(req);
-      if (decision.decision !== 'approved') {
-        return reply.send({ status: 'paused', reason: decision.reason });
+      const req = assistance.validateRequest(bodyOf(request).request);
+      // Reserve the round exactly once: reuse an existing bound pending
+      // handoff (from a prior decide call), else decide here, then
+      // dispatch without deciding again.
+      if (!assistance.pendingMatches(req)) {
+        const decision = assistance.decide(req);
+        if (decision.decision !== 'approved') {
+          return reply.send({ status: 'paused', reason: decision.reason });
+        }
       }
       return reply.send(
         await dispatchAssistance(
@@ -133,6 +145,7 @@ export async function s3s4Routes(
             provider: options.provider,
             deliverToLocalWorker: options.deliverToLocalWorker,
             verifyReceipt: options.verifyReceipt,
+            budgetReader: options.budgetReader,
           },
           req,
           { skipDecide: true },
@@ -144,14 +157,13 @@ export async function s3s4Routes(
   });
   server.post('/api/v1/routing/fallback', preHandler, async (request, reply) => {
     try {
-      const b = bodyOf(request);
-      return reply.send(
-        assistance.nextReviewerAction(
-          Number(b.attempt ?? 0),
-          Number(b.elapsedMs ?? 0),
-          Array.isArray(b.eligibleDestinations) ? (b.eligibleDestinations as string[]) : [],
-        ),
-      );
+      const destination = String(bodyOf(request).destination ?? '');
+      if (!destination) {
+        return fail(reply, 400, 'destination is required');
+      }
+      // Elapsed time and eligibility come from server-held outage and
+      // grant state, never from the caller.
+      return reply.send(assistance.nextReviewerActionFor(destination, Date.now()));
     } catch (e) {
       return fail(reply, 400, (e as Error).message);
     }

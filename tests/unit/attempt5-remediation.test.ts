@@ -292,19 +292,14 @@ describe('reconcile and fallback routes', () => {
       payload: { binding: 'nope' },
     });
     expect(rec.statusCode).toBe(409);
+    // Fallback is driven by server-held outage state, never caller fields.
     const fb = await app.inject({
       method: 'POST',
       url: '/api/v1/routing/fallback',
-      payload: { attempt: 3, elapsedMs: 60000, eligibleDestinations: ['ext'] },
+      payload: { destination: 'ext', attempt: 3, elapsedMs: 60000, eligibleDestinations: ['ext'] },
     });
     expect(fb.statusCode).toBe(200);
-    expect(JSON.parse(fb.body)).toEqual({ action: 'fallback', destination: 'ext' });
-    const retry = await app.inject({
-      method: 'POST',
-      url: '/api/v1/routing/fallback',
-      payload: { attempt: 0, elapsedMs: 5000, eligibleDestinations: ['ext'] },
-    });
-    expect(JSON.parse(retry.body)).toEqual({ action: 'retry' });
+    expect(JSON.parse(fb.body)).toEqual({ action: 'pause' }); // no outage recorded
     await app.close();
   });
   it('dispatchAssistance pauses when the provider fails after approval', async () => {
@@ -386,7 +381,11 @@ describe('route dispatch success and fallback defaults', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body)).toEqual({ status: 'dispatched', receiptId: 'r1' });
-    const fb = await app.inject({ method: 'POST', url: '/api/v1/routing/fallback', payload: {} });
+    const fb = await app.inject({
+      method: 'POST',
+      url: '/api/v1/routing/fallback',
+      payload: { destination: 'ext' },
+    });
     expect(JSON.parse(fb.body)).toEqual({ action: 'pause' });
     await app.close();
   });

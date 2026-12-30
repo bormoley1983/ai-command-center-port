@@ -58,6 +58,15 @@ interface Approval {
   approvedBy: string;
 }
 /** Hold keyed by canonical destination (push URL hash + ref), never by alias alone. */
+/** Trusted registry of repositories: canonical worktree + optional per-repo policy ceiling. */
+export interface RepositoryRecord {
+  repoId: string;
+  worktreePath: string;
+  policy?: GitPolicy;
+}
+export interface RepositoryRegistry {
+  resolve(repoId: string): RepositoryRecord | undefined;
+}
 interface Uncertain {
   binding: string;
   destinationRef: string;
@@ -67,6 +76,7 @@ interface Uncertain {
   repoId: string;
   expectedRemoteTip?: string;
   sourceCommit?: string;
+  attemptId?: string;
 }
 interface AutomaticScope {
   remoteId: string;
@@ -264,12 +274,44 @@ function validateFields(p: GitPreview): void {
 
 export class GitPermissionService {
   private taskPolicy: GitPolicy | undefined;
+  /** Bindings with an adapter dispatch in progress in this process. */
+  private active = new Set<string>();
   constructor(
     private readonly path: string,
     private readonly projectPolicy: GitPolicy,
+    private readonly registry?: RepositoryRegistry,
   ) {}
-  preview(p: GitPreview): PreviewedGitOperation {
+  /** Canonical preview: when a registry is configured, the worktree comes from the registry, never the caller. */
+  canonicalize(p: GitPreview): GitPreview {
     validateFields(p);
+    if (!this.registry) {
+      return { ...p };
+    }
+    const record = this.registry.resolve(p.repoId);
+    if (!record) {
+      throw new Error(`unknown repository: ${p.repoId}`);
+    }
+    return { ...p, repoId: record.repoId, worktreePath: record.worktreePath };
+  }
+  /** Effective policy for a preview: registry record policy (narrowing-enforced) over task/project policy. */
+  effectivePolicy(p: GitPreview): GitPolicy {
+    const base = this.taskPolicy ?? this.projectPolicy;
+    if (!this.registry) {
+      return base;
+    }
+    const record = this.registry.resolve(p.repoId);
+    if (!record?.policy) {
+      return base;
+    }
+    for (const k of ['branch', 'commit', 'push'] as const) {
+      if (RANK[record.policy[k]] > RANK[this.projectPolicy[k]]) {
+        throw new Error(`repository policy may only narrow project policy for ${k}`);
+      }
+    }
+    return record.policy;
+  }
+  preview(input: GitPreview): PreviewedGitOperation {
+    const p = this.canonicalize(input);
     return withLock(this.path, () => {
       const state = loadState(this.path);
       const binding = gitBinding(p);
@@ -349,12 +391,13 @@ export class GitPermissionService {
     }
     this.taskPolicy = policy;
   }
-  execute(p: GitPreview, opts: { approvalId: string }, adapter?: GitAdapter): ExecutionOutcome {
-    validateFields(p);
+  execute(input: GitPreview, opts: { approvalId: string }, adapter?: GitAdapter): ExecutionOutcome {
+    const p = this.canonicalize(input);
     const binding = gitBinding(p);
     if (!adapter) {
       throw new Error('an authorized Git adapter is required to perform the operation');
     }
+    const attemptId = randomUUID();
     withLock(this.path, () => {
       const state = loadState(this.path);
       if (state.completed.includes(binding)) {
@@ -368,7 +411,7 @@ export class GitPermissionService {
       ) {
         throw new Error('uncertain push must be reconciled before retry for this destination');
       }
-      if ((this.taskPolicy ?? this.projectPolicy)[p.kind as GitKind] === 'deny') {
+      if (this.effectivePolicy(p)[p.kind as GitKind] === 'deny') {
         throw new Error(`Git ${p.kind} denied by policy`);
       }
       const approval = state.approvals.find((a) => a.approvalId === opts.approvalId);
@@ -378,7 +421,7 @@ export class GitPermissionService {
       if (state.revocations.includes(approval.approvalId)) {
         throw new Error('approval revoked');
       }
-      const mode = (this.taskPolicy ?? this.projectPolicy)[p.kind as GitKind];
+      const mode = this.effectivePolicy(p)[p.kind as GitKind];
       if (mode === 'automatic') {
         const scope = state.automaticScopes.find(
           (x) => x.remoteId === p.remoteId && x.destinationRef === p.destinationRef,
@@ -404,13 +447,21 @@ export class GitPermissionService {
           repoId: p.repoId!,
           expectedRemoteTip: p.expectedRemoteTip,
           sourceCommit: p.sourceCommit,
+          attemptId,
         });
       }
       saveState(this.path, state);
     });
+    if (p.kind === 'push' && this.active.has(binding)) {
+      throw new Error('push dispatch already in progress for this binding');
+    }
+    if (p.kind === 'push') {
+      this.active.add(binding);
+    }
     try {
       adapter.perform(p);
     } catch (err) {
+      this.active.delete(binding);
       const isPreDispatch = !!(err as Error & { preDispatch?: boolean }).preDispatch;
       if (p.kind === 'push' && isPreDispatch) {
         // Proven unstarted: drop the just-added hold so a corrected approval
@@ -438,6 +489,7 @@ export class GitPermissionService {
       });
       return { binding, approvalId: opts.approvalId, status: 'completed' };
     }
+    this.active.delete(binding);
     const observed: RemoteObservation = adapter.observeRemoteTipState
       ? adapter.observeRemoteTipState(p)
       : adapter.observeRemoteTip(p) !== null
@@ -490,7 +542,11 @@ export class GitPermissionService {
   reconcilePushByObservation(
     binding: string,
     adapter: GitAdapter,
+    attemptId?: string,
   ): 'completed' | 'not-pushed' | 'divergent' | 'unavailable' {
+    if (this.active.has(binding)) {
+      throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
+    }
     const held = withLock(this.path, () => {
       const s = loadState(this.path);
       const u = s.uncertain.find((x) => x.binding === binding);
@@ -499,6 +555,9 @@ export class GitPermissionService {
       }
       return { ...u };
     });
+    if (attemptId !== undefined && held.attemptId && held.attemptId !== attemptId) {
+      throw new Error('stale observation for a superseded dispatch attempt');
+    }
     const preview: GitPreview = {
       kind: 'push',
       repoId: held.repoId,

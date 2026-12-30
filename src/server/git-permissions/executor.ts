@@ -37,5 +37,5 @@ export function reconcileHeldPush(
     throw new Error('no uncertain push for binding');
   }
   const adapter: GitAdapter = new GitCliAdapter(held.worktreePath);
-  return service.reconcilePushByObservation(binding, adapter);
+  return service.reconcilePushByObservation(binding, adapter, held.attemptId);
 }

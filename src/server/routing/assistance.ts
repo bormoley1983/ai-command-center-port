@@ -31,6 +31,13 @@ export interface AssistanceConfig {
   assistanceEnabled: boolean;
   reviewerRetryDelaysMs?: readonly number[];
   reviewerFallbackAtMs?: number;
+  /** Authoritative budget source, keyed by plan segment. When set, it overrides caller-supplied budget figures. */
+  budgetReader?: (planSegment: string) => number | undefined;
+}
+/** Server-held reviewer outage window (never caller-supplied). */
+export interface ReviewerOutage {
+  destination: string;
+  startedAtMs: number;
 }
 export interface RoutingDecision {
   id: string;
@@ -85,6 +92,7 @@ interface State {
   audit: AuditEntry[];
   roundsUsed: Record<string, number>;
   usedReceiptIds: string[];
+  outages: Record<string, number>;
 }
 const SUPPORTED: Preset[] = ['local-worker', 'cloud-reviewer', 'local-with-assistance'];
 export const REVIEWER_RETRY_DELAYS_MS = [5000, 15000, 30000] as const;
@@ -142,6 +150,7 @@ function load(path: string): State {
       audit: [],
       roundsUsed: {},
       usedReceiptIds: [],
+      outages: {},
     };
   }
   let p: unknown;
@@ -166,11 +175,13 @@ function load(path: string): State {
     isPlainObject(s.pending) &&
     Object.values(s.pending).every(validPending) &&
     isPlainObject(s.roundsUsed) &&
-    Object.values(s.roundsUsed).every((v) => typeof v === 'number');
+    Object.values(s.roundsUsed).every((v) => typeof v === 'number') &&
+    (s.outages === undefined ||
+      (isPlainObject(s.outages) && Object.values(s.outages).every((v) => typeof v === 'number')));
   if (!valid) {
     throw new RoutingStoreCorruptError();
   }
-  return p as unknown as State;
+  return { ...(p as unknown as State), outages: (p as Partial<State>).outages ?? {} };
 }
 function save(path: string, s: State): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -187,6 +198,88 @@ export class AssistanceService {
     private readonly path: string,
     private readonly config: AssistanceConfig,
   ) {}
+  /** Strict request validation, before any state write. */
+  validateRequest(req: unknown): HandoffRequest {
+    if (!isPlainObject(req)) {
+      throw new Error('handoff request must be an object');
+    }
+    const r = req as Record<string, unknown>;
+    const str = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0;
+    if (
+      !str(r.id) ||
+      !str(r.planSegment) ||
+      !str(r.destination) ||
+      !str(r.trigger) ||
+      !str(r.role)
+    ) {
+      throw new Error(
+        'handoff request requires string id, planSegment, destination, trigger and role',
+      );
+    }
+    if (!SUPPORTED.includes(r.preset as Preset)) {
+      throw new Error(`unsupported routing mode: ${String(r.preset)}`);
+    }
+    if (!Array.isArray(r.dataClasses) || !r.dataClasses.every((x) => typeof x === 'string')) {
+      throw new Error('handoff request requires dataClasses as an array of strings');
+    }
+    if (r.evidence !== undefined && !isStrArray(r.evidence)) {
+      throw new Error('handoff request evidence must be an array of strings');
+    }
+    if (typeof r.budgetRemaining !== 'number' || !Number.isFinite(r.budgetRemaining)) {
+      throw new Error('handoff request requires a numeric budgetRemaining');
+    }
+    return req as unknown as HandoffRequest;
+  }
+  /** Authoritative current budget for a segment, when a budgetReader is configured. */
+  authoritativeBudget(planSegment: string): number | undefined {
+    return this.config.budgetReader?.(planSegment);
+  }
+  /** True when an approved pending handoff already exists for this exact request binding. */
+  pendingMatches(req: HandoffRequest): boolean {
+    const p = load(this.path).pending[req.id];
+    return (
+      !!p?.granted &&
+      p.decision.destination === req.destination &&
+      p.planSegment === req.planSegment &&
+      p.role === req.role &&
+      p.evidenceHash === evidenceHash(req.evidence)
+    );
+  }
+  recordOutage(destination: string, startedAtMs: number): void {
+    withLock(this.path, () => {
+      const s = load(this.path);
+      s.outages = { ...s.outages, [destination]: startedAtMs };
+      save(this.path, s);
+    });
+  }
+  clearOutage(destination: string): void {
+    withLock(this.path, () => {
+      const s = load(this.path);
+      delete s.outages[destination];
+      save(this.path, s);
+    });
+  }
+  /** Reviewer action from server-held outage state; caller supplies only `nowMs`. */
+  nextReviewerActionFor(
+    destination: string,
+    nowMs: number,
+  ): ReturnType<typeof AssistanceService.reviewerFallback> {
+    const s = load(this.path);
+    const started = s.outages[destination];
+    if (started === undefined) {
+      return { action: 'pause' };
+    }
+    const eligible = s.grants
+      .filter((g) => !s.revokedDestinations.includes(g.destination) && !g.localOnlyCeiling)
+      .map((g) => g.destination);
+    const elapsed = nowMs - started;
+    const delays = this.config.reviewerRetryDelaysMs ?? REVIEWER_RETRY_DELAYS_MS;
+    const attempt = delays.filter((d) => elapsed > d).length;
+    return AssistanceService.reviewerFallback(attempt, elapsed, eligible, {
+      delaysMs: this.config.reviewerRetryDelaysMs,
+      fallbackAtMs: this.config.reviewerFallbackAtMs,
+    });
+  }
   registerRoute(grant: RouteGrant): void {
     if (
       !grant.destination ||
@@ -225,16 +318,8 @@ export class AssistanceService {
       save(this.path, s);
     });
   }
-  decide(req: HandoffRequest): RoutingDecision {
-    if (!SUPPORTED.includes(req.preset as Preset)) {
-      throw new Error(`unsupported routing mode: ${req.preset}`);
-    }
-    if (!req.id || !req.planSegment || !req.destination || !req.trigger || !req.role) {
-      throw new Error('handoff request requires id, planSegment, destination, trigger and role');
-    }
-    if (typeof req.budgetRemaining !== 'number' || !Number.isFinite(req.budgetRemaining)) {
-      throw new Error('handoff request requires a numeric budgetRemaining');
-    }
+  decide(input: HandoffRequest): RoutingDecision {
+    const req = this.validateRequest(input);
     return withLock(this.path, () => {
       const s = load(this.path);
       const paused = (reason: string): RoutingDecision => {
@@ -259,7 +344,13 @@ export class AssistanceService {
       if (s.revokedDestinations.includes(req.destination)) {
         return paused('destination permission revoked');
       }
-      if (req.budgetRemaining <= 0) {
+      const budget = this.config.budgetReader
+        ? this.config.budgetReader(req.planSegment)
+        : req.budgetRemaining;
+      if (budget === undefined) {
+        return paused('authoritative budget unavailable for plan segment');
+      }
+      if (budget <= 0) {
         return paused('budget exhausted');
       }
       const grant = s.grants.find((g) => g.destination === req.destination);
@@ -312,7 +403,7 @@ export class AssistanceService {
         evidenceHash: evidenceHash(req.evidence),
         evidence: [...(req.evidence ?? [])],
         planSegment: req.planSegment,
-        budgetRemaining: req.budgetRemaining,
+        budgetRemaining: budget,
       };
       s.audit.push({ ...d, at: new Date().toISOString() });
       save(this.path, s);
@@ -348,7 +439,12 @@ export class AssistanceService {
     });
   }
   /** Live revalidation before any delivery; rechecks consent, grant, budget. */
-  revalidate(id: string, expectedEvidenceHash: string, currentBudgetRemaining?: number): void {
+  revalidate(
+    id: string,
+    expectedEvidenceHash: string,
+    currentBudgetRemaining?: number,
+    planSegment?: string,
+  ): void {
     withLock(this.path, () => {
       const s = load(this.path);
       const pending = s.pending[id];
@@ -370,9 +466,12 @@ export class AssistanceService {
       ) {
         throw new Error('route grant changed (narrowed or revoked) since approval');
       }
+      const authoritative =
+        planSegment !== undefined ? this.config.budgetReader?.(planSegment) : undefined;
       if (
         pending.budgetRemaining <= 0 ||
-        (currentBudgetRemaining !== undefined && currentBudgetRemaining <= 0)
+        (currentBudgetRemaining !== undefined && currentBudgetRemaining <= 0) ||
+        (authoritative !== undefined && authoritative <= 0)
       ) {
         throw new Error('budget exhausted while waiting');
       }

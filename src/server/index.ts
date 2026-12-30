@@ -564,6 +564,17 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
         provider: options.s3s4Assistance?.provider,
         deliverToLocalWorker: options.s3s4Assistance?.deliverToLocalWorker,
         verifyReceipt: options.s3s4Assistance?.verifyReceipt,
+        budgetReader: options.s3s4Assistance?.config.budgetReader,
+        repositoryRegistry: {
+          resolve(repoId: string) {
+            const row = authDb
+              .statement<{ id: number; root_path: string }>(
+                'SELECT id, root_path FROM projects WHERE CAST(id AS TEXT) = ? LIMIT 1',
+              )
+              .get(repoId);
+            return row ? { repoId: String(row.id), worktreePath: row.root_path } : undefined;
+          },
+        },
         guard: requireSession(authDb, options.sessionDeps),
         actorResolver: (request) => {
           const token = request.cookies[SESSION_COOKIE_NAME];
