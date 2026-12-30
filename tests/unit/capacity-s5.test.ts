@@ -19,6 +19,7 @@ import {
   setCapacityLimit,
   advanceSharedElapsedClock,
   productionElapsedMs,
+  reconcileUnverifiedGap,
   unionRuntimeMs,
 } from '../../src/server/operations/capacity.js';
 
@@ -1055,7 +1056,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('95');
+    ).toBe('96');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,
@@ -1524,23 +1525,31 @@ describe('M2 S5 capacity', () => {
     ).toMatchObject({ admitted: false, reason: 'runtime_limit' });
   });
 
-  it('fresh-handle clock adoption is bounded at 5s on both sides of the cutoff', () => {
-    const freshAdvance = (deltaMs: number) => {
-      const fresh = openDatabase({ path: ':memory:' });
-      runMigrations(fresh, allMigrations);
-      fresh.statement('DELETE FROM capacity_elapsed_clock').run();
-      fresh
-        .statement(
-          'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, ?)',
+  it('fresh-handle ambiguous delta is held durably and reconciled only by owner writes', () => {
+    const fresh = (deltaMs: number) => {
+      const db = openDatabase({ path: ':memory:' });
+      runMigrations(db, allMigrations);
+      db.statement('DELETE FROM capacity_elapsed_clock').run();
+      db.statement(
+        'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, ?)',
+      ).run(productionElapsedMs() - deltaMs);
+      const read = advanceSharedElapsedClock(db, {});
+      const gap = db
+        .statement<{ unverified_gap_ms: number }>(
+          'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
-        .run(productionElapsedMs() - deltaMs);
-      const advanced = advanceSharedElapsedClock(fresh, {});
-      fresh.close();
-      return advanced;
+        .get()!.unverified_gap_ms;
+      return { db, read, gap };
     };
-    expect(freshAdvance(4_000)).toBeGreaterThanOrEqual(3_800);
-    expect(freshAdvance(6_000)).toBeLessThanOrEqual(5_200);
-    expect(freshAdvance(60_000)).toBeLessThanOrEqual(5_200);
+    const small = fresh(4_000);
+    expect(small.read).toBeGreaterThanOrEqual(3_800);
+    expect(small.gap).toBe(0);
+    small.db.close();
+    const large = fresh(6_000);
+    expect(large.read).toBe(0);
+    expect(large.gap).toBeGreaterThanOrEqual(5_800);
+    expect(reconcileUnverifiedGap(large.db)).toBeGreaterThanOrEqual(5_800);
+    large.db.close();
   });
 
   it('post-upgrade admission starts after confirmed history and enforces a 3000ms policy', () => {
@@ -1616,6 +1625,17 @@ describe('M2 S5 capacity', () => {
     expect(seg.base_elapsed_total_ms).toBe(1_000);
     const u = unionRuntimeMs(app, 'project', 'project:rs', 20_000, () => 11_000);
     expect(u.unionMs).toBe(2_000);
+    app
+      .statement('UPDATE capacity_elapsed_clock SET elapsed_ms = 11001, perf_ms = ? WHERE id = 1')
+      .run(productionElapsedMs());
+    closeCapacityInterval(app, 'rs-a', { now: () => new Date(20_000) });
+    const closed = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'rs-a' AND end_ms IS NOT NULL ORDER BY id DESC LIMIT 1",
+      )
+      .get()!;
+    expect(closed.end_elapsed_ms).toBeGreaterThanOrEqual(11_001);
+    expect(closed.end_elapsed_ms).toBeLessThan(11_010);
   });
 
   it('checkpoint on a closed interval throws', () => {

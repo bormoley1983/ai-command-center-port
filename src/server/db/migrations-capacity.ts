@@ -158,7 +158,17 @@ export const capacitySegmentBaseMigration: Migration = {
   name: 'capacity_segment_base_s5',
   sql: [
     `ALTER TABLE capacity_segments ADD COLUMN base_elapsed_total_ms INTEGER NOT NULL DEFAULT 0`,
-    `UPDATE capacity_segments SET base_elapsed_total_ms = (SELECT elapsed_total_ms FROM capacity_intervals WHERE invocation_id = capacity_segments.invocation_id) WHERE end_ms IS NULL AND base_elapsed_total_ms = 0 AND EXISTS (SELECT 1 FROM capacity_intervals ci WHERE ci.invocation_id = capacity_segments.invocation_id AND ci.elapsed_anchor_mono_ms = capacity_segments.start_elapsed_ms)`,
+    `UPDATE capacity_segments SET base_elapsed_total_ms = (SELECT COALESCE(SUM(end_elapsed_ms - start_elapsed_ms), 0) FROM capacity_segments closed WHERE closed.invocation_id = capacity_segments.invocation_id AND closed.end_ms IS NOT NULL) WHERE end_ms IS NULL AND base_elapsed_total_ms = 0 AND EXISTS (SELECT 1 FROM capacity_segments closed WHERE closed.invocation_id = capacity_segments.invocation_id AND closed.end_ms IS NOT NULL)`,
     `UPDATE app_meta SET value = '95' WHERE key = 'schema_version'`,
+  ],
+};
+
+/** Durable hold for ambiguous fresh-handle comparable deltas: reads never advance past the stored elapsed value until an owner write reconciles the held gap. Additive only. */
+export const capacityClockUnverifiedGapMigration: Migration = {
+  version: 96,
+  name: 'capacity_clock_unverified_gap_s5',
+  sql: [
+    `ALTER TABLE capacity_elapsed_clock ADD COLUMN unverified_gap_ms INTEGER NOT NULL DEFAULT 0`,
+    `UPDATE app_meta SET value = '96' WHERE key = 'schema_version'`,
   ],
 };

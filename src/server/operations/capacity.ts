@@ -104,20 +104,56 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     // distinguish a jump from real idle time. Adopt at most 5s of unverified
     // delta (bounded in both directions), re-stamp, and let this process
     // advance thereafter only by its own monotonic delta.
-    const perfEstimate = prev
-      ? prev.elapsed + (perf - prev.perf)
-      : row && row.perf_ms >= 1e11
-        ? stored + Math.min(5_000, Math.max(0, comparable - row.perf_ms))
-        : stored;
-    advanced = Math.max(stored, perfEstimate);
+    let gap = 0;
+    if (prev) {
+      advanced = Math.max(stored, prev.elapsed + (perf - prev.perf));
+    } else if (row && row.perf_ms >= 1e11) {
+      const delta = Math.max(0, comparable - row.perf_ms);
+      if (delta <= 5_000) {
+        advanced = stored + delta;
+      } else {
+        // Ambiguous fresh-handle delta: hold it durably instead of adopting.
+        // Reads keep seeing `stored`; an owner pause/close/checkpoint
+        // reconciles the full gap (see reconcileUnverifiedGap).
+        advanced = stored;
+        gap = delta;
+      }
+    } else {
+      advanced = stored;
+    }
     app
       .statement(
-        'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ? WHERE id = 1',
+        'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
       )
-      .run(advanced, perf, comparable);
+      .run(advanced, perf, comparable, gap);
   });
   sharedClockState.set(app, { perf, elapsed: advanced });
   return advanced;
+}
+/** Owner writes only: adopt a held fresh-handle gap plus this process's monotonic delta since adoption, then clear the hold. */
+export function reconcileUnverifiedGap(app: AppDatabase): number {
+  const perf = performance.now();
+  let reconciled = 0;
+  withWriteTransaction(app, () => {
+    const row = app
+      .statement<{ elapsed_ms: number; unverified_gap_ms: number }>(
+        'SELECT elapsed_ms, unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+      )
+      .get();
+    const prev = sharedClockState.get(app);
+    const gap = row?.unverified_gap_ms ?? 0;
+    const base = row?.elapsed_ms ?? 0;
+    reconciled = gap > 0 && prev ? base + gap + Math.max(0, perf - prev.perf) : base;
+    if (gap > 0) {
+      app
+        .statement(
+          'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, unverified_gap_ms = 0 WHERE id = 1',
+        )
+        .run(reconciled);
+    }
+  });
+  sharedClockState.set(app, { perf, elapsed: reconciled });
+  return reconciled;
 }
 function hasOpenClaims(
   app: AppDatabase,
@@ -840,6 +876,9 @@ export function pauseCapacityInterval(
   invocationId: string,
   deps: CapacityDeps = {},
 ): void {
+  if (!deps.elapsedMs) {
+    reconcileUnverifiedGap(app);
+  }
   const ms = nowMs(deps);
   withWriteTransaction(app, () => {
     const row = loadInterval(app, invocationId);
@@ -922,16 +961,12 @@ export function resumeCapacityInterval(
     if (denial) {
       return { resumed: false, reason: denial.reason, pauseId: denial.pauseId };
     }
+    const resumeMono = advanceSharedElapsedClock(app, deps);
     app
       .statement(
         'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, ?, NULL, ?, ?)',
       )
-      .run(
-        invocationId,
-        floorMs(ms, row.checkpoint_at_ms),
-        advanceSharedElapsedClock(app, deps),
-        row.elapsed_total_ms,
-      );
+      .run(invocationId, floorMs(ms, row.checkpoint_at_ms), resumeMono, row.elapsed_total_ms);
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'active', started_at_ms = ?, ended_at_ms = NULL, checkpoint_at_ms = ?, elapsed_anchor_mono_ms = ? WHERE invocation_id = ?",
@@ -939,7 +974,7 @@ export function resumeCapacityInterval(
       .run(
         floorMs(ms, row.checkpoint_at_ms),
         floorMs(ms, row.checkpoint_at_ms),
-        advanceSharedElapsedClock(app, deps),
+        resumeMono,
         invocationId,
       );
     return { resumed: true };
@@ -950,6 +985,9 @@ export function checkpointCapacityInterval(
   invocationId: string,
   deps: CapacityDeps = {},
 ): { checkpointed: true; paused: boolean; pauseId?: number } {
+  if (!deps.elapsedMs) {
+    reconcileUnverifiedGap(app);
+  }
   const ms = nowMs(deps);
   return withWriteTransaction(app, () => {
     const row = loadInterval(app, invocationId);
@@ -1026,6 +1064,9 @@ export function closeCapacityInterval(
   invocationId: string,
   deps: CapacityDeps = {},
 ): void {
+  if (!deps.elapsedMs) {
+    reconcileUnverifiedGap(app);
+  }
   const ms = nowMs(deps);
   withWriteTransaction(app, () => {
     const row = loadInterval(app, invocationId);
