@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { AttachmentList } from './AttachmentList.js';
+import {
+  fetchAttachments,
+  uploadAttachmentFile,
+  type ComposerAttachment,
+} from './attachments-api.js';
 import {
   ConversationApiError,
   fetchDraft,
@@ -33,6 +39,8 @@ export function ConversationPanel({
   const [status, setStatus] = useState<DraftStatus>('idle');
   const [error, setError] = useState<string | null>(null);
   const [queued, setQueued] = useState<QueuedMessage[]>([]);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [confirmationNeeded, setConfirmationNeeded] = useState(false);
   const revisionRef = useRef(0);
   const textRef = useRef('');
   // Bumped when a queue submission takes ownership of the composer: any
@@ -40,6 +48,27 @@ export function ConversationPanel({
   // resurrect the queued text as a durable draft.
   const draftGenerationRef = useRef(0);
 
+  const addDroppedOrPasted = useCallback(
+    async (files: File[]) => {
+      for (const file of files) {
+        try {
+          const rec = await uploadAttachmentFile(projectId, cardId, file);
+          setAttachments((prev) => [...prev, { ...rec, uploadState: 'ready' as const }]);
+        } catch (e) {
+          setError(e instanceof Error ? e.message : 'Upload failed.');
+        }
+      }
+    },
+    [projectId, cardId],
+  );
+  const loadAttachments = useCallback(async () => {
+    try {
+      const { attachments: loaded } = await fetchAttachments(projectId, cardId);
+      setAttachments(loaded.map((a) => ({ ...a, uploadState: 'ready' as const })));
+    } catch {
+      /* shown on next load */
+    }
+  }, [projectId, cardId]);
   const loadQueued = useCallback(async () => {
     try {
       setQueued((await fetchQueuedMessages(projectId, cardId)).messages ?? []);
@@ -81,11 +110,12 @@ export function ConversationPanel({
       }
       await loadHistory();
       await loadQueued();
+      await loadAttachments();
     })();
     return (): void => {
       cancelled = true;
     };
-  }, [projectId, cardId, purpose, loadHistory, loadQueued]);
+  }, [projectId, cardId, purpose, loadHistory, loadQueued, loadAttachments]);
 
   useEffect(() => {
     if (status !== 'unsaved') {
@@ -146,8 +176,32 @@ export function ConversationPanel({
                   : ''}
         </span>
       </label>
+      <AttachmentList
+        projectId={projectId}
+        cardId={cardId}
+        attachments={attachments}
+        onChange={setAttachments}
+        onError={setError}
+      />
+      {confirmationNeeded && (
+        <p role="status">
+          Attachment-only submission queued: confirm what should be analyzed before it is used.
+        </p>
+      )}
       <textarea
         aria-label="Draft"
+        onPaste={(ev) => {
+          const files = Array.from(ev.clipboardData?.files ?? []);
+          if (files.length > 0) {
+            ev.preventDefault();
+            void addDroppedOrPasted(files);
+          }
+        }}
+        onDrop={(ev) => {
+          ev.preventDefault();
+          void addDroppedOrPasted(Array.from(ev.dataTransfer.files));
+        }}
+        onDragOver={(ev) => ev.preventDefault()}
         value={text}
         onChange={(ev) => {
           textRef.current = ev.target.value;
@@ -174,8 +228,14 @@ export function ConversationPanel({
             `queue-${String(Date.now())}-${String(Math.random())}`,
             purpose,
             submittedRevision,
+            ((): number[] | undefined => {
+              const ids = attachments.filter((a) => a.uploadState === 'ready').map((a) => a.id);
+              return ids.length > 0 ? ids : undefined;
+            })(),
           )
-            .then(async () => {
+            .then(async (result) => {
+              setConfirmationNeeded(result.requiresConfirmation === true);
+              setAttachments([]);
               // Only clear if the user has not typed a newer draft while
               // the enqueue was pending; newer text owns the composer.
               if (
@@ -215,7 +275,7 @@ export function ConversationPanel({
               setError('Could not queue message.');
             });
         }}
-        disabled={text.trim().length === 0}
+        disabled={text.trim().length === 0 && attachments.every((a) => a.uploadState !== 'ready')}
       >
         Queue follow-up
       </button>

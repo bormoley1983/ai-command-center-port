@@ -150,7 +150,8 @@ export function enqueueMessage(
   clientIntent: string,
   purpose?: string,
   expectedDraftRevision?: number,
-): Promise<{ message: QueuedMessage }> {
+  attachmentIds?: number[],
+): Promise<{ message: QueuedMessage; attachments?: unknown[]; requiresConfirmation?: boolean }> {
   const headers = csrfHeaders();
   headers['idempotency-key'] = clientIntent;
   return request(`/api/v1/cards/${String(cardId)}/messages`, {
@@ -161,6 +162,7 @@ export function enqueueMessage(
       body,
       deliveryKind: 'queued',
       ...(purpose !== undefined ? { purpose, expectedDraftRevision } : {}),
+      ...(attachmentIds !== undefined && attachmentIds.length > 0 ? { attachmentIds } : {}),
     }),
   });
 }
