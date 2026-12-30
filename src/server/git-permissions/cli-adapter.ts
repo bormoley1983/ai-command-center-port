@@ -125,6 +125,10 @@ function readIndexEntry(worktreePath: string, path: string): IndexEntry | undefi
 export class GitCliAdapter implements GitAdapter {
   /** Set by the service before perform(): sidecar path for the publishing child pid. */
   publicationSidecarPath?: string;
+  /** Durable attempt proof set by the service before perform(). */
+  publicationProofPath?: string;
+  /** Nonce matching the proof file's nonce. */
+  publicationProofNonce?: string;
   constructor(private readonly worktreePath: string) {}
   /**
    * Push via a Node helper that spawns git, records the child pid to
@@ -140,25 +144,55 @@ export class GitCliAdapter implements GitAdapter {
       return;
     }
     const sidecar = this.publicationSidecarPath;
+    const proofPath = this.publicationProofPath ?? '';
+    const proofNonce = this.publicationProofNonce ?? '';
     const helper = `
       const { spawn } = require('node:child_process');
       const fs = require('node:fs');
       // With node -e, argv[0] is node and argv[1] is the first
-      // argument after the script, so slice(1) yields [cwd, sidecar, ...].
-      const [cwd, sidecar, ...gitArgs] = process.argv.slice(1);
+      // argument after the script, so slice(1) yields [cwd, sidecar, proofPath, proofNonce, ...].
+      const [cwd, sidecar, proofPath, proofNonce, ...gitArgs] = process.argv.slice(1);
+      const writeAtomic = (target, value) => {
+        const tmp = target + '.tmp-' + process.pid;
+        fs.writeFileSync(tmp, String(value));
+        fs.renameSync(tmp, target);
+      };
+      const proofOk = () => {
+        if (!proofPath) return true;
+        try {
+          const p = JSON.parse(fs.readFileSync(proofPath, 'utf8'));
+          return p.nonce === proofNonce && p.state === 'disclosed';
+        } catch { return false; }
+      };
+      const markProof = (state) => {
+        if (!proofPath) return;
+        try {
+          const p = JSON.parse(fs.readFileSync(proofPath, 'utf8'));
+          if (p.nonce === proofNonce) writeAtomic(proofPath, JSON.stringify({ ...p, state }));
+        } catch {}
+      };
+      // Launch gate BEFORE publication: durable attempt ownership
+      // must be disclosed and match our nonce, or git never starts.
+      // The gate is re-checked immediately before spawn, so a
+      // suspended helper cannot publish after its attempt was
+      // cancelled or revoked.
+      if (!proofOk()) { markProof('cancelled'); process.exit(1); }
       // Durable handshake BEFORE publication: publish this helper's
-      // pid first, so a reconciler sees a live owner even if the
-      // server dies while the helper is starting. A failed write
-      // aborts before git is spawned at all.
-      try { fs.writeFileSync(sidecar, String(process.pid)); } catch { process.exit(1); }
+      // pid first, atomically, so a reconciler sees a live owner even
+      // if the server dies while the helper is starting. A failed
+      // write aborts before git is spawned at all.
+      try { writeAtomic(sidecar, String(process.pid)); } catch { markProof('cancelled'); process.exit(1); }
+      if (!proofOk()) { markProof('cancelled'); process.exit(1); }
       let child;
-      try { child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }); } catch { process.exit(1); }
-      if (child.pid !== undefined) { try { fs.writeFileSync(sidecar, String(child.pid)); } catch {} }
-      child.on('exit', (code) => { try { fs.writeFileSync(sidecar + '.status', String(code ?? -1)); } catch {} process.exit(code ?? 1); });
-      child.on('error', () => { try { fs.writeFileSync(sidecar + '.status', '-2'); } catch {} process.exit(1); });
+      // Drain git output: stdio ignore prevents a verbose pre-push
+      // hook or remote progress from blocking on a full pipe buffer.
+      try { child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'ignore', 'ignore'] }); } catch { markProof('cancelled'); process.exit(1); }
+      if (child.pid !== undefined) { try { writeAtomic(sidecar, String(child.pid)); } catch {} }
+      child.on('exit', (code) => { try { writeAtomic(sidecar + '.status', String(code ?? -1)); } catch {} markProof(code === 0 ? 'finished' : 'cancelled'); process.exit(code ?? 1); });
+      child.on('error', () => { try { writeAtomic(sidecar + '.status', '-2'); } catch {} markProof('cancelled'); process.exit(1); });
     `;
     try {
-      execFileSync(process.execPath, ['-e', helper, cwd, sidecar, ...args], {
+      execFileSync(process.execPath, ['-e', helper, cwd, sidecar, proofPath, proofNonce, ...args], {
         cwd,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],

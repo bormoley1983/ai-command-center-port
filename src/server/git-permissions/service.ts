@@ -43,6 +43,10 @@ export type RemoteObservation =
 export interface GitAdapter {
   /** Optional sidecar path set by the service before perform(): the adapter writes the publishing child's pid there. */
   publicationSidecarPath?: string;
+  /** Durable attempt proof set by the service before perform(): the adapter verifies it before git can start. */
+  publicationProofPath?: string;
+  /** Nonce matching the proof file's nonce. */
+  publicationProofNonce?: string;
   perform(p: GitPreview): void;
   observeRemoteTip(p: GitPreview): string | null;
   observeRemoteTipState?(p: GitPreview): RemoteObservation;
@@ -316,6 +320,31 @@ export class GitPermissionService {
    * always fences; a live server fences unless it has been stuck in
    * `finalizing` past the grace period (retry bound exhausted).
    */
+  /** Proof state for an attempt: 'disclosed' while the helper may still start git, 'finished'/'cancelled' once it has ended. */
+  private proofState(attemptId: string): 'disclosed' | 'finished' | 'cancelled' | undefined {
+    try {
+      const parsed = JSON.parse(
+        readFileSync(join(dirname(this.path), `publication-${attemptId}.proof`), 'utf8'),
+      ) as { state?: unknown };
+      return parsed.state === 'disclosed' ||
+        parsed.state === 'finished' ||
+        parsed.state === 'cancelled'
+        ? parsed.state
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  private writeProof(
+    attemptId: string,
+    state: 'disclosed' | 'finished' | 'cancelled',
+    nonce: string,
+  ): void {
+    const target = join(dirname(this.path), `publication-${attemptId}.proof`);
+    const tmp = `${target}.tmp-${process.pid}-${randomUUID()}`;
+    writeFileSync(tmp, JSON.stringify({ attemptId, nonce, state }));
+    renameSync(tmp, target);
+  }
   private sidecarPid(attemptId: string): number | undefined {
     try {
       const raw = readFileSync(
@@ -349,14 +378,12 @@ export class GitPermissionService {
     if (marker.stage === 'finalizing' && marker.finalizingSince !== undefined) {
       return nowMs - marker.finalizingSince <= this.finalizationGraceMs;
     }
-    // Recovery independent of finalization: a dispatching marker
-    // older than the grace period with no live publishing child can
-    // only be stranded by retry exhaustion (perform() is synchronous,
-    // so no reconciler could run while it was still in flight in this
-    // process). Treat it as terminated so reconciliation can proceed.
-    if (marker.startedAt !== undefined && nowMs - marker.startedAt > this.finalizationGraceMs) {
-      return false;
-    }
+    // A live server pid fences while dispatching regardless of age:
+    // preflight (ls-remote) may legitimately outlast the grace
+    // period, and only this process knows whether perform() has
+    // returned. Termination is established by a dead pid, a live
+    // publishing child, or a terminal attempt proof (checked by the
+    // caller before releasing).
     return true;
   }
   /** Canonical preview: when a registry is configured, the worktree comes from the registry, never the caller. */
@@ -604,6 +631,16 @@ export class GitPermissionService {
     const sidecarPath =
       p.kind === 'push' ? join(dirname(this.path), `publication-${attemptId}.pid`) : undefined;
     adapter.publicationSidecarPath = sidecarPath;
+    // Durable attempt proof, written before dispatch: the helper
+    // must verify it before git can start, and reconciliation may
+    // release the hold only once it is terminal.
+    const proofNonce = p.kind === 'push' ? randomUUID() : undefined;
+    if (p.kind === 'push') {
+      this.writeProof(attemptId, 'disclosed', proofNonce!);
+    }
+    adapter.publicationProofPath =
+      p.kind === 'push' ? join(dirname(this.path), `publication-${attemptId}.proof`) : undefined;
+    adapter.publicationProofNonce = proofNonce;
     try {
       adapter.perform(p);
       // Best-effort: mirror the sidecar pid into the marker for
@@ -659,6 +696,15 @@ export class GitPermissionService {
       throw err instanceof Error ? err : new Error('Git adapter failed');
     }
     adapter.publicationSidecarPath = undefined;
+    adapter.publicationProofPath = undefined;
+    adapter.publicationProofNonce = undefined;
+    if (p.kind === 'push' && proofNonce) {
+      // Publication has returned; close the proof if the helper has
+      // not already marked it terminal.
+      if (this.proofState(attemptId) === 'disclosed') {
+        this.writeProof(attemptId, 'finished', proofNonce);
+      }
+    }
     if (p.kind !== 'push') {
       finalizeWithRetry(() =>
         withLock(this.path, () => {
@@ -746,11 +792,14 @@ export class GitPermissionService {
       const s = loadState(this.path);
       const active = s.activePushes[binding];
       if (active) {
-        // Block while the publishing child is alive, while the server
-        // owner is live, or while a finalizing marker is within the
-        // grace period. Only then is termination established; retain
-        // the hold for trusted observation and remember the attempt.
-        if (this.isMarkerLive(active)) {
+        // A disclosed attempt proof means the helper may still start
+        // git (it re-verifies the proof at launch); only a terminal
+        // proof, or no proof, lets termination be established. Block
+        // while the publishing child is alive, while the server owner
+        // is live, or while a finalizing marker is within the grace
+        // period. Only then is termination established; retain the
+        // hold for trusted observation and remember the attempt.
+        if (this.proofState(active.attemptId) === 'disclosed' || this.isMarkerLive(active)) {
           throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
         }
         delete s.activePushes[binding];

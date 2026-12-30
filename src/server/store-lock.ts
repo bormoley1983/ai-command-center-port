@@ -59,29 +59,35 @@ function readClaimRecord(claim: string): ClaimRecord | null {
   }
 }
 /**
- * Ownership-safe removal: atomically rename `path` to a unique
- * quarantine name (only one contender wins the rename), then delete
- * the quarantined file only when its token matches the owner's.
- * A suspended reclaimer that wakes after another contender has
- * replaced the claim therefore cannot delete the successor's claim.
+ * Detach `path` to a unique quarantine name and verify the detached
+ * record matches `expected`. Only the contender whose rename wins
+ * sees the file; a suspended contender that resumes after a
+ * successor has recreated the canonical path only ever touches its
+ * own quarantine, never the successor's file. Returns true when the
+ * detached record matched (caller may delete the quarantine), and
+ * restores the file when the record did not match and the canonical
+ * path is still free.
  */
-function removeOwned(path: string, expectedToken: unknown): void {
+function detachAndVerify(path: string, expected: string): boolean {
   const quarantine = `${path}.quarantine-${randomUUID()}`;
   try {
     renameSync(path, quarantine);
   } catch {
-    return; // already gone or taken by another contender
+    return false; // already gone or taken by another contender
   }
   try {
-    const record = JSON.parse(readFileSync(quarantine, 'utf8')) as { token?: unknown };
-    if (record.token === expectedToken) {
-      rmSync(quarantine, { force: true });
+    if (readFileSync(quarantine, 'utf8') === expected) {
+      return true;
     }
-    // Mismatched token: leave the quarantined file; never delete a
-    // successor's claim.
   } catch {
-    /* unreadable quarantined record: leave it, do not delete blindly */
+    /* unreadable detached record: restore if possible, never delete blindly */
   }
+  try {
+    renameSync(quarantine, path);
+  } catch {
+    /* canonical path now occupied by a successor; leave the quarantine */
+  }
+  return false;
 }
 function pidAlive(pid: number): boolean {
   try {
@@ -167,42 +173,40 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       if (!stale) {
         throw new StoreLockedError(lockedMessage);
       }
-      // A single fixed claim path: only one contender can win the
-      // exclusive create, so only one may reclaim the observed lock.
-      // The claim carries an owner pid and token: a suspended reclaimer
-      // can never lose its claim by age alone, and release removes the
-      // claim only when the on-disk token is still ours.
-      const claim = `${lock}.claim`;
+      // Recovery claim: a unique file per contender (never a shared
+      // path a suspended contender could detach from a successor).
+      // The claim records intent only; the reclaim itself detaches
+      // the lock to a unique quarantine and verifies the detached
+      // record, so at most one contender can detach a given lock and
+      // a paused contender only ever touches its own quarantine.
+      const claim = `${lock}.claim-${process.pid}-${token}`;
       if (
         !publishExclusive(claim, JSON.stringify({ pid: process.pid, token, at: Date.now() }), token)
       ) {
-        // Another contender owns recovery. Reclaim its claim only when
-        // its owner pid is provably dead (never by age alone) and the
-        // record still carries the same token on re-read; a live owner
-        // keeps the claim until it finishes or dies.
-        const claimRecord = readClaimRecord(claim);
-        if (claimRecord && typeof claimRecord.pid === 'number' && !pidAlive(claimRecord.pid)) {
-          removeOwned(claim, claimRecord.token);
-        }
         continue;
       }
-      const claimOwned = true;
       try {
-        // Remove the observed lock only while we still own the claim
-        // and the record is still the one we observed.
-        const claimRecord = readClaimRecord(claim);
+        // Re-verify our own claim is intact before detaching.
+        if (readClaimRecord(claim)?.token !== token) {
+          continue;
+        }
+        // Detach the observed lock only if it is still the record we
+        // observed; detachAndVerify restores a mismatched detach.
+        const observedRaw = readFileSync(lock, 'utf8');
         if (
-          claimRecord?.token === token &&
-          JSON.stringify(readLockRecord(lock)) === JSON.stringify(observed)
+          JSON.stringify(JSON.parse(observedRaw)) === JSON.stringify(observed) &&
+          detachAndVerify(lock, observedRaw)
         ) {
           rmSync(lock, { force: true });
         }
       } finally {
-        if (claimOwned) {
-          const claimRecord = readClaimRecord(claim);
-          if (claimRecord?.token === token) {
-            removeOwned(claim, token);
-          }
+        // Mark the claim done; unique claim files are never removed
+        // by anyone else, so a suspended contender cannot detach a
+        // successor's claim.
+        try {
+          publishExclusive(`${claim}.done`, JSON.stringify({ token }), token);
+        } catch {
+          /* best effort */
         }
       }
       continue;
