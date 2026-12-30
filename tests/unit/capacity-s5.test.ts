@@ -1053,7 +1053,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('91');
+    ).toBe('92');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,

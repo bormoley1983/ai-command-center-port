@@ -97,9 +97,7 @@ export const capacityElapsedClockStampMigration: Migration = {
   sql: [
     `ALTER TABLE capacity_elapsed_clock ADD COLUMN wall_ms INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE capacity_elapsed_clock ADD COLUMN perf_ms INTEGER NOT NULL DEFAULT 0`,
-    `UPDATE capacity_segments SET end_elapsed_ms = start_elapsed_ms + (end_ms - start_ms) WHERE end_ms IS NOT NULL AND end_elapsed_ms = end_ms AND end_elapsed_ms <> start_elapsed_ms + (end_ms - start_ms)`,
     `UPDATE capacity_intervals SET elapsed_checkpoint_ms = checkpoint_at_ms WHERE elapsed_checkpoint_ms IS NULL AND state IN ('active','uncertain')`,
-    `UPDATE capacity_intervals SET elapsed_total_ms = MAX(0, checkpoint_at_ms - started_at_ms) WHERE state IN ('active','uncertain') AND elapsed_total_ms = 0 AND elapsed_anchor_mono_ms IS NULL`,
     `UPDATE app_meta SET value = '90' WHERE key = 'schema_version'`,
   ],
 };
@@ -111,5 +109,15 @@ export const capacityElapsedEndRepairCorrectionMigration: Migration = {
   sql: [
     `UPDATE capacity_segments SET end_elapsed_ms = end_ms WHERE end_ms IS NOT NULL AND end_elapsed_ms = MAX(0, end_ms - start_ms)`,
     `UPDATE app_meta SET value = '91' WHERE key = 'schema_version'`,
+  ],
+};
+
+/** Normalize closed segments whose elapsed ends were overwritten by v89. */
+export const capacityElapsedSegmentNormalizeMigration: Migration = {
+  version: 92,
+  name: 'capacity_elapsed_segment_normalize_s5',
+  sql: [
+    `UPDATE capacity_segments SET end_elapsed_ms = start_elapsed_ms + (end_ms - start_ms) WHERE end_ms IS NOT NULL AND end_elapsed_ms = end_ms AND end_elapsed_ms <> start_elapsed_ms + (end_ms - start_ms)`,
+    `UPDATE app_meta SET value = '92' WHERE key = 'schema_version'`,
   ],
 };

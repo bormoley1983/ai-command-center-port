@@ -665,6 +665,20 @@ export function admitCapacity(
     if (denial) {
       return denial;
     }
+    if (
+      !deps.elapsedMs &&
+      !sharedClockState.has(app) &&
+      policiesFor(app, input).some((pol) => pol.runtimeMs !== null)
+    ) {
+      const row = app
+        .statement<{ elapsed_ms: number }>(
+          'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get();
+      if (row && row.elapsed_ms > 0) {
+        return { admitted: false, reason: 'paused' };
+      }
+    }
     const id = Number(
       app
         .statement(
@@ -761,7 +775,7 @@ export function pauseCapacityInterval(
       .statement(
         'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
       )
-      .run(end, mono, invocationId);
+      .run(end, Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0), invocationId);
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
@@ -859,7 +873,7 @@ export function checkpointCapacityInterval(
           .statement(
             'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
           )
-          .run(effective, mono, invocationId);
+          .run(effective, Math.max(mono, row.elapsed_checkpoint_ms ?? 0), invocationId);
         app
           .statement(
             "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
@@ -901,7 +915,7 @@ export function closeCapacityInterval(
         .statement(
           'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
         )
-        .run(end, mono, invocationId);
+        .run(end, Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0), invocationId);
     }
     app
       .statement(
