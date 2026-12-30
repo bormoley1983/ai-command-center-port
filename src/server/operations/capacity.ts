@@ -87,7 +87,6 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
   }
   const perf = performance.now();
   const comparable = productionElapsedMs();
-  const wall = (deps.now?.() ?? new Date()).getTime();
   let advanced = 0;
   withWriteTransaction(app, () => {
     const row = app
@@ -100,9 +99,19 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     // Persist only the wall-epoch comparable stamp (never a bare performance.now()
     // epoch, which differs per process). Trust it only if epoch-like (>= 1e11);
     // a legacy small perf stamp is treated as unstamped and re-anchored at stored.
+    // Distrust a large comparable delta when this process is younger (raw
+    // performance.now()) than the stamp's raw perf: that pattern indicates a
+    // host wall-clock jump between process starts, not real elapsed work.
+    // Re-anchor at stored elapsed instead of persisting the jump.
+    const untrustedJump =
+      !prev &&
+      row !== undefined &&
+      row.perf_ms >= 1e11 &&
+      comparable - row.perf_ms > 5_000 &&
+      perf < row.wall_ms;
     const perfEstimate = prev
       ? prev.elapsed + (perf - prev.perf)
-      : row && row.perf_ms >= 1e11
+      : row && row.perf_ms >= 1e11 && !untrustedJump
         ? stored + Math.max(0, comparable - row.perf_ms)
         : stored;
     advanced = Math.max(stored, perfEstimate);
@@ -110,7 +119,7 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       .statement(
         'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ? WHERE id = 1',
       )
-      .run(advanced, wall, comparable);
+      .run(advanced, perf, comparable);
   });
   sharedClockState.set(app, { perf, elapsed: advanced });
   return advanced;

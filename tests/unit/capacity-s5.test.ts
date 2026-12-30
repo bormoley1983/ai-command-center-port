@@ -1275,4 +1275,110 @@ describe('M2 S5 capacity', () => {
         .get()!.perf_ms,
     ).toBeGreaterThanOrEqual(1e11);
   });
+
+  it('mixed upgrade with default clock does not let a far uncertain checkpoint advance live claims', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    const insertInterval = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+      elapsedTotal: number,
+      anchor: number | null,
+    ) => {
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:md', ?, ?, ?, ?, 424242, ?, ?, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint, elapsedTotal, anchor);
+      app
+        .statement(
+          'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)',
+        )
+        .run(id, start, end);
+    };
+    insertInterval('md-a', 'closed', 10_000, 11_000, 11_000, 1_000, null);
+    insertInterval('md-b', 'closed', 12_000, 13_000, 13_000, 1_000, null);
+    insertInterval('md-c', 'closed', 10_500, 11_500, 11_500, 1_000, null);
+    insertInterval('md-d', 'active', 10_000, null, 12_500, 2_500, 2_500);
+    insertInterval('md-e', 'uncertain', 30_000, null, 30_400, 0, null);
+    runMigrations(app, allMigrations);
+    expect(
+      app
+        .statement<{ elapsed_ms: number }>(
+          'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.elapsed_ms,
+    ).toBeLessThanOrEqual(3_000);
+    expect(checkpointCapacityInterval(app, 'md-d', { now: () => new Date(12_600) })).toMatchObject({
+      checkpointed: true,
+      paused: false,
+    });
+    pauseCapacityInterval(app, 'md-d', { now: () => new Date(12_700) });
+    const seg = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'md-d'",
+      )
+      .get()!;
+    expect(seg.end_elapsed_ms).toBeGreaterThanOrEqual(2_500);
+    expect(seg.end_elapsed_ms).toBeLessThan(3_100);
+    const mu = unionRuntimeMs(app, 'project', 'project:md', 13_400, () => 3_400);
+    expect(mu.unionMs).toBeGreaterThan(3_399);
+    expect(mu.unionMs).toBeLessThan(3_401);
+    expect(mu.aggregateMs).toBeGreaterThanOrEqual(5_900);
+    expect(mu.aggregateMs).toBeLessThanOrEqual(6_401);
+  });
+
+  it('v85 upgrade backfills disjoint uncertain claims on the historical offset alongside closed history', () => {
+    const v85 = allMigrations.filter((m) => m.version <= 85);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v85);
+    const insertInterval = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+    ) => {
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, created_at) VALUES (?, 's', 'admit', ?, 'project:du', ?, ?, ?, ?, 424242, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint);
+    };
+    insertInterval('du-a', 'closed', 10_000, 11_000, 11_000);
+    insertInterval('du-b', 'uncertain', 20_000, null, 20_400);
+    insertInterval('du-c', 'uncertain', 30_000, null, 30_400);
+    runMigrations(app, allMigrations);
+    expect(unionRuntimeMs(app, 'project', 'project:du', 20_000)).toEqual({
+      unionMs: 1_800,
+      aggregateMs: 1_800,
+    });
+  });
+
+  it('fresh handle distrusts a large comparable delta from a younger process (wall jump)', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('wj-a', 's', 'admit', 'k-wj-a', 'project:wj', 'active', 10000, NULL, 10000, 1, 0, 100, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) VALUES (?, ?, NULL, 0)',
+      )
+      .run('wj-a', 10_000);
+    app
+      .statement(
+        'UPDATE capacity_elapsed_clock SET elapsed_ms = 100, perf_ms = ?, wall_ms = 100000 WHERE id = 1',
+      )
+      .run(Date.now() - 60_000);
+    const u = unionRuntimeMs(app, 'project', 'project:wj', 10_300);
+    expect(u.unionMs).toBeLessThan(1_000);
+    expect(u.unionMs).toBeGreaterThanOrEqual(100);
+  });
 });
