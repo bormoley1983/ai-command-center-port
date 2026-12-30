@@ -6,6 +6,7 @@ import type { AppDatabase } from '../db/database.js';
 import { requireSession } from './auth.js';
 import type { SessionDeps } from '../auth/sessions.js';
 import { buildActiveRunsView } from '../operations/active-runs.js';
+import { getCapacityStatus } from '../operations/capacity.js';
 
 export class OperationsFilterError extends Error {
   readonly statusCode = 400;
@@ -41,4 +42,27 @@ export async function operationsRoutes(
       return buildActiveRunsView(options.db, { projectId, now: options.now });
     },
   );
+  server.get<{
+    Querystring: { projectId?: string; taskId?: string; planId?: string; parentId?: string };
+  }>('/api/v1/operations/capacity', { preHandler: guard }, async (request) => {
+    const key = (v: string | undefined, prefix: string): string | undefined => {
+      if (v === undefined) {
+        return undefined;
+      }
+      if (!/^\d+$/.test(v)) {
+        throw new OperationsFilterError(`${prefix} must be a non-negative integer.`);
+      }
+      return `${prefix}:${v}`;
+    };
+    return getCapacityStatus(
+      options.db,
+      {
+        projectKey: key(request.query.projectId, 'project'),
+        taskKey: key(request.query.taskId, 'task'),
+        planKey: key(request.query.planId, 'plan'),
+        parentKey: key(request.query.parentId, 'parent'),
+      },
+      { now: options.now },
+    );
+  });
 }

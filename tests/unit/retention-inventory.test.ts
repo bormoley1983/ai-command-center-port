@@ -26,6 +26,12 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 const EXPECTED_TABLES = [
   'accounts',
   'app_meta',
+  'capacity_extensions',
+  'capacity_intervals',
+  'capacity_pauses',
+  'capacity_platform_evidence',
+  'capacity_policies',
+  'capacity_waits',
   'attempts',
   'cards',
   'command_approvals',
@@ -134,7 +140,7 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 83 inventoried tables — no more, no less', () => {
+  it('creates exactly the 89 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 

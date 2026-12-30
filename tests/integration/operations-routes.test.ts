@@ -110,4 +110,31 @@ describe('GET /api/v1/operations/active-runs', () => {
     });
     expect(bad.statusCode).toBe(400);
   });
+  it('capacity endpoint: unlimited default, malformed id rejected', async () => {
+    const server = await build();
+    const jar = await signIn(server);
+    const ok = await server.inject({
+      method: 'GET',
+      url: '/api/v1/operations/capacity?projectId=1',
+      headers: headers(jar),
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({
+      effective: { concurrency: null, runtimeMs: null },
+      remaining: { concurrency: null, runtimeMs: null },
+      pauses: [],
+    });
+    expect(
+      (
+        await server.inject({
+          method: 'GET',
+          url: '/api/v1/operations/capacity?projectId=x',
+          headers: headers(jar),
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (await server.inject({ method: 'GET', url: '/api/v1/operations/capacity' })).statusCode,
+    ).toBe(401);
+  });
 });
