@@ -9,8 +9,11 @@ import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   admitCapacity,
+  advanceSharedElapsedClock,
   checkpointCapacityInterval,
+  closeCapacityInterval,
   getCapacityStatus,
+  productionElapsedMs,
   recordCapacityWait,
   unionRuntimeMs,
   pauseCapacityInterval,
@@ -328,5 +331,50 @@ describe('capacity across independent file-backed connections', () => {
     expect(resumeCapacityInterval(h2, 'rh-a', { now: () => new Date(12_000) }).resumed).toBe(true);
     h1.close();
     h2.close();
+  });
+
+  it('held gap survives a second handle and direct close after reopen reconciles it', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement('DELETE FROM capacity_elapsed_clock').run();
+    h1.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms, unverified_gap_ms) VALUES (1, 0, 0, ?, 0)',
+    ).run(productionElapsedMs() - 10_000);
+    expect(advanceSharedElapsedClock(h1, {})).toBe(0);
+    const h2 = openDatabase({ path });
+    // Second handle must not adopt or erase the persisted hold.
+    expect(advanceSharedElapsedClock(h2, {})).toBe(0);
+    const gapAfterSecond = h2
+      .statement<{ unverified_gap_ms: number }>(
+        'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+      )
+      .get()!.unverified_gap_ms;
+    expect(gapAfterSecond).toBeGreaterThanOrEqual(9_800);
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's1', invocationId: 'gap-a', idempotencyKey: 'k-gap-a' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    h1.close();
+    h2.close();
+    const h3 = openDatabase({ path });
+    // Direct close as the first operation after reopen reconciles the hold.
+    closeCapacityInterval(h3, 'gap-a', { now: () => new Date(1_000) });
+    const row = h3
+      .statement<{ elapsed_total_ms: number }>(
+        "SELECT elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'gap-a'",
+      )
+      .get()!;
+    expect(row.elapsed_total_ms).toBeGreaterThanOrEqual(9_800);
+    expect(
+      h3
+        .statement<{ unverified_gap_ms: number }>(
+          'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.unverified_gap_ms,
+    ).toBe(0);
+    h3.close();
   });
 });

@@ -1785,6 +1785,65 @@ describe('M2 S5 capacity', () => {
     expect(unionRuntimeMs(app, 'project', 'project:zero', 20_000).unionMs).toBe(400);
   });
 
+  it('invalid owner write does not commit a gap adoption', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms, unverified_gap_ms) VALUES (1, 0, 0, ?, 0)',
+    ).run(productionElapsedMs() - 60_000);
+    expect(advanceSharedElapsedClock(db, {})).toBe(0);
+    expect(() => checkpointCapacityInterval(db, 'no-such', { now: () => new Date(1) })).toThrow();
+    const row = db
+      .statement<{ unverified_gap_ms: number; elapsed_ms: number }>(
+        'SELECT unverified_gap_ms, elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+      )
+      .get()!;
+    expect(row.elapsed_ms).toBe(0);
+    expect(row.unverified_gap_ms).toBeGreaterThanOrEqual(59_800);
+    db.close();
+  });
+
+  it('checkpoint split survives restart without merging the idle gap', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    const ins = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+    ) =>
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:rs2', ?, ?, ?, ?, 1, ?, NULL, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint, end === null ? 0 : end - start);
+    ins('rs2-d', 'active', 0, null, 2500);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('rs2-d', 0);
+    ins('rs2-e', 'uncertain', 20000, null, 20400);
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run('rs2-e', 20000);
+    runMigrations(app, allMigrations);
+    checkpointCapacityInterval(app, 'rs2-d', { elapsedMs: () => 3_100 });
+    checkpointCapacityInterval(app, 'rs2-d', { elapsedMs: () => 21_000 });
+    reconcileCapacityOnRestart(app, {
+      now: () => new Date(30_000),
+      isProcessAlive: () => false,
+    });
+    // 2500 confirmed + 600 continuation + 400 from rs2-e; the 17900 idle gap is excluded.
+    expect(unionRuntimeMs(app, 'project', 'project:rs2', 30_000, () => 21_000).unionMs).toBe(3_500);
+  });
+
   it('held gap survives repeated reads and reconcile preserves prior monotonic sample', () => {
     const db = openDatabase({ path: ':memory:' });
     runMigrations(db, allMigrations);
