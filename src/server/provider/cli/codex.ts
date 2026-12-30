@@ -1718,9 +1718,14 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       const { execFile } = await import('node:child_process');
       const script = buildTreeSnapshotScript(rootPid);
       const out = await new Promise<string>((resolvePromise, rejectPromise) => {
+        // Bound the spawn: PowerShell+CIM startup is ~0.4-1.3s locally
+        // but unbounded under full-suite CPU contention, which used
+        // to hang cancel past the test timeout. A timeout rejects
+        // into the catch below and fails closed (null snapshot).
         execFile(
           'powershell.exe',
           ['-NoProfile', '-NonInteractive', '-Command', script],
+          { timeout: 3000, killSignal: 'SIGKILL' },
           (err, stdout) => (err ? rejectPromise(err) : resolvePromise(stdout)),
         );
       });

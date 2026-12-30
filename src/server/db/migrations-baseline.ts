@@ -85,6 +85,7 @@ import { reviewCompletionSnapshotMigration } from './migrations-review-completio
 import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 import { attachmentsMigration } from './migrations-attachments.js';
+import { preferencesMigration } from './migrations-preferences.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -177,4 +178,5 @@ export const allMigrations: readonly Migration[] = [
   accessExpansionEventsMigration,
   accessRevisionsMigration,
   attachmentsMigration,
+  preferencesMigration,
 ];
