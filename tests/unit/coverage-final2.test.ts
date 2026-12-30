@@ -166,6 +166,7 @@ describe('s3s4 route dispatch failure', () => {
     await app.register(s3s4Routes, {
       stateDir: join(mkdtempSync(join(tmpdir(), 'fin2-')), 'st'),
       assistanceConfig: { assistanceEnabled: true },
+      budgetReader: () => 1,
       provider: async () => {
         throw new Error('provider down');
       },
@@ -191,6 +192,7 @@ describe('s3s4 route missing-field branches', () => {
     await app.register(s3s4Routes, {
       stateDir: join(mkdtempSync(join(tmpdir(), 'fin3-')), 'st'),
       assistanceConfig: { assistanceEnabled: true },
+      budgetReader: () => 1,
       guard: async () => undefined,
     });
     await app.ready();

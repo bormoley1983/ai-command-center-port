@@ -106,6 +106,7 @@ interface State {
       destinationRef: string;
       pushUrlHash: string;
       startedAt: number;
+      stage?: 'dispatching' | 'finalizing';
     }
   >;
 }
@@ -479,6 +480,7 @@ export class GitPermissionService {
         // reconcile from another process) sees it under the same lock.
         state.activePushes[binding] = {
           attemptId,
+          stage: 'dispatching',
           pid: process.pid,
           sourceCommit: p.sourceCommit!,
           destinationRef: p.destinationRef!,
@@ -501,14 +503,43 @@ export class GitPermissionService {
       }
       saveState(this.path, state);
     });
-    const clearActive = (): void =>
-      withLock(this.path, () => {
-        const s = loadState(this.path);
-        if (s.activePushes[binding]?.attemptId === attemptId) {
-          delete s.activePushes[binding];
-          saveState(this.path, s);
+    // Finalization under a busy store lock retries a bounded number
+    // of times instead of leaving a live-pid marker behind; the
+    // adapter is synchronous (execFileSync), so once perform() has
+    // returned the publication lifetime is over.
+    const finalizeWithRetry = <T>(fn: () => T): T => {
+      for (let i = 0; i < 50; i += 1) {
+        try {
+          return fn();
+        } catch (e) {
+          if (!(e instanceof StoreLockedError) || i === 49) {
+            throw e;
+          }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
         }
-      });
+      }
+      throw new Error('unreachable');
+    };
+    const clearActive = (): void =>
+      finalizeWithRetry(() =>
+        withLock(this.path, () => {
+          const s = loadState(this.path);
+          if (s.activePushes[binding]?.attemptId === attemptId) {
+            delete s.activePushes[binding];
+            saveState(this.path, s);
+          }
+        }),
+      );
+    const markFinalizing = (): void =>
+      finalizeWithRetry(() =>
+        withLock(this.path, () => {
+          const s = loadState(this.path);
+          if (s.activePushes[binding]?.attemptId === attemptId) {
+            s.activePushes[binding]!.stage = 'finalizing';
+            saveState(this.path, s);
+          }
+        }),
+      );
     try {
       adapter.perform(p);
     } catch (err) {
@@ -540,37 +571,44 @@ export class GitPermissionService {
       throw err instanceof Error ? err : new Error('Git adapter failed');
     }
     if (p.kind !== 'push') {
-      withLock(this.path, () => {
-        const s = loadState(this.path);
-        if (!s.completed.includes(binding)) {
-          s.completed.push(binding);
-        }
-        saveState(this.path, s);
-      });
+      finalizeWithRetry(() =>
+        withLock(this.path, () => {
+          const s = loadState(this.path);
+          if (!s.completed.includes(binding)) {
+            s.completed.push(binding);
+          }
+          saveState(this.path, s);
+        }),
+      );
       return { binding, approvalId: opts.approvalId, status: 'completed' };
     }
+    // Publication is over (synchronous adapter); fence finalization
+    // before observing so a busy lock cannot strand the marker.
+    markFinalizing();
     const observed: RemoteObservation = adapter.observeRemoteTipState
       ? adapter.observeRemoteTipState(p)
       : adapter.observeRemoteTip(p) !== null
         ? { kind: 'present', tip: adapter.observeRemoteTip(p)! }
         : { kind: 'unavailable' };
     if (observed.kind === 'present' && observed.tip === p.sourceCommit) {
-      const outcome = withLock(this.path, () => {
-        const s = loadState(this.path);
-        // Re-verify under the lock that this attempt is still the
-        // in-flight one before marking completion; a superseding
-        // attempt's write must not be cleared by this observation.
-        if (s.activePushes[binding]?.attemptId !== attemptId) {
-          return 'superseded' as const;
-        }
-        delete s.activePushes[binding];
-        s.uncertain = s.uncertain.filter((u) => u.binding !== binding);
-        if (!s.completed.includes(binding)) {
-          s.completed.push(binding);
-        }
-        saveState(this.path, s);
-        return 'completed' as const;
-      });
+      const outcome = finalizeWithRetry(() =>
+        withLock(this.path, () => {
+          const s = loadState(this.path);
+          // Re-verify under the lock that this attempt is still the
+          // in-flight one before marking completion; a superseding
+          // attempt's write must not be cleared by this observation.
+          if (s.activePushes[binding]?.attemptId !== attemptId) {
+            return 'superseded' as const;
+          }
+          delete s.activePushes[binding];
+          s.uncertain = s.uncertain.filter((u) => u.binding !== binding);
+          if (!s.completed.includes(binding)) {
+            s.completed.push(binding);
+          }
+          saveState(this.path, s);
+          return 'completed' as const;
+        }),
+      );
       if (outcome === 'completed') {
         return { binding, approvalId: opts.approvalId, status: 'completed' };
       }

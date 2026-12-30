@@ -98,7 +98,7 @@ interface State {
   /** Persisted exclusive dispatch leases: one in-flight dispatch per handoff. */
   dispatchLeases: Record<
     string,
-    { leaseId: string; pid: number; stage: 'claimed' | 'disclosed'; startedAt: number }
+    { leaseId: string; pid: number; stage: 'claimed' | 'sending' | 'disclosed'; startedAt: number }
   >;
   /** Recorded reviewer retries per destination; attempt = count, not elapsed-derived. */
   retryCounts: Record<string, number>;
@@ -198,7 +198,7 @@ function load(path: string): State {
             isPlainObject(v) &&
             typeof v.leaseId === 'string' &&
             typeof v.pid === 'number' &&
-            (v.stage === 'claimed' || v.stage === 'disclosed') &&
+            (v.stage === 'claimed' || v.stage === 'sending' || v.stage === 'disclosed') &&
             typeof v.startedAt === 'number',
         ))) &&
     (s.retryCounts === undefined ||
@@ -304,10 +304,10 @@ export class AssistanceService {
         if (pidAlive(existing.pid)) {
           return null;
         }
-        if (existing.stage === 'disclosed') {
+        if (pidAlive(existing.pid) || existing.stage !== 'claimed') {
           return null;
         }
-        // Dead owner, never disclosed: reclaim.
+        // Dead owner, never sent: reclaim.
         delete s.dispatchLeases[id];
       }
       const leaseId = randomUUID();
@@ -319,6 +319,16 @@ export class AssistanceService {
       };
       save(this.path, s);
       return leaseId;
+    });
+  }
+  /** Persist the ambiguous 'sending' stage before any provider I/O. */
+  markDispatchSending(id: string, leaseId: string): void {
+    withLock(this.path, () => {
+      const s = load(this.path);
+      if (s.dispatchLeases[id]?.leaseId === leaseId && s.dispatchLeases[id]!.stage === 'claimed') {
+        s.dispatchLeases[id]!.stage = 'sending';
+        save(this.path, s);
+      }
     });
   }
   /** Persist that the provider has been disclosed the manifest. */
@@ -351,8 +361,12 @@ export class AssistanceService {
   recordOutage(destination: string, startedAtMs: number): void {
     withLock(this.path, () => {
       const s = load(this.path);
-      s.outages = { ...s.outages, [destination]: startedAtMs };
-      save(this.path, s);
+      // Anchor the outage at the FIRST failure: ADR 0008 delays and the
+      // fallback deadline run from first failure, never from a retry.
+      if (s.outages[destination] === undefined) {
+        s.outages = { ...s.outages, [destination]: startedAtMs };
+        save(this.path, s);
+      }
     });
   }
   clearOutage(destination: string): void {
@@ -378,6 +392,9 @@ export class AssistanceService {
     const eligible = s.grants
       .filter(
         (g) =>
+          // Fallback goes only to eligible reviewer alternatives, in
+          // grant registration order — never to non-reviewers.
+          g.role === 'reviewer' &&
           g.destination !== destination &&
           !s.revokedDestinations.includes(g.destination) &&
           !g.localOnlyCeiling,
@@ -392,6 +409,13 @@ export class AssistanceService {
       delaysMs: this.config.reviewerRetryDelaysMs,
       fallbackAtMs: this.config.reviewerFallbackAtMs,
     });
+  }
+  /** True when a retry dispatch for this destination is due (or no outage). */
+  isRetryDue(destination: string, nowMs: number): boolean {
+    if (load(this.path).outages[destination] === undefined) {
+      return true;
+    }
+    return this.nextReviewerActionFor(destination, nowMs).action !== 'pause';
   }
   registerRoute(grant: RouteGrant): void {
     if (

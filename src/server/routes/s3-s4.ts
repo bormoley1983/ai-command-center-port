@@ -117,6 +117,12 @@ export async function s3s4Routes(
     }
   });
   server.post('/api/v1/routing/decide', preHandler, async (request, reply) => {
+    if (options.assistanceConfig?.assistanceEnabled && !options.budgetReader) {
+      // An enabled decision surface without an authoritative budget
+      // reader would accept caller-provided budgets for invented
+      // segments; require server-authorized budget before any decision.
+      return fail(reply, 409, 'authoritative budget reader not configured; decisions disabled');
+    }
     try {
       return reply.send(assistance.decide(bodyOf(request).request as HandoffRequest));
     } catch (e) {
@@ -126,6 +132,9 @@ export async function s3s4Routes(
   server.post('/api/v1/routing/dispatch', preHandler, async (request, reply) => {
     if (!options.provider || !options.deliverToLocalWorker || !options.verifyReceipt) {
       return fail(reply, 503, 'assistance provider not configured; handoffs disabled');
+    }
+    if (options.assistanceConfig?.assistanceEnabled && !options.budgetReader) {
+      return fail(reply, 409, 'authoritative budget reader not configured; dispatch disabled');
     }
     try {
       const req = assistance.validateRequest(bodyOf(request).request);

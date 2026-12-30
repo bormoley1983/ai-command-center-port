@@ -12,6 +12,7 @@ async function server() {
   await app.register(s3s4Routes, {
     stateDir: join(mkdtempSync(join(tmpdir(), 's3s4-')), 'state'),
     assistanceConfig: { assistanceEnabled: true },
+    budgetReader: () => 1,
     provider: async (m) => `reviewed:${m.id}`,
     deliverToLocalWorker: async () => 'r1',
     verifyReceipt: (id, ctx) =>

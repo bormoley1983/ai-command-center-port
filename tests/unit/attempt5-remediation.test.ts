@@ -186,6 +186,7 @@ describe('finding 6: single decide per dispatch', () => {
     await app.register(s3s4Routes, {
       stateDir: join(dir, 'st'),
       assistanceConfig: { assistanceEnabled: true },
+      budgetReader: () => 1,
       provider: async () => 'res',
       deliverToLocalWorker: async () => 'r1',
       verifyReceipt: (id, ctx) => id === 'r1' && ctx.resultDigest === resultDigest('res'),
@@ -345,6 +346,7 @@ describe('route dispatch success and fallback defaults', () => {
     const { assistance } = createS3S4Services({
       stateDir: join(dir, 'st'),
       assistanceConfig: { assistanceEnabled: true },
+      budgetReader: () => 1,
     });
     assistance.registerRoute({
       destination: 'ext',
@@ -358,6 +360,7 @@ describe('route dispatch success and fallback defaults', () => {
     await app.register(s3s4Routes, {
       stateDir: join(dir, 'st'),
       assistanceConfig: { assistanceEnabled: true },
+      budgetReader: () => 1,
       provider: async () => 'res',
       deliverToLocalWorker: async () => 'r1',
       verifyReceipt: (id, ctx) => id === 'r1' && ctx.resultDigest === resultDigest('res'),

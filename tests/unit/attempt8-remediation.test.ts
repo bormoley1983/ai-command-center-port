@@ -57,7 +57,10 @@ describe('store-lock stale claim recovery', () => {
     const lock = `${path}.lock`;
     const claim = `${lock}.claim`;
     writeFileSync(lock, JSON.stringify({ pid: 2147483647, token: 'dead' }));
-    writeFileSync(claim, '');
+    writeFileSync(
+      claim,
+      JSON.stringify({ pid: 2147483647, token: 'dead-claim', at: Date.now() - 10000 }),
+    );
     const old = new Date(Date.now() - 10000);
     utimesSync(claim, old, old);
     let ran = false;

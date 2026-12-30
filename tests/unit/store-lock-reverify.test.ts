@@ -14,7 +14,12 @@ vi.mock('node:fs', () => ({
     files.set(path, '');
     return 1;
   },
-  writeFileSync: (path: string, data: string) => {
+  writeFileSync: (path: string, data: string, options?: { flag?: string }) => {
+    if (options?.flag === 'wx' && files.has(path)) {
+      const e = new Error('EEXIST') as NodeJS.ErrnoException;
+      e.code = 'EEXIST';
+      throw e;
+    }
     files.set(path, data);
   },
   closeSync: () => undefined,

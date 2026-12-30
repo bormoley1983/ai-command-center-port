@@ -149,6 +149,7 @@ describe('F6/F7 routes', () => {
     await app.register(s3s4Routes, {
       stateDir: join(mkdtempSync(join(tmpdir(), 'a6-')), 'st'),
       assistanceConfig: { assistanceEnabled: true },
+      budgetReader: () => 1,
       provider: async () => 'res',
       deliverToLocalWorker: async () => 'r1',
       verifyReceipt: () => true,
