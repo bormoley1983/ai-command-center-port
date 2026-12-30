@@ -395,6 +395,153 @@ describe('capacity across independent file-backed connections', () => {
     h2.close();
   });
 
+  it('pause across a gap keeps the segment open and settles at the frozen boundary', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    advanceSharedElapsedClock(h1, {});
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'pb-a', idempotencyKey: 'k-pb-a' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    const confirmed = h1
+      .statement<{ elapsed_total_ms: number }>(
+        "SELECT elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'pb-a'",
+      )
+      .get()!.elapsed_total_ms;
+    const h2 = openDatabase({ path });
+    h2.statement('UPDATE capacity_elapsed_clock SET perf_ms = ? WHERE id = 1').run(
+      productionElapsedMs() - 10_000,
+    );
+    pauseCapacityInterval(h2, 'pb-a', { now: () => new Date(200) });
+    expect(
+      h2
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'pb-a'",
+        )
+        .get()?.state,
+    ).toBe('uncertain');
+    expect(
+      h2
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM capacity_segments WHERE invocation_id = 'pb-a' AND end_ms IS NULL",
+        )
+        .get()!.n,
+    ).toBe(1);
+    closeCapacityInterval(h1, 'pb-a', { now: () => new Date(9_999) });
+    const closed = h1
+      .statement<{ state: string; elapsed_total_ms: number }>(
+        "SELECT state, elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'pb-a'",
+      )
+      .get()!;
+    expect(closed).toMatchObject({ state: 'closed', elapsed_total_ms: confirmed });
+    const seg = h1
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'pb-a' AND end_ms IS NOT NULL ORDER BY end_ms DESC LIMIT 1",
+      )
+      .get()!;
+    expect(seg.end_elapsed_ms).toBe(confirmed);
+    expect(unionRuntimeMs(h1, 'project', 'project:1', 9_999)).toMatchObject({
+      unionMs: confirmed,
+    });
+    h1.close();
+    h2.close();
+  });
+
+  it('restart-uncertain close requires termination evidence and keeps confirmed usage', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'ru-a', idempotencyKey: 'k-ru-a' },
+        { now: () => new Date(0), pid: 99, elapsedMs: () => 0 },
+      ).admitted,
+    ).toBe(true);
+    checkpointCapacityInterval(h1, 'ru-a', { now: () => new Date(1_000), elapsedMs: () => 1_000 });
+    const preRestart = h1
+      .statement<{ elapsed_total_ms: number; elapsed_checkpoint_ms: number | null }>(
+        "SELECT elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'ru-a'",
+      )
+      .get()!;
+    reconcileCapacityOnRestart(h1, { now: () => new Date(2_000), isProcessAlive: () => false });
+    advanceSharedElapsedClock(h1, {});
+    closeCapacityInterval(h1, 'ru-a', { now: () => new Date(60_000), isProcessAlive: () => false });
+    const closed = h1
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'ru-a'",
+      )
+      .get()!;
+    expect(closed).toMatchObject({
+      state: 'closed',
+      elapsed_total_ms: preRestart.elapsed_checkpoint_ms,
+      elapsed_checkpoint_ms: preRestart.elapsed_checkpoint_ms,
+    });
+    const seg = h1
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'ru-a' AND end_ms IS NOT NULL ORDER BY end_ms DESC LIMIT 1",
+      )
+      .get()!;
+    expect(seg.end_elapsed_ms).toBe(preRestart.elapsed_checkpoint_ms);
+    h1.close();
+  });
+
+  it('all pre-gap handles gone: restart termination evidence releases the budget', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    advanceSharedElapsedClock(h1, {});
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'hg-a', idempotencyKey: 'k-hg-a' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    h1.close(); // last pre-gap handle gone before detection
+    const h2 = openDatabase({ path });
+    h2.statement('UPDATE capacity_elapsed_clock SET perf_ms = ? WHERE id = 1').run(
+      productionElapsedMs() - 10_000,
+    );
+    advanceSharedElapsedClock(h2, {});
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's2', invocationId: 'hg-b', idempotencyKey: 'k-hg-b' },
+        { now: () => new Date(100), pid: 998 },
+      ).admitted,
+    ).toBe(false);
+    closeCapacityInterval(h2, 'hg-a', { now: () => new Date(200) });
+    expect(
+      h2
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'hg-a'",
+        )
+        .get()?.state,
+    ).toBe('uncertain');
+    expect(() => closeCapacityInterval(h2, 'hg-a', { now: () => new Date(300) })).toThrow(
+      'unresolved unverified gap',
+    );
+    reconcileCapacityOnRestart(h2, { now: () => new Date(400), isProcessAlive: () => false });
+    closeCapacityInterval(h2, 'hg-a', { now: () => new Date(500) });
+    expect(
+      h2
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'hg-a'",
+        )
+        .get()?.state,
+    ).toBe('closed');
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's2', invocationId: 'hg-c', idempotencyKey: 'k-hg-c' },
+        { now: () => new Date(600), pid: 997 },
+      ).admitted,
+    ).toBe(true);
+    h2.close();
+  });
+
   it('first-touch admission samples the clock first and is denied while a gap is held', () => {
     const h1 = openDatabase({ path });
     runMigrations(h1, allMigrations);

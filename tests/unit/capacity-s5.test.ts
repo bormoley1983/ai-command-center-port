@@ -566,6 +566,45 @@ describe('M2 S5 capacity', () => {
     ).toBe('paused');
   });
 
+  it('legacy uncertain interval without pending boundary requires termination evidence', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'uncertain', 0, NULL, 1_000, 99, 400, NULL, 700, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('legacy-u', 'k-legacy-u');
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, 0, NULL)',
+      )
+      .run('legacy-u');
+    expect(() =>
+      closeCapacityInterval(app, 'legacy-u', {
+        now: () => new Date(60_000),
+        isProcessAlive: () => true,
+      }),
+    ).toThrow('ownership is unproven');
+    closeCapacityInterval(app, 'legacy-u', {
+      now: () => new Date(60_000),
+      isProcessAlive: () => false,
+    });
+    const row = app
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'legacy-u'",
+      )
+      .get()!;
+    expect(row).toMatchObject({
+      state: 'closed',
+      elapsed_total_ms: 400,
+      elapsed_checkpoint_ms: 700,
+    });
+    const seg = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'legacy-u' AND end_ms IS NOT NULL",
+      )
+      .get()!;
+    expect(seg.end_elapsed_ms).toBe(700);
+  });
+
   it('checkpoint forced pause on a legacy anchorless interval uses the monotonic fallback', () => {
     setCapacityLimit(
       app,
@@ -1111,7 +1150,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('98');
+    ).toBe('99');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,

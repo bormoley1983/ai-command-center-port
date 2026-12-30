@@ -184,6 +184,17 @@ export const capacityUnverifiedGapClaimsMigration: Migration = {
 };
 
 /** Episode-scoped, multi-scope gap claims: one row per affected budget per gap episode. */
+/** Immutable pending-close boundary for uncertain intervals: the segment stays open until evidence/termination settles it at exactly these frozen values. */
+export const capacityPendingBoundaryMigration: Migration = {
+  version: 99,
+  name: 'capacity_pending_boundary_s5',
+  sql: [
+    `ALTER TABLE capacity_intervals ADD COLUMN pending_boundary_ms INTEGER`,
+    `ALTER TABLE capacity_intervals ADD COLUMN pending_boundary_elapsed_ms INTEGER`,
+    `UPDATE app_meta SET value = '99' WHERE key = 'schema_version'`,
+  ],
+};
+
 export const capacityUnverifiedGapEpisodesMigration: Migration = {
   version: 98,
   name: 'capacity_unverified_gap_episodes_s5',
