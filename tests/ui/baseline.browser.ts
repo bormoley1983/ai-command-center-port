@@ -163,6 +163,10 @@ for (const width of [1440, 768, 390, 320]) {
         },
         '/api/v1/cards': { cards: [card] },
         '/api/v1/cards/11': { card, attempts: [] },
+        // P08 queued-input / conversation panel fetches history and
+        // the follow-up draft on mount.
+        '/api/v1/cards/11/history': { entries: [], hasMore: false, nextBeforeSeq: null },
+        '/api/v1/cards/11/drafts/follow-up': { draft: null },
         '/api/v1/events': { events: [], nextCursor: 0 },
         '/api/v1/runs': { runs: [run.run] },
         '/api/v1/runs/21': run,

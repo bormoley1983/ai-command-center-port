@@ -1780,7 +1780,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               projectId,
               request.body as AccessPolicy,
               actor,
-              (opts.now ?? (() => new Date()))(),
+              (opts.now ?? ((): Date => new Date()))(),
             ),
         },
         { now: opts.now },
@@ -1825,7 +1825,13 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           resourceType: 'run.access-override',
           intent: { runId, body: request.body },
           apply: () =>
-            setTaskOverride(db, runId, request.body, actor, (opts.now ?? (() => new Date()))()),
+            setTaskOverride(
+              db,
+              runId,
+              request.body,
+              actor,
+              (opts.now ?? ((): Date => new Date()))(),
+            ),
         },
         { now: opts.now },
       );
@@ -1864,7 +1870,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 runId,
                 request.body,
                 actor,
-                (opts.now ?? (() => new Date()))(),
+                (opts.now ?? ((): Date => new Date()))(),
                 run.projectId,
               ),
           },
