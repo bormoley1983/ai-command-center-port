@@ -146,10 +146,16 @@ export class GitCliAdapter implements GitAdapter {
       // With node -e, argv[0] is node and argv[1] is the first
       // argument after the script, so slice(1) yields [cwd, sidecar, ...].
       const [cwd, sidecar, ...gitArgs] = process.argv.slice(1);
-      const child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
-      if (child.pid !== undefined) { fs.writeFileSync(sidecar, String(child.pid)); }
-      child.on('exit', (code) => { fs.writeFileSync(sidecar + '.status', String(code ?? -1)); process.exit(code ?? 1); });
-      child.on('error', () => { fs.writeFileSync(sidecar + '.status', '-2'); process.exit(1); });
+      // Durable handshake BEFORE publication: publish this helper's
+      // pid first, so a reconciler sees a live owner even if the
+      // server dies while the helper is starting. A failed write
+      // aborts before git is spawned at all.
+      try { fs.writeFileSync(sidecar, String(process.pid)); } catch { process.exit(1); }
+      let child;
+      try { child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }); } catch { process.exit(1); }
+      if (child.pid !== undefined) { try { fs.writeFileSync(sidecar, String(child.pid)); } catch {} }
+      child.on('exit', (code) => { try { fs.writeFileSync(sidecar + '.status', String(code ?? -1)); } catch {} process.exit(code ?? 1); });
+      child.on('error', () => { try { fs.writeFileSync(sidecar + '.status', '-2'); } catch {} process.exit(1); });
     `;
     try {
       execFileSync(process.execPath, ['-e', helper, cwd, sidecar, ...args], {

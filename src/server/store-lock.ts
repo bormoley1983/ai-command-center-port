@@ -1,4 +1,12 @@
-import { linkSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 
@@ -8,11 +16,23 @@ export class StoreLockedError extends Error {
   }
 }
 function readLockRecord(lock: string): LockRecord | null {
+  let raw: string;
+  try {
+    raw = readFileSync(lock, 'utf8');
+  } catch (e) {
+    // Absence is the only "no record" signal. Any other I/O error
+    // (EIO, EACCES, ...) must propagate: treating it as null would
+    // make a live lock look stale and let a contender remove it.
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw e;
+  }
   try {
     // Records are published atomically (temp file + linkSync), so a
     // visible lock always contains a complete record. An unparseable
     // record is corrupt/abandoned and reclaimable.
-    return JSON.parse(readFileSync(lock, 'utf8')) as LockRecord;
+    return JSON.parse(raw) as LockRecord;
   } catch {
     return null;
   }
@@ -23,10 +43,44 @@ interface ClaimRecord {
   at?: unknown;
 }
 function readClaimRecord(claim: string): ClaimRecord | null {
+  let raw: string;
   try {
-    return JSON.parse(readFileSync(claim, 'utf8')) as ClaimRecord;
+    raw = readFileSync(claim, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw e;
+  }
+  try {
+    return JSON.parse(raw) as ClaimRecord;
   } catch {
     return null;
+  }
+}
+/**
+ * Ownership-safe removal: atomically rename `path` to a unique
+ * quarantine name (only one contender wins the rename), then delete
+ * the quarantined file only when its token matches the owner's.
+ * A suspended reclaimer that wakes after another contender has
+ * replaced the claim therefore cannot delete the successor's claim.
+ */
+function removeOwned(path: string, expectedToken: unknown): void {
+  const quarantine = `${path}.quarantine-${randomUUID()}`;
+  try {
+    renameSync(path, quarantine);
+  } catch {
+    return; // already gone or taken by another contender
+  }
+  try {
+    const record = JSON.parse(readFileSync(quarantine, 'utf8')) as { token?: unknown };
+    if (record.token === expectedToken) {
+      rmSync(quarantine, { force: true });
+    }
+    // Mismatched token: leave the quarantined file; never delete a
+    // successor's claim.
+  } catch {
+    /* unreadable quarantined record: leave it, do not delete blindly */
   }
 }
 function pidAlive(pid: number): boolean {
@@ -128,10 +182,7 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
         // keeps the claim until it finishes or dies.
         const claimRecord = readClaimRecord(claim);
         if (claimRecord && typeof claimRecord.pid === 'number' && !pidAlive(claimRecord.pid)) {
-          const again = readClaimRecord(claim);
-          if (again && again.token === claimRecord.token) {
-            rmSync(claim, { force: true });
-          }
+          removeOwned(claim, claimRecord.token);
         }
         continue;
       }
@@ -150,7 +201,7 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
         if (claimOwned) {
           const claimRecord = readClaimRecord(claim);
           if (claimRecord?.token === token) {
-            rmSync(claim, { force: true });
+            removeOwned(claim, token);
           }
         }
       }

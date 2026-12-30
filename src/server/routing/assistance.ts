@@ -98,7 +98,12 @@ interface State {
   /** Persisted exclusive dispatch leases: one in-flight dispatch per handoff. */
   dispatchLeases: Record<
     string,
-    { leaseId: string; pid: number; stage: 'claimed' | 'sending' | 'disclosed'; startedAt: number }
+    {
+      leaseId: string;
+      pid: number;
+      stage: 'claimed' | 'sending' | 'disclosed' | 'ambiguous';
+      startedAt: number;
+    }
   >;
   /** Recorded reviewer retries per destination; attempt = count, not elapsed-derived. */
   retryCounts: Record<string, number>;
@@ -198,7 +203,10 @@ function load(path: string): State {
             isPlainObject(v) &&
             typeof v.leaseId === 'string' &&
             typeof v.pid === 'number' &&
-            (v.stage === 'claimed' || v.stage === 'sending' || v.stage === 'disclosed') &&
+            (v.stage === 'claimed' ||
+              v.stage === 'sending' ||
+              v.stage === 'disclosed' ||
+              v.stage === 'ambiguous') &&
             typeof v.startedAt === 'number',
         ))) &&
     (s.retryCounts === undefined ||
@@ -385,10 +393,16 @@ export class AssistanceService {
     const fallbackAt = this.config.reviewerFallbackAtMs ?? REVIEWER_FALLBACK_AT_MS;
     const attempt = s.retryCounts[destination] ?? 0;
     const elapsed = nowMs - started;
+    // The fallback deadline is enforced before any retry slot: past
+    // the deadline the failed destination is refused even with unused
+    // slots, so overdue slots cannot run back to back.
+    if (elapsed >= fallbackAt) {
+      return 'fallback-required';
+    }
     if (attempt < delays.length) {
       return elapsed >= delays[attempt]! ? 'retry-due' : 'not-due';
     }
-    return elapsed >= fallbackAt ? 'fallback-required' : 'not-due';
+    return 'not-due';
   }
   /**
    * Atomic persisted attempt reservation per destination: in ONE
@@ -407,6 +421,12 @@ export class AssistanceService {
       const s = load(this.path);
       const existing = s.dispatchLeases[id];
       if (existing) {
+        // A settled ambiguous lease (the provider call has ended
+        // without a proven outcome) is ambiguous regardless of pid
+        // liveness; an active sending/disclosed call is in-flight.
+        if (existing.stage === 'ambiguous') {
+          return { status: 'ambiguous' };
+        }
         if (pidAlive(existing.pid) || existing.stage !== 'claimed') {
           return { status: pidAlive(existing.pid) ? 'in-flight' : 'ambiguous' };
         }
@@ -419,10 +439,11 @@ export class AssistanceService {
         const fallbackAt = this.config.reviewerFallbackAtMs ?? REVIEWER_FALLBACK_AT_MS;
         const attempt = s.retryCounts[destination] ?? 0;
         const elapsed = nowMs - started;
+        if (elapsed >= fallbackAt) {
+          return { status: 'fallback-required' };
+        }
         if (attempt >= delays.length) {
-          return {
-            status: elapsed >= fallbackAt ? 'fallback-required' : 'not-due',
-          };
+          return { status: 'not-due' };
         }
         if (elapsed < delays[attempt]!) {
           return { status: 'not-due' };
@@ -440,6 +461,21 @@ export class AssistanceService {
       };
       save(this.path, s);
       return { status: 'leased', leaseId, isRetry };
+    });
+  }
+  /** Mark a settled provider failure ambiguous: the call has ended
+   * without a proven outcome, so retries pause until trusted
+   * reconciliation (releaseAmbiguousDispatch) clears the lease. */
+  markDispatchAmbiguous(id: string, leaseId: string): void {
+    withLock(this.path, () => {
+      const s = load(this.path);
+      if (
+        s.dispatchLeases[id]?.leaseId === leaseId &&
+        (s.dispatchLeases[id]!.stage === 'sending' || s.dispatchLeases[id]!.stage === 'disclosed')
+      ) {
+        s.dispatchLeases[id]!.stage = 'ambiguous';
+        save(this.path, s);
+      }
     });
   }
   /** Record one completed retry for a destination (advances its attempt). */
@@ -835,13 +871,15 @@ export class AssistanceService {
   ): { action: 'retry' | 'fallback' | 'pause'; destination?: string } {
     const delays = schedule.delaysMs ?? REVIEWER_RETRY_DELAYS_MS;
     const fallbackAt = schedule.fallbackAtMs ?? REVIEWER_FALLBACK_AT_MS;
-    // Retry only once the delay for this attempt has elapsed; before that,
-    // pause (wait). Fallback only at/after the configured time.
+    // The fallback deadline is enforced first: past it, fall back
+    // (when eligible) even with unused retry slots.
+    if (elapsedMs >= fallbackAt) {
+      return eligibleDestinations.length
+        ? { action: 'fallback', destination: eligibleDestinations[0] }
+        : { action: 'pause' };
+    }
     if (attempt < delays.length) {
       return elapsedMs >= delays[attempt]! ? { action: 'retry' } : { action: 'pause' };
-    }
-    if (elapsedMs >= fallbackAt && eligibleDestinations.length) {
-      return { action: 'fallback', destination: eligibleDestinations[0] };
     }
     return { action: 'pause' };
   }

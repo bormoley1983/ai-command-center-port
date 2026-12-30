@@ -88,6 +88,12 @@ export async function dispatchAssistance(
       // have accepted it — so the lease is kept and only trusted
       // reconciliation (releaseAmbiguousDispatch) can clear it.
       provenUnsent = !!(e as Error & { preDisclosure?: boolean }).preDisclosure;
+      if (!provenUnsent) {
+        // The call has settled without a proven outcome: persist the
+        // settled-ambiguous stage so retries report 'ambiguous'
+        // (not in-flight / not-due) until trusted reconciliation.
+        deps.assistance.markDispatchAmbiguous(req.id, leaseId);
+      }
       deps.assistance.recordOutage(req.destination, Date.now());
       throw e;
     }

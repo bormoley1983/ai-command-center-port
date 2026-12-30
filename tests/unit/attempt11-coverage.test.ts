@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -16,6 +16,7 @@ import {
   type HandoffRequest,
 } from '../../src/server/routing/assistance.js';
 import { dispatchAssistance } from '../../src/server/routing/gated-dispatch.js';
+import { withStoreLock } from '../../src/server/store-lock.js';
 
 const GIT = process.platform === 'win32' ? 'git.exe' : 'git';
 const git = (args: string[], cwd: string) =>
@@ -464,5 +465,59 @@ describe('gated dispatch claim branches', () => {
       reason: /fallback/i,
     });
     expect(calls).toBe(0);
+  });
+});
+
+describe('attempt 12 deadline-first and publication-started hold', () => {
+  it('restart beyond fallback deadline with zero retries refuses the failed destination', async () => {
+    const s = asvc({ reviewerRetryDelaysMs: [1000, 2000], reviewerFallbackAtMs: 3000 });
+    s.recordOutage('ext-reviewer', Date.now() - 5000);
+    expect(s.claimDispatchAttempt('h1', 'ext-reviewer')).toMatchObject({
+      status: 'fallback-required',
+    });
+    expect(s.outageAction('ext-reviewer', Date.now())).toBe('fallback-required');
+    let calls = 0;
+    const result = await dispatchAssistance(
+      {
+        assistance: s,
+        provider: async () => {
+          calls += 1;
+          return 'result';
+        },
+        deliverToLocalWorker: async () => 'r1',
+        verifyReceipt: verify,
+      },
+      req,
+    );
+    expect(result).toMatchObject({ status: 'paused', reason: /fallback/i });
+    expect(calls).toBe(0);
+  });
+  it('lock I/O error on a live lock propagates instead of reclaiming it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lk12-'));
+    mkdirSync(join(dir, 's.json.lock'));
+    // EISDIR on read must propagate, not be treated as a stale lock.
+    expect(() => withStoreLock(join(dir, 's.json'), () => 'x')).toThrow();
+  });
+  it('pre-dispatch error after publication handshake keeps the uncertain hold', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'g12-'));
+    const s = new GitPermissionService(join(dir, 'state.json'), policy);
+    const a = s.approve(s.preview(pushPreview), 'op');
+    const pre = new Error('pre') as Error & { preDispatch?: boolean };
+    pre.preDispatch = true;
+    const adapter: GitAdapter = {
+      publicationSidecarPath: undefined,
+      perform: () => {
+        // Simulate the handshake: service-set sidecar present before the error.
+        if (adapter.publicationSidecarPath) {
+          writeFileSync(adapter.publicationSidecarPath, String(process.pid));
+        }
+        throw pre;
+      },
+      observeRemoteTip: () => null,
+      observeRemoteTipState: () => ({ kind: 'absent' }),
+    };
+    expect(() => s.execute(pushPreview, { approvalId: a.preview.approvalId }, adapter)).toThrow(
+      /uncertain/i,
+    );
   });
 });

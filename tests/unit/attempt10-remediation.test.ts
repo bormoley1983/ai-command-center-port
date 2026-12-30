@@ -79,7 +79,7 @@ describe('atomic attempt reservation (P4/P5)', () => {
   });
 
   it('unmarked provider failure stays ambiguous until trusted reconciliation', async () => {
-    const s = svc({ reviewerRetryDelaysMs: [1, 2, 3], reviewerFallbackAtMs: 10 });
+    const s = svc({ reviewerRetryDelaysMs: [300, 600, 900], reviewerFallbackAtMs: 1200 });
     let calls = 0;
     const deps = {
       assistance: s,
@@ -91,6 +91,9 @@ describe('atomic attempt reservation (P4/P5)', () => {
       verifyReceipt: verify,
     };
     await dispatchAssistance(deps, req);
+    // Controlled time: past the first delay the settled ambiguous
+    // stage (not in-flight, not not-due) must surface.
+    await new Promise((r) => setTimeout(r, 350));
     const retry = await dispatchAssistance(deps, req);
     expect(retry).toMatchObject({ status: 'paused', reason: /ambiguous/ });
     expect(calls).toBe(1);
@@ -286,6 +289,18 @@ describe('publication fencing and finalizing grace (P2/P3)', () => {
     const { svc, binding } = seedMarker(
       mkdtempSync(join(tmpdir(), 'gp10-')),
       { stage: 'finalizing', pid: process.pid, finalizingSince: Date.now() - 5000 },
+      50,
+    );
+    const adapter: GitAdapter = {
+      perform: () => undefined,
+      observeRemoteTip: () => preview.sourceCommit!,
+    };
+    expect(svc.reconcilePushByObservation(binding, adapter)).toBe('completed');
+  });
+  it('reconcile proceeds once a dispatching marker is past the grace period (retry exhaustion)', () => {
+    const { svc, binding } = seedMarker(
+      mkdtempSync(join(tmpdir(), 'gp12-')),
+      { stage: 'dispatching', pid: process.pid, startedAt: Date.now() - 5000 },
       50,
     );
     const adapter: GitAdapter = {

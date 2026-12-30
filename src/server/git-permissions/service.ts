@@ -335,6 +335,7 @@ export class GitPermissionService {
       stage?: 'dispatching' | 'finalizing';
       publicationPid?: number;
       finalizingSince?: number;
+      startedAt?: number;
     },
     nowMs: number = Date.now(),
   ): boolean {
@@ -347,6 +348,14 @@ export class GitPermissionService {
     }
     if (marker.stage === 'finalizing' && marker.finalizingSince !== undefined) {
       return nowMs - marker.finalizingSince <= this.finalizationGraceMs;
+    }
+    // Recovery independent of finalization: a dispatching marker
+    // older than the grace period with no live publishing child can
+    // only be stranded by retry exhaustion (perform() is synchronous,
+    // so no reconciler could run while it was still in flight in this
+    // process). Treat it as terminated so reconciliation can proceed.
+    if (marker.startedAt !== undefined && nowMs - marker.startedAt > this.finalizationGraceMs) {
+      return false;
     }
     return true;
   }
@@ -617,7 +626,11 @@ export class GitPermissionService {
       }
     } catch (err) {
       const isPreDispatch = !!(err as Error & { preDispatch?: boolean }).preDispatch;
-      if (p.kind === 'push' && isPreDispatch) {
+      // A present sidecar means the publication handshake happened:
+      // retain the fence (ambiguous hold) even if the error is flagged
+      // pre-dispatch, until termination is established.
+      const publicationStarted = !!sidecarPath && existsSync(sidecarPath);
+      if (p.kind === 'push' && isPreDispatch && !publicationStarted) {
         // Proven unstarted: clear ownership and the hold in ONE locked
         // write, conditional on both attempt IDs, so no reconciler can
         // slip between the two and release a newer attempt's hold.
@@ -636,7 +649,7 @@ export class GitPermissionService {
         );
         throw err;
       }
-      if (p.kind === 'push') {
+      if (p.kind === 'push' && !publicationStarted) {
         clearActive();
       }
       // Ambiguous publication: hold stays for reconciliation.
