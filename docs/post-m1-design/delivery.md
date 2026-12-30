@@ -8,6 +8,8 @@ A delivered handoff can legitimately recommend holding release. The [M1-6 contra
 
 Use this as an empty intake checklist for the actual handoff. Record the tested revision, independent verdict, date, enabled platforms, observed failures, issue owner and next check for each row. Replace each assumption with a link to the actual outcome. This is a planning baseline, with every box deliberately open.
 
+**Merged through PR #51 (f378dfd).** M2 S3/S4 landed in #51; P09 operations in #43; P08 D3c in #49; D7a-D7b in #50. Next scheduled, in parallel from f378dfd: M2 S5 (durable accounting; depends on H0 + P09, both landed) and R2 (privacy and retention; prerequisite for D6a). D6a-D6c and D5a/D5c remain blocked on R2/R3 and S5 respectively.
+
 **Handoff on [develop](https://github.com/bormoley1983/ai-command-center-port/tree/876b2d608b0dd7ecb9e3e698917b5dda55ac520b).** [PR #33](https://github.com/bormoley1983/ai-command-center-port/pull/33) merged as 1d60f11. Its [release report](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/docs/dev/m1-6-release-evidence.md) matches the merged file. M1a still needs the M0-11 offline operator run, a supported installed CLI configuration and live onboarding evidence. The candidate records partial A01, A02 and A04, a blocked A03 and a blocked A09. Recheck a populated database with an actual reorder during a pending decision. A move or a restore drill alone cannot close the board upgrade case. M1b remains held for production. Keep the current live demo labeled demo-only.
 
 - [ ] **H0 Integration.** Compare the intended release revision with the merged #33 baseline. Inventory M1-1c, clone, area board, team and combined review by reachable code, registered routes, UI controls and tests. Inspect one ordered migration registry and all deployed checksums. Upgrade populated boards with an active decision, reload and restore from an independent backup. Check interleaved clone, board and scheduler upgrades. Reconcile before assigning new schema numbers.
@@ -52,7 +54,7 @@ Target a branch from fresh develop per PR. Use one owner per row, with the indic
 | --- | --- | --- |
 | M2 S1/S2 | H0 and M1 role inventory. Start before any new mode. | Access preview matches execution on each OS. Explicitly refuse unsupported modes. Distinguish read authority, approvals and containment. |
 | M2 S5 | H0 and P09. Land durable accounting before enabling expanded teams. | Two independent schedulers respect a shared limit and account for waiting, retry and uncertain ownership after restart. |
-| M2 S3 | S1, S2 and proven workspace operations. | Separate branch, commit and push decisions. Reconcile uncertain push before retry. |
+| M2 S3 | S1, S2 and proven workspace operations. Landed in PR #51 (f378dfd). | Separate branch, commit and push decisions. Reconcile uncertain push before retry. |
 | M2 S4 and D5b | S1, S2, S5. Local/offline tests from the first routing change. | Hand off only approved data, return to the local worker, and pause on revoked permission or budget. Quota-based selection remains optional. |
 | D3c and D4a-D4d | P08, S1, R2 and model capability evidence. | Deliver text-only handoff first. Then documents, knowledge edits and versioned agent exchange. Test access loss and duplicate transfer. |
 | D5a and D5c | P04, P09, S1-S5 and supported A4/A5. Writes also require P06 and H3. | Run a selected compatible team, restart a blocked child and require independent review of the final combined result. |
@@ -67,7 +69,7 @@ Target a branch from fresh develop per PR. Use one owner per row, with the indic
 | A1-A3 and V2-V4 | H0, P01-P03, P07 | A registered folder and an approved remote clone open on the integrated board with their history. The operator can choose an eligible role and find its question from another project. |
 | A4-A5, V5-V6 | H1-H3, P04-P06, D5 | Corrected work receives a new review, exact consent and a supported application. Rejected work leaves the folder untouched. |
 | S1-S2 and S5 | M2 policy and recovery | At launch compare the visible access summary to audited effective operations. Claim accounting survives a crash. Missing platform evidence produces a visible, enforceable pause. |
-| S3-S4 | M2 Git and disclosure | Exercise authorized, refused and stale publication and cloud choices. Verify separately that revoked authority cannot be reused after a restart. |
+| S3-S4 | M2 Git and disclosure. Landed in PR #51 (f378dfd). | Exercise authorized, refused and stale publication and cloud choices. Verify separately that revoked authority cannot be reused after a restart. |
 | R1 | LAN service plus D8c | Authenticated HTTPS with supplied and generated certificates. Optional device pairing may stay out. |
 | R2 | History and privacy from P01 onward | Preview, hold, delete, clean up and restore every eligible surface consistently. Distinguish archive and private drafts. |
 | R3 | Local execution from P01 onward | Interrupt networking on the real Windows candidate with both optional adapters off. Show accepted local result and zero unintended fallback. |
