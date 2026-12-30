@@ -84,7 +84,7 @@ describe('service misc branches', () => {
     const p = svc();
     const pa = p.approve(p.preview(pushPreview), 'op');
     p.recordUncertain(pa.preview.binding, pushPreview);
-    expect(reconcileHeldPush(p, pa.preview.binding, '/wt')).toBe('unavailable');
+    expect(reconcileHeldPush(p, pa.preview.binding)).toBe('unavailable');
     p.recordUncertain(pa.preview.binding, pushPreview); // idempotent re-record
   });
   it('duplicate approval execute hits completed and unknown binding reconcile throws', () => {

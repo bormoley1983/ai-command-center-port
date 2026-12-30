@@ -74,9 +74,15 @@ interface AutomaticScope {
   pushUrlHash: string;
   revoked?: boolean;
 }
+interface ShownPreview {
+  binding: string;
+  preview: GitPreview;
+  shownAt: string;
+}
 interface State {
   revocations: string[];
   approvals: Approval[];
+  previewed: ShownPreview[];
   intents: string[];
   completed: string[];
   uncertain: Uncertain[];
@@ -128,6 +134,7 @@ function loadState(path: string): State {
     return {
       revocations: [],
       approvals: [],
+      previewed: [],
       intents: [],
       completed: [],
       uncertain: [],
@@ -178,6 +185,14 @@ function loadState(path: string): State {
         typeof x.destinationRef === 'string' &&
         typeof x.pushUrlHash === 'string' &&
         (x.revoked === undefined || typeof x.revoked === 'boolean'),
+    ) &&
+    Array.isArray(s.previewed) &&
+    s.previewed.every(
+      (x) =>
+        isPlainObject(x) &&
+        typeof x.binding === 'string' &&
+        typeof x.shownAt === 'string' &&
+        validPreviewShape(x.preview),
     );
   if (!valid) {
     throw new GitStoreCorruptError();
@@ -254,19 +269,30 @@ export class GitPermissionService {
     private readonly projectPolicy: GitPolicy,
   ) {}
   preview(p: GitPreview): PreviewedGitOperation {
-    loadState(this.path);
     validateFields(p);
-    return {
-      preview: { ...p, binding: gitBinding(p), approvalId: '' },
-      shownBeforeExecution: true,
-    };
+    return withLock(this.path, () => {
+      const state = loadState(this.path);
+      const binding = gitBinding(p);
+      if (!state.previewed.some((x) => x.binding === binding)) {
+        state.previewed.push({ binding, preview: { ...p }, shownAt: new Date().toISOString() });
+        saveState(this.path, state);
+      }
+      return {
+        preview: { ...p, binding, approvalId: '' },
+        shownBeforeExecution: true,
+      };
+    });
   }
   approve(previewed: PreviewedGitOperation, approvedBy: string): PreviewedGitOperation {
     validateFields(previewed.preview);
     return withLock(this.path, () => {
       const state = loadState(this.path);
-      const approvalId = randomUUID();
       const binding = gitBinding(previewed.preview);
+      // Approval must bind to a preview this server previously displayed.
+      if (!state.previewed.some((x) => x.binding === binding)) {
+        throw new Error('approval requires a prior server-side preview of the exact snapshot');
+      }
+      const approvalId = randomUUID();
       state.approvals.push({
         approvalId,
         binding,
@@ -276,6 +302,17 @@ export class GitPermissionService {
       saveState(this.path, state);
       return { preview: { ...previewed.preview, binding, approvalId }, shownBeforeExecution: true };
     });
+  }
+  /** Server-recorded preview for an approval, or undefined if unknown. */
+  approvedPreview(approvalId: string): GitPreview | undefined {
+    const state = loadState(this.path);
+    const approval = state.approvals.find((a) => a.approvalId === approvalId);
+    return approval ? { ...approval.preview } : undefined;
+  }
+  /** Stored uncertain hold for a binding, or undefined. */
+  storedUncertain(binding: string): Uncertain | undefined {
+    const u = loadState(this.path).uncertain.find((x) => x.binding === binding);
+    return u ? { ...u } : undefined;
   }
   registerAutomaticScope(remoteId: string, destinationRef: string, pushUrlHash: string): void {
     if (!isCanonicalRef(destinationRef) || PROTECTED.has(destinationRef) || !pushUrlHash) {
@@ -374,8 +411,19 @@ export class GitPermissionService {
     try {
       adapter.perform(p);
     } catch (err) {
-      // Hold (for pushes) stays; for other kinds the intent remains for audit.
-      if (p.kind === 'push' && !(err as Error & { preDispatch?: boolean }).preDispatch) {
+      const isPreDispatch = !!(err as Error & { preDispatch?: boolean }).preDispatch;
+      if (p.kind === 'push' && isPreDispatch) {
+        // Proven unstarted: drop the just-added hold so a corrected approval
+        // for the same destination is not blocked indefinitely.
+        withLock(this.path, () => {
+          const s = loadState(this.path);
+          s.uncertain = s.uncertain.filter((u) => u.binding !== binding);
+          saveState(this.path, s);
+        });
+        throw err;
+      }
+      // Ambiguous publication: hold stays for reconciliation.
+      if (p.kind === 'push') {
         throw new Error('push outcome uncertain; reconcile before retry');
       }
       throw err instanceof Error ? err : new Error('Git adapter failed');
@@ -483,7 +531,13 @@ export class GitPermissionService {
         saveState(this.path, s);
         return 'completed' as const;
       }
-      if (obs.kind === 'absent' || obs.tip === (u.expectedRemoteTip ?? 'absent')) {
+      if (
+        (u.expectedRemoteTip === 'absent' && obs.kind === 'absent') ||
+        (u.expectedRemoteTip &&
+          u.expectedRemoteTip !== 'absent' &&
+          obs.kind === 'present' &&
+          obs.tip === u.expectedRemoteTip)
+      ) {
         s.uncertain = s.uncertain.filter((x) => x.binding !== binding);
         saveState(this.path, s);
         return 'not-pushed' as const;

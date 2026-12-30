@@ -8,7 +8,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { performGitOperation } from '../git-permissions/executor.js';
+import { performGitOperation, reconcileHeldPush } from '../git-permissions/executor.js';
 import {
   GitPermissionService,
   type GitPreview,
@@ -31,6 +31,8 @@ export interface S3S4RoutesOptions {
   deliverToLocalWorker?: (manifest: OutboundManifest, result: string) => Promise<string>;
   verifyReceipt?: LocalReceiptVerifier;
   guard?: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
+  /** Resolve the acting account from the session; body-supplied actor is ignored when set. */
+  actorResolver?: (request: FastifyRequest) => string | undefined;
 }
 
 export function createS3S4Services(options: S3S4RoutesOptions): {
@@ -78,9 +80,21 @@ export async function s3s4Routes(
   server.post('/api/v1/git-permissions/approve', preHandler, async (request, reply) => {
     try {
       const b = bodyOf(request);
-      return reply.send(git.approve(b.previewed as never, String(b.approvedBy ?? '')));
+      const approvedBy = options.actorResolver?.(request) ?? String(b.approvedBy ?? '');
+      if (!approvedBy) {
+        return fail(reply, 400, 'approvedBy is required');
+      }
+      return reply.send(git.approve(b.previewed as never, approvedBy));
     } catch (e) {
       return fail(reply, 400, (e as Error).message);
+    }
+  });
+  server.post('/api/v1/git-permissions/reconcile', preHandler, async (request, reply) => {
+    try {
+      const b = bodyOf(request);
+      return reply.send({ status: reconcileHeldPush(git, String(b.binding ?? '')) });
+    } catch (e) {
+      return fail(reply, 409, (e as Error).message);
     }
   });
   server.post('/api/v1/git-permissions/execute', preHandler, async (request, reply) => {
@@ -105,6 +119,13 @@ export async function s3s4Routes(
       return fail(reply, 503, 'assistance provider not configured; handoffs disabled');
     }
     try {
+      const req = bodyOf(request).request as HandoffRequest;
+      // Reserve the round exactly once: decide here, then dispatch
+      // without deciding again.
+      const decision = assistance.decide(req);
+      if (decision.decision !== 'approved') {
+        return reply.send({ status: 'paused', reason: decision.reason });
+      }
       return reply.send(
         await dispatchAssistance(
           {
@@ -113,11 +134,26 @@ export async function s3s4Routes(
             deliverToLocalWorker: options.deliverToLocalWorker,
             verifyReceipt: options.verifyReceipt,
           },
-          bodyOf(request).request as HandoffRequest,
+          req,
+          { skipDecide: true },
         ),
       );
     } catch (e) {
       return fail(reply, 409, (e as Error).message);
+    }
+  });
+  server.post('/api/v1/routing/fallback', preHandler, async (request, reply) => {
+    try {
+      const b = bodyOf(request);
+      return reply.send(
+        assistance.nextReviewerAction(
+          Number(b.attempt ?? 0),
+          Number(b.elapsedMs ?? 0),
+          Array.isArray(b.eligibleDestinations) ? (b.eligibleDestinations as string[]) : [],
+        ),
+      );
+    } catch (e) {
+      return fail(reply, 400, (e as Error).message);
     }
   });
 }

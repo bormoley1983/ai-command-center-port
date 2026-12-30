@@ -108,13 +108,19 @@ interface IndexEntry {
   path: string;
 }
 function readIndexEntry(worktreePath: string, path: string): IndexEntry | undefined {
-  // ls-files pathspecs are literal for plain names (magic only via ':(...)' ).
-  const out = git(['ls-files', '-s', '--', path], worktreePath).trim();
-  if (!out) {
-    return undefined;
+  // NUL-delimited output + exact name comparison: pathspec globs such as
+  // `a[1]` must never match a different staged file (`a1`).
+  const raw = git(['ls-files', '-z', '-s', '--', path], worktreePath);
+  for (const record of raw.split('\0')) {
+    if (!record) {
+      continue;
+    }
+    const m = /^(\S+) (\S+) \d+\t(.*)$/.exec(record);
+    if (m?.[3] === path) {
+      return { mode: m[1]!, blob: m[2]!, path: m[3] };
+    }
   }
-  const m = /^(\S+) (\S+) \d+\t(.*)$/.exec(out);
-  return m ? { mode: m[1]!, blob: m[2]!, path: m[3]! } : undefined;
+  return undefined;
 }
 export class GitCliAdapter implements GitAdapter {
   constructor(private readonly worktreePath: string) {}
@@ -149,16 +155,17 @@ export class GitCliAdapter implements GitAdapter {
       }
       const entries: IndexEntry[] = [];
       for (const f of p.stagedPaths!) {
+        if (f.startsWith(':(')) {
+          throw preDispatch(`reviewed path ${f} uses pathspec magic`);
+        }
         const entry = readIndexEntry(this.worktreePath, f);
         if (!entry) {
           throw preDispatch(`reviewed path ${f} is not staged`);
         }
         entries.push(entry);
         // Working tree must match the index for the reviewed path (literal).
-        if (f.startsWith(':(')) {
-          throw preDispatch(`reviewed path ${f} uses pathspec magic`);
-        }
-        if (!gitOk(['diff', '--quiet', '--', f], this.worktreePath)) {
+        // Exact working-tree check by content hash, not by pathspec glob.
+        if (git(['hash-object', '--', f], this.worktreePath).trim() !== entry.blob) {
           throw preDispatch('reviewed staged snapshot changed after approval');
         }
       }

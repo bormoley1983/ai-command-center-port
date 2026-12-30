@@ -72,6 +72,7 @@ interface Pending {
   granted: boolean;
   grantRevision: number;
   role: string;
+  preset: string;
   evidenceHash: string;
   evidence: string[];
   planSegment: string;
@@ -125,6 +126,7 @@ function validPending(p: unknown): p is Pending {
     typeof p.granted === 'boolean' &&
     typeof p.grantRevision === 'number' &&
     typeof p.role === 'string' &&
+    typeof p.preset === 'string' &&
     typeof p.evidenceHash === 'string' &&
     isStrArray(p.evidence) &&
     typeof p.planSegment === 'string' &&
@@ -230,6 +232,9 @@ export class AssistanceService {
     if (!req.id || !req.planSegment || !req.destination || !req.trigger || !req.role) {
       throw new Error('handoff request requires id, planSegment, destination, trigger and role');
     }
+    if (typeof req.budgetRemaining !== 'number' || !Number.isFinite(req.budgetRemaining)) {
+      throw new Error('handoff request requires a numeric budgetRemaining');
+    }
     return withLock(this.path, () => {
       const s = load(this.path);
       const paused = (reason: string): RoutingDecision => {
@@ -273,8 +278,13 @@ export class AssistanceService {
       if (req.dataClasses.some((c) => !grant.dataClasses.includes(c))) {
         return paused('unapproved data class in handoff');
       }
-      if (grant.evidenceIds && (req.evidence ?? []).some((e) => !grant.evidenceIds!.includes(e))) {
-        return paused('evidence identifier not approved for this route');
+      if (grant.evidenceIds) {
+        if ((req.evidence ?? []).some((e) => !grant.evidenceIds!.includes(e))) {
+          return paused('evidence identifier not approved for this route');
+        }
+      } else if ((req.evidence ?? []).length > 0) {
+        // No evidence allowlist on the grant: disclose nothing.
+        return paused('route grant has no evidence allowlist; evidence disclosure refused');
       }
       if ((s.roundsUsed[req.planSegment] ?? 0) >= grant.maxRoundsPerSegment) {
         return paused('assistance round limit for plan segment exhausted');
@@ -298,6 +308,7 @@ export class AssistanceService {
         granted: true,
         grantRevision: grant.revision ?? 1,
         role: req.role,
+        preset: req.preset,
         evidenceHash: evidenceHash(req.evidence),
         evidence: [...(req.evidence ?? [])],
         planSegment: req.planSegment,
@@ -326,7 +337,7 @@ export class AssistanceService {
       return {
         id,
         planSegment: pending.planSegment,
-        preset: 'local-with-assistance',
+        preset: pending.preset,
         trigger: pending.decision.trigger,
         destination: pending.decision.destination,
         dataClasses: [...pending.decision.dataClasses],
@@ -337,7 +348,7 @@ export class AssistanceService {
     });
   }
   /** Live revalidation before any delivery; rechecks consent, grant, budget. */
-  revalidate(id: string, expectedEvidenceHash: string): void {
+  revalidate(id: string, expectedEvidenceHash: string, currentBudgetRemaining?: number): void {
     withLock(this.path, () => {
       const s = load(this.path);
       const pending = s.pending[id];
@@ -359,7 +370,10 @@ export class AssistanceService {
       ) {
         throw new Error('route grant changed (narrowed or revoked) since approval');
       }
-      if (pending.budgetRemaining <= 0) {
+      if (
+        pending.budgetRemaining <= 0 ||
+        (currentBudgetRemaining !== undefined && currentBudgetRemaining <= 0)
+      ) {
         throw new Error('budget exhausted while waiting');
       }
       if (pending.evidenceHash !== expectedEvidenceHash) {
@@ -415,6 +429,15 @@ export class AssistanceService {
   }
   audit(): AuditEntry[] {
     return load(this.path).audit;
+  }
+  /** Production caller for reviewer retry/fallback timing (ADR 0008). */
+  nextReviewerAction(
+    attempt: number,
+    elapsedMs: number,
+    eligibleDestinations: string[],
+    schedule?: { delaysMs?: readonly number[]; fallbackAtMs?: number },
+  ): { action: 'retry' | 'fallback' | 'pause'; destination?: string } {
+    return AssistanceService.reviewerFallback(attempt, elapsedMs, eligibleDestinations, schedule);
   }
   static detectStuck(
     events: Array<{

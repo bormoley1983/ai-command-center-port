@@ -13,6 +13,7 @@ import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes, requireSession } from './routes/auth.js';
+import { SESSION_COOKIE_NAME, verifySession } from './auth/sessions.js';
 import {
   recoverAtStartup,
   acquireOwnershipLease,
@@ -87,6 +88,19 @@ export interface CreateServerOptions {
    * configures it through the routes factory.
    */
   s3s4StateDir?: string;
+  /**
+   * M2 S4 opt-in assistance wiring for the S3/S4 routes. When omitted,
+   * assistance is disabled and dispatch returns 503.
+   */
+  s3s4Assistance?: {
+    config: import('./routing/assistance.js').AssistanceConfig;
+    provider: (manifest: import('./routing/assistance.js').OutboundManifest) => Promise<string>;
+    deliverToLocalWorker: (
+      manifest: import('./routing/assistance.js').OutboundManifest,
+      result: string,
+    ) => Promise<string>;
+    verifyReceipt: import('./routing/assistance.js').LocalReceiptVerifier;
+  };
   /**
    * Database for the auth routes (F1). Resolution:
    * - an instance: that connection is used and NOT closed with the
@@ -546,8 +560,19 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     if (options.s3s4StateDir) {
       await server.register(s3s4Routes, {
         stateDir: options.s3s4StateDir,
-        assistanceConfig: { assistanceEnabled: false },
+        assistanceConfig: options.s3s4Assistance?.config ?? { assistanceEnabled: false },
+        provider: options.s3s4Assistance?.provider,
+        deliverToLocalWorker: options.s3s4Assistance?.deliverToLocalWorker,
+        verifyReceipt: options.s3s4Assistance?.verifyReceipt,
         guard: requireSession(authDb, options.sessionDeps),
+        actorResolver: (request) => {
+          const token = request.cookies[SESSION_COOKIE_NAME];
+          if (!token) {
+            return undefined;
+          }
+          const verification = verifySession(authDb, token, options.sessionDeps);
+          return verification.valid ? `account:${verification.session.accountId}` : undefined;
+        },
       });
     }
     // M1-5 integration: session-guarded acceptance and F6 apply.

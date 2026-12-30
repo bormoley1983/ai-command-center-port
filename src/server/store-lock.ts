@@ -4,10 +4,10 @@ import {
   openSync,
   readFileSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 
 export class StoreLockedError extends Error {
@@ -23,15 +23,24 @@ function pidAlive(pid: number): boolean {
     return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
+interface LockRecord {
+  pid?: unknown;
+  at?: unknown;
+  token?: unknown;
+}
 /**
- * Single-writer lock via exclusive-create. An abandoned lock (owner pid
- * dead, or older than 60s) is reclaimed; a live owner's lock is never
- * displaced.
+ * Single-writer lock via exclusive-create with an ownership token. A
+ * lock is reclaimed only when its owner pid is provably dead (or the
+ * record is missing/corrupt and the pid is dead/absent); age alone
+ * never displaces a live writer. Release unlinks only when the
+ * on-disk token still matches ours, so a suspended writer returning
+ * after a reclaim cannot remove a replacement owner's lock.
  */
 export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: string): T {
   mkdirSync(dirname(path), { recursive: true });
   const lock = `${path}.lock`;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const token = randomUUID();
+  for (;;) {
     let fd: number;
     try {
       fd = openSync(lock, 'wx');
@@ -41,17 +50,12 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       }
       let stale = false;
       try {
-        const st = statSync(lock);
-        if (Date.now() - st.mtimeMs > 60_000) {
+        const owner = JSON.parse(readFileSync(lock, 'utf8')) as LockRecord;
+        if (typeof owner.pid !== 'number' || !pidAlive(owner.pid)) {
           stale = true;
-        } else {
-          const owner = JSON.parse(readFileSync(lock, 'utf8')) as { pid?: unknown };
-          if (typeof owner.pid === 'number' && !pidAlive(owner.pid)) {
-            stale = true;
-          }
         }
       } catch {
-        stale = false;
+        stale = false; // unreadable record: never displace a live owner blindly
       }
       if (!stale) {
         throw new StoreLockedError(lockedMessage);
@@ -64,20 +68,22 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       continue;
     }
     try {
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token }));
     } catch {
-      /* owner record is best-effort; age fallback still applies */
+      /* owner record is best-effort; pid/token still guard release */
     }
     try {
       return fn();
     } finally {
       closeSync(fd);
       try {
-        unlinkSync(lock);
+        const current = JSON.parse(readFileSync(lock, 'utf8')) as LockRecord;
+        if (current.token === token) {
+          unlinkSync(lock);
+        }
       } catch {
-        /* lock already gone */
+        /* lock already gone or unreadable; leave it for the next owner */
       }
     }
   }
-  throw new StoreLockedError(lockedMessage);
 }

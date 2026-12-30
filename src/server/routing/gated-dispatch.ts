@@ -20,10 +20,13 @@ export interface GatedDispatchDeps {
 export async function dispatchAssistance(
   deps: GatedDispatchDeps,
   req: HandoffRequest,
+  options?: { skipDecide?: boolean },
 ): Promise<{ status: 'dispatched'; receiptId: string } | { status: 'paused'; reason: string }> {
-  const decision = deps.assistance.decide(req);
-  if (decision.decision !== 'approved') {
-    return { status: 'paused', reason: decision.reason };
+  if (!options?.skipDecide) {
+    const decision = deps.assistance.decide(req);
+    if (decision.decision !== 'approved') {
+      return { status: 'paused', reason: decision.reason };
+    }
   }
   let manifest: OutboundManifest;
   let result: string;
@@ -35,7 +38,7 @@ export async function dispatchAssistance(
   }
   try {
     // Revalidate live consent/budget/evidence before any delivery.
-    deps.assistance.revalidate(req.id, manifest.evidenceHash);
+    deps.assistance.revalidate(req.id, manifest.evidenceHash, req.budgetRemaining);
   } catch (e) {
     return { status: 'paused', reason: (e as Error).message };
   }

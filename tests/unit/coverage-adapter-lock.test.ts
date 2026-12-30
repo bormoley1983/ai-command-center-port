@@ -219,12 +219,14 @@ describe('cli-adapter success paths', () => {
 type GitPreviewLike = Parameters<GitCliAdapter['perform']>[0];
 
 describe('store-lock edge cases', () => {
-  it('reclaims age-stale locks and rejects corrupt lock contents', async () => {
+  it('does not displace a live aged owner; reclaims a dead one; rejects corrupt locks', async () => {
     const { utimesSync } = await import('node:fs');
     const p = join(mkdtempSync(join(tmpdir(), 'lock-')), 's.json');
     writeFileSync(`${p}.lock`, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8');
     const old = new Date(Date.now() - 120000);
     utimesSync(`${p}.lock`, old, old);
+    expect(() => withStoreLock(p, () => 'reclaimed')).toThrow(StoreLockedError);
+    writeFileSync(`${p}.lock`, JSON.stringify({ pid: 99999999, at: Date.now() }), 'utf8');
     expect(withStoreLock(p, () => 'reclaimed')).toBe('reclaimed');
     writeFileSync(`${p}.lock`, 'not json', 'utf8');
     expect(() => withStoreLock(p, () => 'x')).toThrow(StoreLockedError);

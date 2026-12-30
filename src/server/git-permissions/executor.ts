@@ -1,24 +1,41 @@
 import { GitCliAdapter } from './cli-adapter.js';
-import type { ExecutionOutcome, GitPermissionService, GitPreview } from './service.js';
+import {
+  gitBinding,
+  type GitAdapter,
+  type GitPermissionService,
+  type GitPreview,
+} from './service.js';
 
 /**
- * Production entry point for authorized Git operations: the service
- * selects the adapter bound to the previewed worktree and enforces
- * approval, policy, snapshot and push verification before dispatch.
+ * Production entry point: resolve the approved preview from server
+ * state (never trust a caller-submitted preview), verify the submitted
+ * snapshot matches it, and run the adapter against the stored
+ * worktree.
  */
 export function performGitOperation(
   service: GitPermissionService,
-  preview: GitPreview,
+  submitted: GitPreview,
   approvalId: string,
-): ExecutionOutcome {
-  return service.execute(preview, { approvalId }, new GitCliAdapter(preview.worktreePath));
+): ReturnType<GitPermissionService['execute']> {
+  const approved = service.approvedPreview(approvalId);
+  if (!approved) {
+    throw new Error('unknown approvalId; approve a server-side preview first');
+  }
+  if (gitBinding(submitted) !== gitBinding(approved)) {
+    throw new Error('submitted preview does not match the approved snapshot');
+  }
+  return service.execute(approved, { approvalId }, new GitCliAdapter(approved.worktreePath));
 }
 
-/** Reconcile a held push using only the trusted adapter observation. */
+/** Reconcile a held push using the worktree stored in the hold itself. */
 export function reconcileHeldPush(
   service: GitPermissionService,
   binding: string,
-  worktreePath: string,
-): 'completed' | 'not-pushed' | 'divergent' | 'unavailable' {
-  return service.reconcilePushByObservation(binding, new GitCliAdapter(worktreePath));
+): ReturnType<GitPermissionService['reconcilePushByObservation']> {
+  const held = service.storedUncertain(binding);
+  if (!held) {
+    throw new Error('no uncertain push for binding');
+  }
+  const adapter: GitAdapter = new GitCliAdapter(held.worktreePath);
+  return service.reconcilePushByObservation(binding, adapter);
 }
