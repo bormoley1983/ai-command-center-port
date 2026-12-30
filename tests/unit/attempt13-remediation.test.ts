@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
@@ -12,28 +12,56 @@ import { withStoreLock } from '../../src/server/store-lock.js';
 const git = (args: string[], cwd: string) => spawnSync('git', args, { cwd, encoding: 'utf8' });
 
 describe('attempt 13 store-lock reclaim', () => {
-  it('two processes contending on a dead lock never overlap and both complete', () => {
+  it('two processes contending on a dead lock never overlap and both complete', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lk13-'));
     const p = join(dir, 's.json');
     // Dead owner lock to be reclaimed by both contenders.
     writeFileSync(`${p}.lock`, JSON.stringify({ pid: 999999, at: Date.now(), token: 'dead' }));
-    const child = join(dir, 'contend.mjs');
+    const child = join(dir, 'contend.mts');
     writeFileSync(
       child,
-      `import { withStoreLock } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/server/store-lock.js')).href)};
-import { appendFileSync } from 'node:fs';
-const [statePath, id, delayMs] = process.argv.slice(2);
-withStoreLock(statePath, () => {
-  appendFileSync(statePath + '.trace', id + ':start:' + Date.now() + '\\n');
-  const end = Date.now() + Number(delayMs);
-  while (Date.now() < end) {}
-  appendFileSync(statePath + '.trace', id + ':end:' + Date.now() + '\\n');
-});`,
+      `import { withStoreLock, StoreLockedError } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'src/server/store-lock.ts')).href)};
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+const [statePath, id, goPath, delayMs] = process.argv.slice(2);
+writeFileSync(goPath + '.' + id, 'ready');
+const deadline = Date.now() + 10000;
+while (!existsSync(goPath) && Date.now() < deadline) {}
+const acquireDeadline = Date.now() + 10000;
+for (;;) {
+  try {
+    withStoreLock(statePath, () => {
+      appendFileSync(statePath + '.trace', id + ':start:' + Date.now() + '\\n');
+      const end = Date.now() + Number(delayMs);
+      while (Date.now() < end) {}
+      appendFileSync(statePath + '.trace', id + ':end:' + Date.now() + '\\n');
+    });
+    break;
+  } catch (e) {
+    if (!(e instanceof StoreLockedError) || Date.now() > acquireDeadline) throw e;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  }
+}`,
     );
-    const r1 = spawnSync(process.execPath, [child, p, 'A', '400'], { encoding: 'utf8' });
-    const r2 = spawnSync(process.execPath, [child, p, 'B', '400'], { encoding: 'utf8' });
-    expect(r1.status, r1.stderr).toBe(0);
-    expect(r2.status, r2.stderr).toBe(0);
+    const go = join(dir, 'go');
+    const procs: ChildProcess[] = ['A', 'B'].map((id) =>
+      spawn(process.execPath, ['--experimental-strip-types', child, p, id, go, '400']),
+    );
+    const readyDeadline = Date.now() + 10000;
+    while (!existsSync(`${go}.A`) || !existsSync(`${go}.B`)) {
+      expect(Date.now()).toBeLessThan(readyDeadline);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    writeFileSync(go, 'go');
+    const run = (c: ChildProcess) =>
+      new Promise<{ code: number | null; stderr: string }>((resolve) => {
+        let stderr = '';
+        c.stderr?.on('data', (d: Buffer) => (stderr += d.toString()));
+        c.on('exit', (code) => resolve({ code, stderr }));
+      });
+    const results = await Promise.all(procs.map(run));
+    for (const r of results) {
+      expect(r.code, r.stderr).toBe(0);
+    }
     const lines = readFileSync(`${p}.trace`, 'utf8').trim().split('\n');
     expect(lines).toHaveLength(4);
     const parsed = lines.map((l) => {

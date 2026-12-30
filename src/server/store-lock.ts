@@ -183,7 +183,9 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       // the lock to a unique quarantine and verifies the detached
       // record, so at most one contender can detach a given lock and
       // a paused contender only ever touches its own quarantine.
-      const claim = `${lock}.claim-${process.pid}-${token}`;
+      // Per-attempt claim: a failed detach must not leave a claim
+      // that blocks this same call's retry on its own token.
+      const claim = `${lock}.claim-${process.pid}-${token}-${attempt}`;
       if (
         !publishExclusive(claim, JSON.stringify({ pid: process.pid, token, at: Date.now() }), token)
       ) {
