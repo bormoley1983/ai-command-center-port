@@ -818,4 +818,48 @@ describe('M2 S5 capacity', () => {
     );
     expect(clearCapacityPause(app, st.pauses[0]!.id, at(6)).state).toBe('cleared');
   });
+  it('elapsed monotonic clock survives wall rollback and enforces limits', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:10', runtimeMs: 2_000 },
+      at(0),
+    );
+    let wall = 10_000;
+    let mono = 0;
+    const deps = () => ({ now: () => new Date(wall), elapsedMs: () => mono });
+    admitCapacity(
+      app,
+      { projectKey: 'project:10', schedulerId: 's', invocationId: 'el1', idempotencyKey: 'k-el1' },
+      deps(),
+    );
+    wall = 11_000;
+    mono = 1_000;
+    expect(checkpointCapacityInterval(app, 'el1', deps())).toMatchObject({ paused: false });
+    wall = 4_000;
+    mono = 2_500;
+    expect(checkpointCapacityInterval(app, 'el1', deps())).toMatchObject({ paused: true });
+    // forward wall jump after pause does not resurrect usage
+    expect(unionRuntimeMs(app, 'project', 'project:10', 99_999).unionMs).toBeGreaterThanOrEqual(
+      2_000,
+    );
+  });
+
+  it('status binding names the tightest scope, not the global minimum', () => {
+    setCapacityLimit(app, { scopeType: 'project', scopeKey: 'project:11', concurrency: 2 }, at(0));
+    setCapacityLimit(app, { scopeType: 'task', scopeKey: 'task:11', concurrency: 1 }, at(0));
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:11',
+        taskKey: 'task:11',
+        schedulerId: 's',
+        invocationId: 'b1',
+        idempotencyKey: 'k-b1',
+      },
+      at(0),
+    );
+    const st = getCapacityStatus(app, { projectKey: 'project:11', taskKey: 'task:11' }, at(1));
+    expect(st.remaining.concurrency).toBe(0);
+    expect(st.binding.concurrency).toEqual({ type: 'task', key: 'task:11' });
+  });
 });

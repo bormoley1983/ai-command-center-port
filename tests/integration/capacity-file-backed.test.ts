@@ -9,6 +9,7 @@ import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   admitCapacity,
+  checkpointCapacityInterval,
   getCapacityStatus,
   recordCapacityWait,
   reconcileCapacityOnRestart,
@@ -112,5 +113,24 @@ describe('capacity across independent file-backed connections', () => {
     const db = openDatabase({ path });
     expect(getCapacityStatus(db, { projectKey: 'project:conc' }).remaining.concurrency).toBe(0);
     db.close();
+  });
+  it('elapsed usage persists across reopen for checkpoint enforcement', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      "INSERT INTO capacity_policies (scope_type, scope_key, concurrency_limit, runtime_limit_ms, version, updated_at) VALUES ('project', 'project:el', NULL, 2000, 1, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    admitCapacity(
+      h1,
+      { projectKey: 'project:el', schedulerId: 's', invocationId: 'el', idempotencyKey: 'k-el' },
+      { now: () => new Date(10_000), elapsedMs: () => 0 },
+    );
+    checkpointCapacityInterval(h1, 'el', { now: () => new Date(11_000), elapsedMs: () => 1_000 });
+    h1.close();
+    const h2 = openDatabase({ path });
+    expect(
+      checkpointCapacityInterval(h2, 'el', { now: () => new Date(4_000), elapsedMs: () => 2_500 }),
+    ).toMatchObject({ paused: true });
+    h2.close();
   });
 });

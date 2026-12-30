@@ -49,3 +49,15 @@ export const capacitySegmentsMigration: Migration = {
     `UPDATE app_meta SET value = '86' WHERE key = 'schema_version'`,
   ],
 };
+
+/** M2 S5 elapsed clock: durable monotonic elapsed accounting anchored to segments. Additive only. */
+export const capacityElapsedMigration: Migration = {
+  version: 88,
+  name: 'capacity_elapsed_s5',
+  sql: [
+    `ALTER TABLE capacity_intervals ADD COLUMN elapsed_total_ms INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE capacity_intervals ADD COLUMN elapsed_anchor_mono_ms INTEGER`,
+    `UPDATE capacity_intervals SET elapsed_total_ms = MAX(0, COALESCE(ended_at_ms, checkpoint_at_ms, started_at_ms) - started_at_ms) WHERE state IN ('paused','closed')`,
+    `UPDATE app_meta SET value = '87' WHERE key = 'schema_version'`,
+  ],
+};
