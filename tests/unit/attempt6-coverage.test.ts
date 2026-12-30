@@ -72,8 +72,13 @@ describe('assistance new paths', () => {
     s.recordOutage('ext', 0);
     expect(s.nextReviewerActionFor('ext', 4999)).toEqual({ action: 'pause' });
     expect(s.nextReviewerActionFor('ext', 5000)).toEqual({ action: 'retry' });
+    // Repeated poll before the retry is recorded re-requests the same attempt.
+    expect(s.nextReviewerActionFor('ext', 5001)).toEqual({ action: 'retry' });
+    s.recordRetry('ext');
     expect(s.nextReviewerActionFor('ext', 15000)).toEqual({ action: 'retry' });
+    s.recordRetry('ext');
     expect(s.nextReviewerActionFor('ext', 30000)).toEqual({ action: 'retry' });
+    s.recordRetry('ext');
     expect(s.nextReviewerActionFor('ext', 60000)).toEqual({
       action: 'fallback',
       destination: 'ext',

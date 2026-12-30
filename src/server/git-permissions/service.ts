@@ -97,6 +97,16 @@ interface State {
   completed: string[];
   uncertain: Uncertain[];
   automaticScopes: AutomaticScope[];
+  activePushes: Record<
+    string,
+    {
+      attemptId: string;
+      sourceCommit: string;
+      destinationRef: string;
+      pushUrlHash: string;
+      startedAt: number;
+    }
+  >;
 }
 const PROTECTED = new Set([
   'refs/heads/main',
@@ -149,6 +159,7 @@ function loadState(path: string): State {
       completed: [],
       uncertain: [],
       automaticScopes: [],
+      activePushes: {},
     };
   }
   let parsed: unknown;
@@ -207,7 +218,10 @@ function loadState(path: string): State {
   if (!valid) {
     throw new GitStoreCorruptError();
   }
-  return parsed as unknown as State;
+  return {
+    ...(parsed as unknown as State),
+    activePushes: (parsed as Partial<State>).activePushes ?? {},
+  };
 }
 function saveState(path: string, state: State): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -274,8 +288,6 @@ function validateFields(p: GitPreview): void {
 
 export class GitPermissionService {
   private taskPolicy: GitPolicy | undefined;
-  /** Bindings with an adapter dispatch in progress in this process. */
-  private active = new Set<string>();
   constructor(
     private readonly path: string,
     private readonly projectPolicy: GitPolicy,
@@ -303,12 +315,17 @@ export class GitPermissionService {
     if (!record?.policy) {
       return base;
     }
+    // The effective ceiling is the narrowest of project, task, and
+    // repository policies: a task `deny` can never be widened by a
+    // repository `per-operation` entry (and vice versa).
+    const result = {} as GitPolicy;
     for (const k of ['branch', 'commit', 'push'] as const) {
-      if (RANK[record.policy[k]] > RANK[this.projectPolicy[k]]) {
-        throw new Error(`repository policy may only narrow project policy for ${k}`);
-      }
+      const candidates = [this.projectPolicy[k], this.taskPolicy?.[k], record.policy[k]].filter(
+        (v): v is GitPolicy['branch'] => v !== undefined,
+      );
+      result[k] = candidates.reduce((a, b) => (RANK[b] < RANK[a] ? b : a), candidates[0]!);
     }
-    return record.policy;
+    return result;
   }
   preview(input: GitPreview): PreviewedGitOperation {
     const p = this.canonicalize(input);
@@ -403,6 +420,9 @@ export class GitPermissionService {
       if (state.completed.includes(binding)) {
         throw new Error('operation already completed; reconcile before retry');
       }
+      if (p.kind === 'push' && state.activePushes[binding]) {
+        throw new Error('push dispatch already in progress for this binding');
+      }
       if (
         p.kind === 'push' &&
         state.uncertain.some(
@@ -437,31 +457,47 @@ export class GitPermissionService {
       if (!state.intents.includes(binding)) {
         state.intents.push(binding);
       }
-      if (p.kind === 'push' && !state.uncertain.some((u) => u.binding === binding)) {
-        state.uncertain.push({
-          binding,
-          destinationRef: p.destinationRef!,
-          remoteId: p.remoteId!,
-          pushUrlHash: p.pushUrlHash!,
-          worktreePath: p.worktreePath!,
-          repoId: p.repoId!,
-          expectedRemoteTip: p.expectedRemoteTip,
-          sourceCommit: p.sourceCommit,
+      if (p.kind === 'push') {
+        if (state.activePushes[binding]) {
+          throw new Error('push dispatch already in progress for this binding');
+        }
+        // Persist the in-flight attempt so a second instance (or a
+        // reconcile from another process) sees it under the same lock.
+        state.activePushes[binding] = {
           attemptId,
-        });
+          sourceCommit: p.sourceCommit!,
+          destinationRef: p.destinationRef!,
+          pushUrlHash: p.pushUrlHash!,
+          startedAt: Date.now(),
+        };
+        if (!state.uncertain.some((u) => u.binding === binding)) {
+          state.uncertain.push({
+            binding,
+            destinationRef: p.destinationRef!,
+            remoteId: p.remoteId!,
+            pushUrlHash: p.pushUrlHash!,
+            worktreePath: p.worktreePath!,
+            repoId: p.repoId!,
+            expectedRemoteTip: p.expectedRemoteTip,
+            sourceCommit: p.sourceCommit,
+            attemptId,
+          });
+        }
       }
       saveState(this.path, state);
     });
-    if (p.kind === 'push' && this.active.has(binding)) {
-      throw new Error('push dispatch already in progress for this binding');
-    }
-    if (p.kind === 'push') {
-      this.active.add(binding);
-    }
+    const clearActive = (): void =>
+      withLock(this.path, () => {
+        const s = loadState(this.path);
+        if (s.activePushes[binding]?.attemptId === attemptId) {
+          delete s.activePushes[binding];
+          saveState(this.path, s);
+        }
+      });
     try {
       adapter.perform(p);
     } catch (err) {
-      this.active.delete(binding);
+      clearActive();
       const isPreDispatch = !!(err as Error & { preDispatch?: boolean }).preDispatch;
       if (p.kind === 'push' && isPreDispatch) {
         // Proven unstarted: drop the just-added hold so a corrected approval
@@ -472,6 +508,9 @@ export class GitPermissionService {
           saveState(this.path, s);
         });
         throw err;
+      }
+      if (p.kind === 'push') {
+        clearActive();
       }
       // Ambiguous publication: hold stays for reconciliation.
       if (p.kind === 'push') {
@@ -489,22 +528,33 @@ export class GitPermissionService {
       });
       return { binding, approvalId: opts.approvalId, status: 'completed' };
     }
-    this.active.delete(binding);
     const observed: RemoteObservation = adapter.observeRemoteTipState
       ? adapter.observeRemoteTipState(p)
       : adapter.observeRemoteTip(p) !== null
         ? { kind: 'present', tip: adapter.observeRemoteTip(p)! }
         : { kind: 'unavailable' };
     if (observed.kind === 'present' && observed.tip === p.sourceCommit) {
-      withLock(this.path, () => {
+      const outcome = withLock(this.path, () => {
         const s = loadState(this.path);
+        // Re-verify under the lock that this attempt is still the
+        // in-flight one before marking completion; a superseding
+        // attempt's write must not be cleared by this observation.
+        if (s.activePushes[binding]?.attemptId !== attemptId) {
+          return 'superseded' as const;
+        }
+        delete s.activePushes[binding];
         s.uncertain = s.uncertain.filter((u) => u.binding !== binding);
         if (!s.completed.includes(binding)) {
           s.completed.push(binding);
         }
         saveState(this.path, s);
+        return 'completed' as const;
       });
-      return { binding, approvalId: opts.approvalId, status: 'completed' };
+      if (outcome === 'completed') {
+        return { binding, approvalId: opts.approvalId, status: 'completed' };
+      }
+    } else {
+      clearActive();
     }
     throw new Error('push outcome uncertain; reconcile before retry');
   }
@@ -544,11 +594,11 @@ export class GitPermissionService {
     adapter: GitAdapter,
     attemptId?: string,
   ): 'completed' | 'not-pushed' | 'divergent' | 'unavailable' {
-    if (this.active.has(binding)) {
-      throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
-    }
     const held = withLock(this.path, () => {
       const s = loadState(this.path);
+      if (s.activePushes[binding]) {
+        throw new Error('push dispatch in progress; reconciliation blocked until it terminates');
+      }
       const u = s.uncertain.find((x) => x.binding === binding);
       if (!u) {
         throw new Error('no uncertain push for binding');
@@ -581,6 +631,12 @@ export class GitPermissionService {
       const u = s.uncertain.find((x) => x.binding === binding);
       if (!u) {
         throw new Error('no uncertain push for binding');
+      }
+      // Re-check the attempt under the lock at the final write: an
+      // observation for a superseded attempt must not clear a hold
+      // belonging to a newer attempt.
+      if (attemptId !== undefined && u.attemptId && u.attemptId !== attemptId) {
+        throw new Error('stale observation for a superseded dispatch attempt');
       }
       if (obs.kind === 'present' && obs.tip === u.sourceCommit) {
         s.uncertain = s.uncertain.filter((x) => x.binding !== binding);

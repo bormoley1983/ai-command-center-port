@@ -1,8 +1,9 @@
-import type {
-  AssistanceService,
-  HandoffRequest,
-  LocalReceiptVerifier,
-  OutboundManifest,
+import {
+  evidenceHash,
+  type AssistanceService,
+  type HandoffRequest,
+  type LocalReceiptVerifier,
+  type OutboundManifest,
 } from './assistance.js';
 
 /**
@@ -30,15 +31,23 @@ export async function dispatchAssistance(
       return { status: 'paused', reason: decision.reason };
     }
   }
-  let manifest: OutboundManifest;
-  let result: string;
-  try {
-    manifest = deps.assistance.buildManifest(req.id);
-    result = await deps.provider(manifest);
-  } catch (e) {
-    return { status: 'paused', reason: (e as Error).message };
+  // Exclusive persisted lease: a second concurrent dispatch for the same
+  // handoff (even from another process) pauses instead of re-sending.
+  const leaseId = deps.assistance.claimDispatch(req.id);
+  if (leaseId === null) {
+    return { status: 'paused', reason: 'dispatch already in progress for this handoff' };
   }
   try {
+    // Fresh revalidation BEFORE any provider disclosure: a budget or
+    // consent change between decide and dispatch must pause here.
+    deps.assistance.revalidate(
+      req.id,
+      evidenceHash(req.evidence),
+      deps.budgetReader?.(req.planSegment),
+      req.planSegment,
+    );
+    const manifest = deps.assistance.buildManifest(req.id);
+    const result = await deps.provider(manifest);
     // Revalidate live consent/budget/evidence before any delivery.
     // The budget is re-read from the authoritative reader when configured;
     // the caller-supplied figure is never trusted here.
@@ -48,14 +57,16 @@ export async function dispatchAssistance(
       deps.budgetReader?.(req.planSegment),
       req.planSegment,
     );
+    const receiptId = await deps.deliverToLocalWorker(manifest, result);
+    deps.assistance.complete(req.id, {
+      localReceiptId: receiptId,
+      result,
+      verifyReceipt: deps.verifyReceipt,
+    });
+    return { status: 'dispatched', receiptId };
   } catch (e) {
     return { status: 'paused', reason: (e as Error).message };
+  } finally {
+    deps.assistance.releaseDispatch(req.id, leaseId);
   }
-  const receiptId = await deps.deliverToLocalWorker(manifest, result);
-  deps.assistance.complete(req.id, {
-    localReceiptId: receiptId,
-    result,
-    verifyReceipt: deps.verifyReceipt,
-  });
-  return { status: 'dispatched', receiptId };
 }

@@ -88,7 +88,9 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       if (!stale) {
         throw new StoreLockedError(lockedMessage);
       }
-      const claim = `${lock}.claim-${token}`;
+      // A single fixed claim path: only one contender can win the
+      // exclusive create, so only one may reclaim the observed lock.
+      const claim = `${lock}.claim`;
       try {
         const claimFd = openSync(claim, 'wx');
         closeSync(claimFd);

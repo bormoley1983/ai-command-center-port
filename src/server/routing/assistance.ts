@@ -93,6 +93,10 @@ interface State {
   roundsUsed: Record<string, number>;
   usedReceiptIds: string[];
   outages: Record<string, number>;
+  /** Persisted exclusive dispatch leases: one in-flight dispatch per handoff. */
+  dispatchLeases: Record<string, { leaseId: string; startedAt: number }>;
+  /** Recorded reviewer retries per destination; attempt = count, not elapsed-derived. */
+  retryCounts: Record<string, number>;
 }
 const SUPPORTED: Preset[] = ['local-worker', 'cloud-reviewer', 'local-with-assistance'];
 export const REVIEWER_RETRY_DELAYS_MS = [5000, 15000, 30000] as const;
@@ -151,6 +155,8 @@ function load(path: string): State {
       roundsUsed: {},
       usedReceiptIds: [],
       outages: {},
+      dispatchLeases: {},
+      retryCounts: {},
     };
   }
   let p: unknown;
@@ -177,11 +183,25 @@ function load(path: string): State {
     isPlainObject(s.roundsUsed) &&
     Object.values(s.roundsUsed).every((v) => typeof v === 'number') &&
     (s.outages === undefined ||
-      (isPlainObject(s.outages) && Object.values(s.outages).every((v) => typeof v === 'number')));
+      (isPlainObject(s.outages) && Object.values(s.outages).every((v) => typeof v === 'number'))) &&
+    (s.dispatchLeases === undefined ||
+      (isPlainObject(s.dispatchLeases) &&
+        Object.values(s.dispatchLeases).every(
+          (v) =>
+            isPlainObject(v) && typeof v.leaseId === 'string' && typeof v.startedAt === 'number',
+        ))) &&
+    (s.retryCounts === undefined ||
+      (isPlainObject(s.retryCounts) &&
+        Object.values(s.retryCounts).every((v) => typeof v === 'number')));
   if (!valid) {
     throw new RoutingStoreCorruptError();
   }
-  return { ...(p as unknown as State), outages: (p as Partial<State>).outages ?? {} };
+  return {
+    ...(p as unknown as State),
+    outages: (p as Partial<State>).outages ?? {},
+    dispatchLeases: (p as Partial<State>).dispatchLeases ?? {},
+    retryCounts: (p as Partial<State>).retryCounts ?? {},
+  };
 }
 function save(path: string, s: State): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -245,6 +265,40 @@ export class AssistanceService {
       p.evidenceHash === evidenceHash(req.evidence)
     );
   }
+  /**
+   * Claim the exclusive dispatch lease for a handoff under the store
+   * lock. Returns the lease token, or null when another dispatch is
+   * already in flight for this handoff (across processes too).
+   */
+  claimDispatch(id: string): string | null {
+    return withLock(this.path, () => {
+      const s = load(this.path);
+      if (s.dispatchLeases[id]) {
+        return null;
+      }
+      const leaseId = randomUUID();
+      s.dispatchLeases[id] = { leaseId, startedAt: Date.now() };
+      save(this.path, s);
+      return leaseId;
+    });
+  }
+  releaseDispatch(id: string, leaseId: string): void {
+    withLock(this.path, () => {
+      const s = load(this.path);
+      if (s.dispatchLeases[id]?.leaseId === leaseId) {
+        delete s.dispatchLeases[id];
+        save(this.path, s);
+      }
+    });
+  }
+  /** Record one completed retry for a destination (advances its attempt). */
+  recordRetry(destination: string): void {
+    withLock(this.path, () => {
+      const s = load(this.path);
+      s.retryCounts[destination] = (s.retryCounts[destination] ?? 0) + 1;
+      save(this.path, s);
+    });
+  }
   recordOutage(destination: string, startedAtMs: number): void {
     withLock(this.path, () => {
       const s = load(this.path);
@@ -273,8 +327,10 @@ export class AssistanceService {
       .filter((g) => !s.revokedDestinations.includes(g.destination) && !g.localOnlyCeiling)
       .map((g) => g.destination);
     const elapsed = nowMs - started;
-    const delays = this.config.reviewerRetryDelaysMs ?? REVIEWER_RETRY_DELAYS_MS;
-    const attempt = delays.filter((d) => elapsed > d).length;
+    // Attempt is the number of retries already recorded for this
+    // destination, never derived from elapsed time: a repeated poll
+    // between retries re-requests the same attempt, not a later one.
+    const attempt = s.retryCounts[destination] ?? 0;
     return AssistanceService.reviewerFallback(attempt, elapsed, eligible, {
       delaysMs: this.config.reviewerRetryDelaysMs,
       fallbackAtMs: this.config.reviewerFallbackAtMs,
@@ -468,6 +524,11 @@ export class AssistanceService {
       }
       const authoritative =
         planSegment !== undefined ? this.config.budgetReader?.(planSegment) : undefined;
+      if (this.config.budgetReader && authoritative === undefined) {
+        // An authoritative reader that cannot answer fails closed:
+        // never disclose or deliver against an unknown budget.
+        throw new Error('authoritative budget unavailable for plan segment');
+      }
       if (
         pending.budgetRemaining <= 0 ||
         (currentBudgetRemaining !== undefined && currentBudgetRemaining <= 0) ||
