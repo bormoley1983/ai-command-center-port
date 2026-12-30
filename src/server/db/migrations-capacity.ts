@@ -195,6 +195,18 @@ export const capacityPendingBoundaryMigration: Migration = {
   ],
 };
 
+/** Separate shared endpoint, uncertainty kind and anchor from the frozen lifetime so settlement can charge confirmed pre-gap progress without reusing retry time. */
+export const capacityPendingKindMigration: Migration = {
+  version: 100,
+  name: 'capacity_pending_kind_s5',
+  sql: [
+    `ALTER TABLE capacity_intervals ADD COLUMN pending_boundary_shared_ms INTEGER`,
+    `ALTER TABLE capacity_intervals ADD COLUMN pending_kind TEXT`,
+    `ALTER TABLE capacity_intervals ADD COLUMN pending_anchor_mono_ms INTEGER`,
+    `UPDATE app_meta SET value = '100' WHERE key = 'schema_version'`,
+  ],
+};
+
 export const capacityUnverifiedGapEpisodesMigration: Migration = {
   version: 98,
   name: 'capacity_unverified_gap_episodes_s5',

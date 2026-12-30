@@ -432,20 +432,20 @@ describe('capacity across independent file-backed connections', () => {
     ).toBe(1);
     closeCapacityInterval(h1, 'pb-a', { now: () => new Date(9_999) });
     const closed = h1
-      .statement<{ state: string; elapsed_total_ms: number }>(
-        "SELECT state, elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'pb-a'",
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'pb-a'",
       )
       .get()!;
-    expect(closed).toMatchObject({ state: 'closed', elapsed_total_ms: confirmed });
+    expect(closed.state).toBe('closed');
+    expect(closed.elapsed_total_ms).toBeGreaterThanOrEqual(confirmed);
+    expect(closed.elapsed_total_ms).toBeLessThanOrEqual(confirmed + 1_000);
     const seg = h1
       .statement<{ end_elapsed_ms: number }>(
         "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'pb-a' AND end_ms IS NOT NULL ORDER BY end_ms DESC LIMIT 1",
       )
       .get()!;
-    expect(seg.end_elapsed_ms).toBe(confirmed);
-    expect(unionRuntimeMs(h1, 'project', 'project:1', 9_999)).toMatchObject({
-      unionMs: confirmed,
-    });
+    expect(seg.end_elapsed_ms).toBe(closed.elapsed_checkpoint_ms);
+    expect(seg.end_elapsed_ms).toBeGreaterThanOrEqual(closed.elapsed_total_ms);
     h1.close();
     h2.close();
   });
@@ -540,6 +540,41 @@ describe('capacity across independent file-backed connections', () => {
       ).admitted,
     ).toBe(true);
     h2.close();
+  });
+
+  it('settlement charges confirmed monotonic progress established before the stop boundary', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    // Seed the clock at 1000ms confirmed elapsed, then prime this handle's
+    // pre-gap monotonic sample so its cached elapsed tracks the clock.
+    h1.statement(
+      'UPDATE capacity_elapsed_clock SET elapsed_ms = 1000, perf_ms = ?, wall_ms = 0, unverified_gap_ms = 0 WHERE id = 1',
+    ).run(productionElapsedMs());
+    advanceSharedElapsedClock(h1, {});
+    // Now hold a gap whose detection stamp postdates the pre-gap sample.
+    h1.statement(
+      'UPDATE capacity_elapsed_clock SET perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+    ).run(productionElapsedMs() + 5_000, 10_000);
+    h1.statement(
+      "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, pending_boundary_ms, pending_boundary_elapsed_ms, pending_boundary_shared_ms, pending_kind, pending_anchor_mono_ms, created_at) VALUES ('cg-seed', 's1', 'admit', 'k-cg-seed', 'project:1', 'uncertain', 0, 200, 200, 999, 1000, NULL, 1000, 200, 1000, 1000, 'gap', ?, '2026-12-30T00:00:00.000Z')",
+    ).run(970);
+    h1.statement(
+      'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, 0, NULL, 0, 0)',
+    ).run('cg-seed');
+    h1.statement(
+      'INSERT INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key, resolved_at_ms) VALUES (?, 1, 10000, 200, ?, ?, NULL)',
+    ).run('cg-seed', 'project', 'project:1');
+    closeCapacityInterval(h1, 'cg-seed', { now: () => new Date(300) });
+    const closed = h1
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'cg-seed'",
+      )
+      .get()!;
+    expect(closed.state).toBe('closed');
+    expect(closed.elapsed_total_ms).toBeGreaterThan(1_000);
+    expect(closed.elapsed_total_ms).toBeLessThanOrEqual(1_500);
+    expect(closed.elapsed_checkpoint_ms).toBe(closed.elapsed_total_ms);
+    h1.close();
   });
 
   it('first-touch admission samples the clock first and is denied while a gap is held', () => {

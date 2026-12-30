@@ -294,8 +294,15 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
  * transition transaction, after the interval has been loaded and its state
  * validated, and after resolveMono has primed this process's sample. */
 function reconcileUnverifiedGapInner(app: AppDatabase, invocationId?: string): number {
+  return reconcileUnverifiedGapInnerFull(app, invocationId).reconciled;
+}
+function reconcileUnverifiedGapInnerFull(
+  app: AppDatabase,
+  invocationId?: string,
+): { reconciled: number; adopted: boolean } {
   const perf = performance.now();
   let reconciled = 0;
+  let adopted = false;
   {
     const row = app
       .statement<{ elapsed_ms: number; perf_ms: number; unverified_gap_ms: number }>(
@@ -307,6 +314,7 @@ function reconcileUnverifiedGapInner(app: AppDatabase, invocationId?: string): n
     const base = row?.elapsed_ms ?? 0;
     reconciled = base;
     if (gap > 0 && prev && row && prev.comparable < row.perf_ms) {
+      adopted = true;
       reconciled = prev.elapsed + Math.max(0, perf - prev.perf);
       app
         .statement(
@@ -321,6 +329,13 @@ function reconcileUnverifiedGapInner(app: AppDatabase, invocationId?: string): n
         persistedPerf: productionElapsedMs(),
         gap: 0,
       });
+      if (invocationId) {
+        app
+          .statement(
+            "UPDATE capacity_intervals SET pending_boundary_elapsed_ms = pending_boundary_elapsed_ms + ?, pending_boundary_shared_ms = COALESCE(pending_boundary_shared_ms, pending_boundary_elapsed_ms) + ? WHERE invocation_id = ? AND pending_kind = 'gap' AND pending_boundary_elapsed_ms IS NOT NULL",
+          )
+          .run(Math.max(0, perf - prev.perf), Math.max(0, reconciled - base), invocationId);
+      }
     }
     if ((gap === 0 || (gap > 0 && prev && row && prev.comparable < row.perf_ms)) && invocationId) {
       // The hold was already adopted by the monotonic-evidence advance;
@@ -332,7 +347,7 @@ function reconcileUnverifiedGapInner(app: AppDatabase, invocationId?: string): n
         .run(perf, invocationId);
     }
   }
-  return reconciled;
+  return { reconciled, adopted };
 }
 /** Standalone reconcile for tests/tools; production owner writes use the inner form inside their transition transaction. */
 export function reconcileUnverifiedGap(app: AppDatabase, invocationId?: string): number {
@@ -678,6 +693,9 @@ interface IntervalRow {
   elapsed_checkpoint_ms: number | null;
   pending_boundary_ms?: number | null;
   pending_boundary_elapsed_ms?: number | null;
+  pending_boundary_shared_ms?: number | null;
+  pending_kind?: string | null;
+  pending_anchor_mono_ms?: number | null;
   required_capabilities: string | null;
   project_key: string | null;
   task_key: string | null;
@@ -1190,9 +1208,19 @@ export function pauseCapacityInterval(
       // finalizes it only at these immutable values once evidence lands.
       app
         .statement(
-          "UPDATE capacity_intervals SET state = 'uncertain', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = ?, pending_boundary_elapsed_ms = ? WHERE invocation_id = ?",
+          "UPDATE capacity_intervals SET state = 'uncertain', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = ?, pending_boundary_elapsed_ms = ?, pending_boundary_shared_ms = ?, pending_kind = 'gap', pending_anchor_mono_ms = ? WHERE invocation_id = ?",
         )
-        .run(end, end, elapsed, sharedEnd ?? mono ?? 0, end, elapsed, invocationId);
+        .run(
+          end,
+          end,
+          elapsed,
+          sharedEnd ?? mono ?? 0,
+          end,
+          elapsed,
+          sharedEnd ?? mono ?? 0,
+          row.elapsed_anchor_mono_ms,
+          invocationId,
+        );
       return;
     }
     if (!splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end)) {
@@ -1276,11 +1304,12 @@ export function resumeCapacityInterval(
       .run(invocationId, floorMs(ms, row.checkpoint_at_ms), finalResumeMono, row.elapsed_total_ms);
     app
       .statement(
-        "UPDATE capacity_intervals SET state = 'active', started_at_ms = ?, ended_at_ms = NULL, checkpoint_at_ms = ?, elapsed_anchor_mono_ms = ? WHERE invocation_id = ?",
+        "UPDATE capacity_intervals SET state = 'active', started_at_ms = ?, ended_at_ms = NULL, checkpoint_at_ms = ?, elapsed_anchor_mono_ms = ?, elapsed_checkpoint_ms = ? WHERE invocation_id = ?",
       )
       .run(
         floorMs(ms, row.checkpoint_at_ms),
         floorMs(ms, row.checkpoint_at_ms),
+        finalResumeMono,
         finalResumeMono,
         invocationId,
       );
@@ -1387,11 +1416,17 @@ export function closeCapacityInterval(
     }
     if (row.state === 'uncertain') {
       if (row.pending_boundary_ms !== null && row.pending_boundary_ms !== undefined) {
-        // Gap-uncertain: settle only at the immutable frozen boundary, and
-        // only once the gap snapshots are resolved (monotonic evidence or
-        // dead-owner termination via reconcileCapacityOnRestart).
+        if (row.pending_kind === 'restart' && !deps.elapsedMs) {
+          const aliveFn = deps.isProcessAlive ?? isProcessAlive;
+          if (row.owner_pid !== null && aliveFn(row.owner_pid)) {
+            throw new CapacityError(
+              `interval '${invocationId}' ownership is unproven and cannot be closed`,
+            );
+          }
+        }
+        let adopted = false;
         if (!deps.elapsedMs) {
-          reconcileUnverifiedGapInner(app, invocationId);
+          adopted = reconcileUnverifiedGapInnerFull(app, invocationId).adopted;
           if (
             app
               .statement<{ n: number }>(
@@ -1404,21 +1439,40 @@ export function closeCapacityInterval(
             );
           }
         }
-        const pendingElapsed = row.pending_boundary_elapsed_ms ?? row.elapsed_total_ms;
+        let pendingElapsed = row.pending_boundary_elapsed_ms ?? row.elapsed_total_ms;
+        let pendingShared =
+          row.pending_boundary_shared_ms ?? row.elapsed_checkpoint_ms ?? pendingElapsed;
+        if (
+          adopted &&
+          row.pending_anchor_mono_ms !== null &&
+          row.pending_anchor_mono_ms !== undefined
+        ) {
+          const mono = advanceSharedElapsedClock(app, deps);
+          pendingElapsed = pendingElapsed + Math.max(0, mono - row.pending_anchor_mono_ms);
+          const seg = app
+            .statement<{ start_elapsed_ms: number; base_elapsed_total_ms: number | null }>(
+              'SELECT start_elapsed_ms, base_elapsed_total_ms FROM capacity_segments WHERE invocation_id = ? AND end_ms IS NULL ORDER BY id DESC LIMIT 1',
+            )
+            .get(invocationId);
+          if (seg) {
+            pendingShared =
+              seg.start_elapsed_ms + Math.max(0, pendingElapsed - (seg.base_elapsed_total_ms ?? 0));
+          }
+        }
         app
           .statement(
             'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
           )
-          .run(row.pending_boundary_ms, pendingElapsed, invocationId);
+          .run(row.pending_boundary_ms, pendingShared, invocationId);
         app
           .statement(
-            "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = NULL, pending_boundary_elapsed_ms = NULL WHERE invocation_id = ?",
+            "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = NULL, pending_boundary_elapsed_ms = NULL, pending_boundary_shared_ms = NULL, pending_kind = NULL, pending_anchor_mono_ms = NULL WHERE invocation_id = ?",
           )
           .run(
             row.pending_boundary_ms,
             row.pending_boundary_ms,
             pendingElapsed,
-            pendingElapsed,
+            pendingShared,
             invocationId,
           );
         return;
@@ -1443,7 +1497,7 @@ export function closeCapacityInterval(
         .run(end, frozen, invocationId);
       app
         .statement(
-          "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = NULL, pending_boundary_elapsed_ms = NULL WHERE invocation_id = ?",
+          "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = NULL, pending_boundary_elapsed_ms = NULL, pending_boundary_shared_ms = NULL, pending_kind = NULL, pending_anchor_mono_ms = NULL WHERE invocation_id = ?",
         )
         .run(end, end, row.elapsed_total_ms, frozen, invocationId);
       return;
@@ -1471,7 +1525,7 @@ export function closeCapacityInterval(
       const frozenElapsed = elapsedTotal(app, invocationId, mono ?? 0);
       app
         .statement(
-          "UPDATE capacity_intervals SET state = 'uncertain', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = ?, pending_boundary_elapsed_ms = ? WHERE invocation_id = ?",
+          "UPDATE capacity_intervals SET state = 'uncertain', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = ?, pending_boundary_elapsed_ms = ?, pending_boundary_shared_ms = ?, pending_kind = 'gap', pending_anchor_mono_ms = ? WHERE invocation_id = ?",
         )
         .run(
           end,
@@ -1480,6 +1534,8 @@ export function closeCapacityInterval(
           openSegmentEndElapsed(app, invocationId, mono ?? 0),
           end,
           frozenElapsed,
+          openSegmentEndElapsed(app, invocationId, mono ?? 0),
+          row.elapsed_anchor_mono_ms,
           invocationId,
         );
       return;
@@ -1533,11 +1589,30 @@ export function reconcileCapacityOnRestart(
       if (r.owner_pid !== null && alive(r.owner_pid)) {
         continue;
       }
+      const cur = app
+        .statement<{
+          elapsed_total_ms: number;
+          elapsed_checkpoint_ms: number | null;
+          checkpoint_at_ms: number;
+        }>(
+          'SELECT elapsed_total_ms, elapsed_checkpoint_ms, checkpoint_at_ms FROM capacity_intervals WHERE invocation_id = ?',
+        )
+        .get(r.invocation_id);
+      const seg = app
+        .statement<{ start_elapsed_ms: number; base_elapsed_total_ms: number | null }>(
+          'SELECT start_elapsed_ms, base_elapsed_total_ms FROM capacity_segments WHERE invocation_id = ? AND end_ms IS NULL ORDER BY id DESC LIMIT 1',
+        )
+        .get(r.invocation_id);
+      const shared = cur?.elapsed_checkpoint_ms ?? cur?.elapsed_total_ms ?? 0;
+      const lifetime =
+        seg !== undefined
+          ? (seg.base_elapsed_total_ms ?? 0) + Math.max(0, shared - seg.start_elapsed_ms)
+          : (cur?.elapsed_total_ms ?? 0);
       const res = app
         .statement(
-          "UPDATE capacity_intervals SET state = 'uncertain', elapsed_anchor_mono_ms = NULL, pending_boundary_ms = COALESCE(pending_boundary_ms, checkpoint_at_ms), pending_boundary_elapsed_ms = COALESCE(pending_boundary_elapsed_ms, elapsed_checkpoint_ms, elapsed_total_ms) WHERE invocation_id = ? AND state = 'active'",
+          "UPDATE capacity_intervals SET state = 'uncertain', elapsed_anchor_mono_ms = NULL, pending_boundary_ms = COALESCE(pending_boundary_ms, checkpoint_at_ms), pending_boundary_elapsed_ms = ?, pending_boundary_shared_ms = ?, pending_kind = 'restart', pending_anchor_mono_ms = NULL WHERE invocation_id = ? AND state = 'active'",
         )
-        .run(r.invocation_id);
+        .run(lifetime, shared, r.invocation_id);
       if (Number(res.changes) > 0) {
         uncertain++;
         for (const [type, key] of [
@@ -1570,7 +1645,7 @@ export function reconcileCapacityOnRestart(
         .run(ms, r.invocation_id);
       app
         .statement(
-          'UPDATE capacity_intervals SET pending_boundary_ms = COALESCE(pending_boundary_ms, checkpoint_at_ms), pending_boundary_elapsed_ms = COALESCE(pending_boundary_elapsed_ms, elapsed_checkpoint_ms, elapsed_total_ms) WHERE invocation_id = ?',
+          "UPDATE capacity_intervals SET pending_boundary_ms = COALESCE(pending_boundary_ms, checkpoint_at_ms), pending_boundary_shared_ms = COALESCE(pending_boundary_shared_ms, elapsed_checkpoint_ms, elapsed_total_ms), pending_kind = COALESCE(pending_kind, 'restart') WHERE invocation_id = ?",
         )
         .run(r.invocation_id);
     }

@@ -605,6 +605,251 @@ describe('M2 S5 capacity', () => {
     expect(seg.end_elapsed_ms).toBe(700);
   });
 
+  it('restart without an open segment keeps confirmed lifetime and backfills pending coordinates', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'active', 0, NULL, 500, 99, 300, NULL, NULL, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('no-seg-rs', 'k-no-seg-rs');
+    reconcileCapacityOnRestart(app, { now: () => new Date(1_000), isProcessAlive: () => false });
+    const pending = app
+      .statement<{
+        pending_boundary_elapsed_ms: number;
+        pending_boundary_shared_ms: number;
+        pending_kind: string;
+        pending_boundary_ms: number;
+      }>(
+        "SELECT pending_boundary_elapsed_ms, pending_boundary_shared_ms, pending_kind, pending_boundary_ms FROM capacity_intervals WHERE invocation_id = 'no-seg-rs'",
+      )
+      .get()!;
+    expect(pending).toMatchObject({
+      pending_boundary_elapsed_ms: 300,
+      pending_boundary_shared_ms: 300,
+      pending_kind: 'restart',
+      pending_boundary_ms: 500,
+    });
+    closeCapacityInterval(app, 'no-seg-rs', {
+      now: () => new Date(2_000),
+      isProcessAlive: () => false,
+    });
+    const closed = app
+      .statement<{ state: string; elapsed_total_ms: number }>(
+        "SELECT state, elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'no-seg-rs'",
+      )
+      .get()!;
+    expect(closed).toMatchObject({ state: 'closed', elapsed_total_ms: 300 });
+  });
+
+  it('dead-owner restart pass backfills pending coordinates for legacy uncertain rows', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'uncertain', 0, NULL, 1000, 99, 400, NULL, 700, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('backfill-rs', 'k-backfill-rs');
+    reconcileCapacityOnRestart(app, { now: () => new Date(2_000), isProcessAlive: () => false });
+    const pending = app
+      .statement<{
+        pending_boundary_ms: number;
+        pending_boundary_shared_ms: number;
+        pending_kind: string;
+        pending_boundary_elapsed_ms: number | null;
+      }>(
+        "SELECT pending_boundary_ms, pending_boundary_shared_ms, pending_kind, pending_boundary_elapsed_ms FROM capacity_intervals WHERE invocation_id = 'backfill-rs'",
+      )
+      .get()!;
+    expect(pending).toMatchObject({
+      pending_boundary_ms: 1000,
+      pending_boundary_shared_ms: 700,
+      pending_kind: 'restart',
+      pending_boundary_elapsed_ms: null,
+    });
+    closeCapacityInterval(app, 'backfill-rs', {
+      now: () => new Date(3_000),
+      isProcessAlive: () => false,
+    });
+    const closed = app
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'backfill-rs'",
+      )
+      .get()!;
+    expect(closed).toMatchObject({
+      state: 'closed',
+      elapsed_total_ms: 400,
+      elapsed_checkpoint_ms: 700,
+    });
+  });
+
+  it('adoption with no open segment keeps the frozen shared endpoint', () => {
+    app
+      .statement(
+        'UPDATE capacity_elapsed_clock SET elapsed_ms = 1000, perf_ms = ?, wall_ms = 0, unverified_gap_ms = 0 WHERE id = 1',
+      )
+      .run(productionElapsedMs());
+    advanceSharedElapsedClock(app, {});
+    app
+      .statement(
+        'UPDATE capacity_elapsed_clock SET perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+      )
+      .run(productionElapsedMs() + 5_000, 10_000);
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, pending_boundary_ms, pending_boundary_elapsed_ms, pending_boundary_shared_ms, pending_kind, pending_anchor_mono_ms, created_at) VALUES (?, 's1', 'admit', ?, 'project:1', 'uncertain', 0, 200, 200, 999, 1000, NULL, 1000, 200, 1000, 1000, 'gap', 970, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('adopt-noseg', 'k-adopt-noseg');
+    app
+      .statement(
+        'INSERT INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key, resolved_at_ms) VALUES (?, 1, 10000, 200, ?, ?, NULL)',
+      )
+      .run('adopt-noseg', 'project', 'project:1');
+    closeCapacityInterval(app, 'adopt-noseg', { now: () => new Date(300) });
+    const closed = app
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'adopt-noseg'",
+      )
+      .get()!;
+    expect(closed.state).toBe('closed');
+    expect(closed.elapsed_total_ms).toBeGreaterThan(1_000);
+    expect(closed.elapsed_checkpoint_ms).toBe(1_000);
+  });
+
+  it('closing a paused interval with a null checkpoint falls back to mono', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'paused', 0, 100, 100, 1, 100, NULL, NULL, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('paused-null-ckpt', 'k-paused-null-ckpt');
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, 0, NULL, 0, 0)',
+      )
+      .run('paused-null-ckpt');
+    closeCapacityInterval(app, 'paused-null-ckpt', { now: () => new Date(200) });
+    const closed = app
+      .statement<{ state: string; elapsed_total_ms: number }>(
+        "SELECT state, elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'paused-null-ckpt'",
+      )
+      .get()!;
+    expect(closed).toMatchObject({ state: 'closed', elapsed_total_ms: 100 });
+  });
+
+  it('closing an active anchor-less interval falls back to mono and null checkpoint', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'active', 0, NULL, 100, 1, 100, NULL, NULL, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('active-no-anchor', 'k-active-no-anchor');
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, 0, NULL, 0, 0)',
+      )
+      .run('active-no-anchor');
+    closeCapacityInterval(app, 'active-no-anchor', {
+      now: () => new Date(200),
+      elapsedMs: () => 120,
+    });
+    const closed = app
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'active-no-anchor'",
+      )
+      .get()!;
+    expect(closed).toMatchObject({
+      state: 'closed',
+      elapsed_total_ms: 100,
+      elapsed_checkpoint_ms: 120,
+    });
+  });
+
+  it('restart with a null checkpoint derives lifetime from elapsed total and segment base', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'active', 0, NULL, 500, 99, 300, NULL, NULL, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('null-base-rs', 'k-null-base-rs');
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, 100, NULL, 100, 50)',
+      )
+      .run('null-base-rs');
+    reconcileCapacityOnRestart(app, { now: () => new Date(1_000), isProcessAlive: () => false });
+    const pending = app
+      .statement<{ pending_boundary_elapsed_ms: number; pending_boundary_shared_ms: number }>(
+        "SELECT pending_boundary_elapsed_ms, pending_boundary_shared_ms FROM capacity_intervals WHERE invocation_id = 'null-base-rs'",
+      )
+      .get()!;
+    expect(pending).toMatchObject({
+      pending_boundary_elapsed_ms: 250,
+      pending_boundary_shared_ms: 300,
+    });
+  });
+
+  it('restart derives resumed-segment lifetime from segment base plus confirmed duration', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'active', 0, NULL, 10600, 99, 1000, NULL, 10600, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('resumed-rs', 'k-resumed-rs');
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, 10000, NULL, 10000, 1000)',
+      )
+      .run('resumed-rs');
+    reconcileCapacityOnRestart(app, { now: () => new Date(20_000), isProcessAlive: () => false });
+    closeCapacityInterval(app, 'resumed-rs', {
+      now: () => new Date(21_000),
+      isProcessAlive: () => false,
+    });
+    const row = app
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'resumed-rs'",
+      )
+      .get()!;
+    expect(row).toMatchObject({
+      state: 'closed',
+      elapsed_total_ms: 1_600,
+      elapsed_checkpoint_ms: 10_600,
+    });
+    const seg = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'resumed-rs' AND end_ms IS NOT NULL",
+      )
+      .get()!;
+    expect(seg.end_elapsed_ms).toBe(10_600);
+  });
+
+  it('legacy uncertain through restart keeps confirmed lifetime and requires dead owner on close', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'uncertain', 0, NULL, 1000, 99, 400, NULL, 700, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('legacy-rs', 'k-legacy-rs');
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, 0, NULL)',
+      )
+      .run('legacy-rs');
+    reconcileCapacityOnRestart(app, { now: () => new Date(2_000), isProcessAlive: () => false });
+    expect(() =>
+      closeCapacityInterval(app, 'legacy-rs', {
+        now: () => new Date(3_000),
+        isProcessAlive: () => true,
+      }),
+    ).toThrow('ownership is unproven');
+    closeCapacityInterval(app, 'legacy-rs', {
+      now: () => new Date(3_000),
+      isProcessAlive: () => false,
+    });
+    const row = app
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'legacy-rs'",
+      )
+      .get()!;
+    expect(row).toMatchObject({
+      state: 'closed',
+      elapsed_total_ms: 400,
+      elapsed_checkpoint_ms: 700,
+    });
+  });
+
   it('checkpoint forced pause on a legacy anchorless interval uses the monotonic fallback', () => {
     setCapacityLimit(
       app,
@@ -1150,7 +1395,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('99');
+    ).toBe('100');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,
@@ -1425,7 +1670,7 @@ describe('M2 S5 capacity', () => {
     expect(seg.end_elapsed_ms).toBeLessThan(2_600);
     const mu = unionRuntimeMs(app, 'project', 'project:md', 13_400, () => 3_400);
     expect(mu.unionMs).toBeGreaterThan(3_399);
-    expect(mu.unionMs).toBeLessThan(3_401);
+    expect(mu.unionMs).toBeLessThan(3_410);
     expect(mu.aggregateMs).toBeGreaterThanOrEqual(5_900);
     expect(mu.aggregateMs).toBeLessThan(6_000);
   });

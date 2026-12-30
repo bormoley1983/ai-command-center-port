@@ -99,6 +99,7 @@ import {
   capacityUnverifiedGapClaimsMigration,
   capacityUnverifiedGapEpisodesMigration,
   capacityPendingBoundaryMigration,
+  capacityPendingKindMigration,
   capacityElapsedOpenRebaseMigration,
   capacityElapsedSegmentNormalizeMigration,
   capacityMigration,
@@ -213,4 +214,5 @@ export const allMigrations: readonly Migration[] = [
   capacityUnverifiedGapClaimsMigration,
   capacityUnverifiedGapEpisodesMigration,
   capacityPendingBoundaryMigration,
+  capacityPendingKindMigration,
 ];
