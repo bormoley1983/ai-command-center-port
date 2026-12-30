@@ -543,6 +543,57 @@ describe('M2 S5 capacity', () => {
     expect(unionRuntimeMs(app, 'project', 'project:1', 1_000).unionMs).toBe(14_000);
   });
 
+  it('checkpoint forced pause with explicit elapsedMs uses the monotonic fallback', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:1', runtimeMs: 10_000 },
+      at(0),
+    );
+    admitCapacity(
+      app,
+      { ...scope, schedulerId: 's', invocationId: 'fp-x', idempotencyKey: 'k-fp-x' },
+      { ...at(0), elapsedMs: () => 0 },
+    );
+    expect(
+      checkpointCapacityInterval(app, 'fp-x', { ...at(16_000), elapsedMs: () => 12_000 }),
+    ).toMatchObject({ paused: true });
+    expect(
+      app
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'fp-x'",
+        )
+        .get()?.state,
+    ).toBe('paused');
+  });
+
+  it('checkpoint forced pause on a legacy anchorless interval uses the monotonic fallback', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:1', runtimeMs: 10_000 },
+      at(0),
+    );
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'active', 0, NULL, 0, 1, 0, NULL, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('legacy-x', 'k-legacy-x');
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, 0, NULL)',
+      )
+      .run('legacy-x');
+    expect(
+      checkpointCapacityInterval(app, 'legacy-x', { ...at(16_000), elapsedMs: () => 12_000 }),
+    ).toMatchObject({ paused: true });
+    expect(
+      app
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'legacy-x'",
+        )
+        .get()?.state,
+    ).toBe('paused');
+  });
+
   it('binds replay to original request, evidence pause to failing capabilities, rejects unset extension', () => {
     admitCapacity(
       app,

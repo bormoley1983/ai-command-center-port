@@ -430,6 +430,90 @@ describe('capacity across independent file-backed connections', () => {
     h2.close();
   });
 
+  it('first-touch resume samples the clock first and stays paused during a hold', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    advanceSharedElapsedClock(h1, {});
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'rs-a', idempotencyKey: 'k-rs-a' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'rs-other', idempotencyKey: 'k-rs-other' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    pauseCapacityInterval(h1, 'rs-a', { now: () => new Date(100) });
+    // Fresh handle, no prior read: resume itself must detect the gap.
+    const h2 = openDatabase({ path });
+    h2.statement('UPDATE capacity_elapsed_clock SET perf_ms = ? WHERE id = 1').run(
+      productionElapsedMs() - 10_000,
+    );
+    expect(resumeCapacityInterval(h2, 'rs-a', { now: () => new Date(200) })).toMatchObject({
+      resumed: false,
+      reason: 'paused',
+    });
+    expect(
+      h2
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM capacity_segments WHERE invocation_id = 'rs-a' AND end_ms IS NULL",
+        )
+        .get()!.n,
+    ).toBe(0);
+    h1.close();
+    h2.close();
+  });
+
+  it('fresh pause across a gap stays uncertain and settles with evidence', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    advanceSharedElapsedClock(h1, {});
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'fp-a', idempotencyKey: 'k-fp-a' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    const h2 = openDatabase({ path });
+    h2.statement('UPDATE capacity_elapsed_clock SET perf_ms = ? WHERE id = 1').run(
+      productionElapsedMs() - 10_000,
+    );
+    pauseCapacityInterval(h2, 'fp-a', { now: () => new Date(200) });
+    expect(
+      h2
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'fp-a'",
+        )
+        .get()?.state,
+    ).toBe('uncertain');
+    expect(() => closeCapacityInterval(h2, 'fp-a', { now: () => new Date(300) })).toThrow(
+      'unresolved unverified gap',
+    );
+    closeCapacityInterval(h1, 'fp-a', { now: () => new Date(400) });
+    expect(
+      h1
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'fp-a'",
+        )
+        .get()?.state,
+    ).toBe('closed');
+    const seg = h1
+      .statement<{ end_ms: number | null; end_elapsed_ms: number | null }>(
+        "SELECT end_ms, end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'fp-a' AND end_ms IS NOT NULL ORDER BY end_ms DESC LIMIT 1",
+      )
+      .get();
+    expect(seg?.end_ms).not.toBeNull();
+    expect(seg?.end_elapsed_ms).not.toBeNull();
+    h1.close();
+    h2.close();
+  });
+
   it('fresh close after a gap stays uncertain until evidence settles it', () => {
     const h1 = openDatabase({ path });
     runMigrations(h1, allMigrations);
