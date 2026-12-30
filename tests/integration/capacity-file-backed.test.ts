@@ -1,0 +1,85 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import {
+  admitCapacity,
+  recordCapacityWait,
+  reconcileCapacityOnRestart,
+} from '../../src/server/operations/capacity.js';
+
+let dir: string;
+let path: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'capacity-s5-'));
+  path = join(dir, 'app.db');
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+const at = (ms: number) => ({ now: () => new Date(ms) });
+const scope = {
+  projectKey: 'project:1',
+  taskKey: 'task:1',
+  planKey: 'plan:1',
+  parentKey: 'parent:1',
+};
+
+describe('capacity across independent file-backed connections', () => {
+  it('two schedulers contend for last slot; interrupted claim holds after reopen', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      "INSERT INTO capacity_policies (scope_type, scope_key, concurrency_limit, runtime_limit_ms, version, updated_at) VALUES ('project', 'project:1', 2, NULL, 1, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    const h2 = openDatabase({ path });
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'a', idempotencyKey: 'k-a' },
+        { now: () => new Date(0), pid: 111 },
+      ).admitted,
+    ).toBe(true);
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's2', invocationId: 'b', idempotencyKey: 'k-b' },
+        { now: () => new Date(0), pid: 222 },
+      ).admitted,
+    ).toBe(true);
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's2', invocationId: 'c', idempotencyKey: 'k-c' },
+        at(1),
+      ),
+    ).toMatchObject({ admitted: false, reason: 'concurrency' });
+    const waitId = recordCapacityWait(
+      h2,
+      { ...scope, schedulerId: 's2', invocationId: 'c', idempotencyKey: 'k-wait-c' },
+      at(1),
+    );
+    expect(waitId).toBeGreaterThan(0);
+    h1.close();
+    const h3 = openDatabase({ path });
+    expect(
+      reconcileCapacityOnRestart(h3, { now: () => new Date(2), isProcessAlive: () => false }),
+    ).toEqual({ uncertain: 2 });
+    expect(
+      admitCapacity(
+        h3,
+        { ...scope, schedulerId: 's3', invocationId: 'd', idempotencyKey: 'k-d' },
+        at(3),
+      ),
+    ).toMatchObject({ admitted: false, reason: 'uncertain_ownership' });
+    const waits = h3
+      .statement<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM capacity_waits WHERE idempotency_key = 'k-wait-c'",
+      )
+      .get()!;
+    expect(waits.n).toBe(1);
+    h2.close();
+    h3.close();
+  });
+});

@@ -4,6 +4,7 @@ import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   CapacityError,
+  checkpointCapacityInterval,
   admitCapacity,
   clearCapacityPause,
   closeCapacityInterval,
@@ -14,6 +15,7 @@ import {
   recordCapacityWait,
   recordPlatformEvidence,
   resumeCapacityInterval,
+  type AdmitResult,
   setCapacityLimit,
   unionRuntimeMs,
 } from '../../src/server/operations/capacity.js';
@@ -178,7 +180,7 @@ describe('M2 S5 capacity', () => {
     resumeCapacityInterval(app, 'a', at(5_000));
     closeCapacityInterval(app, 'a', at(6_000));
     expect(unionRuntimeMs(app, 'project', 'project:1', 6_000)).toEqual({
-      unionMs: 3_000,
+      unionMs: 4_000,
       aggregateMs: 4_000,
     });
     // retry after settle: new admission
@@ -401,7 +403,7 @@ describe('M2 S5 capacity', () => {
     ).toThrow(CapacityError);
     const v = setCapacityLimit(
       app,
-      { scopeType: 'project', scopeKey: 'project:9', runtimeMs: 100 },
+      { scopeType: 'project', scopeKey: 'project:9', concurrency: 1, runtimeMs: 100 },
       at(0),
     ).version;
     expect(
@@ -481,5 +483,254 @@ describe('M2 S5 capacity', () => {
     closeCapacityInterval(app, 'a', at(1));
     expect(() => pauseCapacityInterval(app, 'a', at(2))).toThrow(CapacityError);
     expect(() => resumeCapacityInterval(app, 'a', at(2))).toThrow(CapacityError);
+  });
+  it('checks every applicable scope, not only the tightest number', () => {
+    setCapacityLimit(app, { scopeType: 'project', scopeKey: 'project:1', concurrency: 2 }, at(0));
+    setCapacityLimit(app, { scopeType: 'task', scopeKey: 'task:1', concurrency: 1 }, at(0));
+    admitCapacity(
+      app,
+      { ...scope, schedulerId: 's1', invocationId: 'a', idempotencyKey: 'k-a' },
+      at(0),
+    );
+    admitCapacity(
+      app,
+      { ...scope, taskKey: 'task:2', schedulerId: 's2', invocationId: 'b', idempotencyKey: 'k-b' },
+      at(0),
+    );
+    // task:1 limit 1 exhausted by a; a fresh task:1 claim must be denied by project occupancy + task limit
+    expect(
+      admitCapacity(
+        app,
+        { ...scope, schedulerId: 's3', invocationId: 'c', idempotencyKey: 'k-c' },
+        at(1),
+      ),
+    ).toMatchObject({ admitted: false, reason: 'concurrency' });
+    expect(getCapacityStatus(app, scope).remaining.concurrency).toBe(0);
+  });
+
+  it('resume rechecks slots and stays paused when denied; checkpoint pauses at runtime limit and is monotonic', () => {
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:1', concurrency: 1, runtimeMs: 10_000 },
+      at(0),
+    );
+    admitCapacity(
+      app,
+      { ...scope, schedulerId: 's', invocationId: 'a', idempotencyKey: 'k-a' },
+      at(0),
+    );
+    pauseCapacityInterval(app, 'a', at(2_000));
+    admitCapacity(
+      app,
+      { ...scope, schedulerId: 's', invocationId: 'b', idempotencyKey: 'k-b' },
+      at(3_000),
+    );
+    expect(resumeCapacityInterval(app, 'a', at(4_000))).toMatchObject({
+      resumed: false,
+      reason: 'concurrency',
+    });
+    closeCapacityInterval(app, 'b', at(5_000));
+    expect(resumeCapacityInterval(app, 'a', at(6_000))).toEqual({ resumed: true });
+    // checkpoint at 12s exceeds 10s union -> paused, runtime_limit pause; clock jump back stays monotonic
+    expect(checkpointCapacityInterval(app, 'a', at(16_000))).toMatchObject({ paused: true });
+    expect(unionRuntimeMs(app, 'project', 'project:1', 1_000).unionMs).toBe(14_000);
+  });
+
+  it('binds replay to original request, evidence pause to failing capabilities, rejects unset extension', () => {
+    admitCapacity(
+      app,
+      { ...scope, schedulerId: 's1', invocationId: 'a', idempotencyKey: 'k-replay' },
+      at(0),
+    );
+    expect(
+      admitCapacity(
+        app,
+        { ...scope, schedulerId: 's1', invocationId: 'a', idempotencyKey: 'k-replay' },
+        at(1),
+      ),
+    ).toMatchObject({ admitted: true });
+    expect(() =>
+      admitCapacity(
+        app,
+        { ...scope, schedulerId: 's1', invocationId: 'other', idempotencyKey: 'k-replay' },
+        at(1),
+      ),
+    ).toThrow(CapacityError);
+    const denied = admitCapacity(
+      app,
+      {
+        ...scope,
+        schedulerId: 's',
+        invocationId: 'e1',
+        idempotencyKey: 'k-e1',
+        requiredCapabilities: ['capX'],
+      },
+      at(2),
+    ) as Extract<AdmitResult, { admitted: false }>;
+    expect(denied).toMatchObject({ admitted: false, reason: 'missing_platform_evidence' });
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:1', capability: 'capY', status: 'supported', evidenceRef: 'ev-y' },
+      at(3),
+    );
+    expect(() => clearCapacityPause(app, denied.pauseId!, at(4))).toThrow(CapacityError);
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:1', capability: 'capX', status: 'supported', evidenceRef: 'ev-x' },
+      at(5),
+    );
+    expect(clearCapacityPause(app, denied.pauseId!, at(6)).state).toBe('cleared');
+    const v = setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:55', concurrency: 1 },
+      at(0),
+    ).version;
+    expect(() =>
+      extendCapacityLimit(
+        app,
+        {
+          scopeType: 'project',
+          scopeKey: 'project:55',
+          kind: 'runtimeMs',
+          newValue: 5_000,
+          expectedVersion: v,
+        },
+        at(1),
+      ),
+    ).toThrow(CapacityError);
+  });
+
+  it('uncertain task-only claim holds its task scope and pause cannot be cleared while uncertain', () => {
+    setCapacityLimit(app, { scopeType: 'task', scopeKey: 'task:9', concurrency: 1 }, at(0));
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:9',
+        taskKey: 'task:9',
+        schedulerId: 's',
+        invocationId: 't1',
+        idempotencyKey: 'k-t1',
+      },
+      { now: () => new Date(0), pid: 4242 },
+    );
+    expect(
+      reconcileCapacityOnRestart(app, { now: () => new Date(1), isProcessAlive: () => false }),
+    ).toEqual({ uncertain: 1 });
+    const denied = admitCapacity(
+      app,
+      {
+        projectKey: 'project:9',
+        taskKey: 'task:9',
+        schedulerId: 's',
+        invocationId: 't2',
+        idempotencyKey: 'k-t2',
+      },
+      at(2),
+    ) as Extract<AdmitResult, { admitted: false }>;
+    expect(denied).toMatchObject({ admitted: false, reason: 'uncertain_ownership' });
+    expect(() => clearCapacityPause(app, denied.pauseId!, at(3))).toThrow(CapacityError);
+  });
+  it('covers checkpoint, resume-denial, close-while-paused, legacy pause clearing, uncertain union', () => {
+    admitCapacity(
+      app,
+      { projectKey: 'project:7', schedulerId: 's', invocationId: 'np', idempotencyKey: 'k-np' },
+      { now: () => new Date(0), pid: 5 },
+    );
+    expect(checkpointCapacityInterval(app, 'np', at(100))).toEqual({
+      checkpointed: true,
+      paused: false,
+    });
+    expect(checkpointCapacityInterval(app, 'np', at(50))).toEqual({
+      checkpointed: true,
+      paused: false,
+    });
+    // uncertain union uses checkpoint, not now
+    reconcileCapacityOnRestart(app, { now: () => new Date(200), isProcessAlive: () => false });
+    expect(unionRuntimeMs(app, 'project', 'project:7', 999_999).unionMs).toBe(100);
+    // close while paused charges only the active segment
+    admitCapacity(
+      app,
+      { projectKey: 'project:8', schedulerId: 's', invocationId: 'pw', idempotencyKey: 'k-pw' },
+      at(0),
+    );
+    pauseCapacityInterval(app, 'pw', at(1_000));
+    closeCapacityInterval(app, 'pw', at(9_000));
+    expect(unionRuntimeMs(app, 'project', 'project:8', 9_000)).toEqual({
+      unionMs: 1_000,
+      aggregateMs: 1_000,
+    });
+    // resume denied by evidence and by active pause
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:6', capability: 'capR', status: 'unsupported', evidenceRef: 'ev' },
+      at(0),
+    );
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:6',
+        schedulerId: 's',
+        invocationId: 'rw',
+        idempotencyKey: 'k-rw',
+        requiredCapabilities: ['capR'],
+      },
+      at(0),
+    );
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:6', capability: 'capR', status: 'supported', evidenceRef: 'ev2' },
+      at(1),
+    );
+    clearCapacityPause(
+      app,
+      getCapacityStatus(app, { projectKey: 'project:6' }, at(2)).pauses[0]!.id,
+      at(2),
+    );
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:6',
+        schedulerId: 's',
+        invocationId: 'rw3',
+        idempotencyKey: 'k-rw3',
+        requiredCapabilities: ['capR'],
+      },
+      at(2),
+    );
+    pauseCapacityInterval(app, 'rw3', at(3));
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:6', capability: 'capR', status: 'unsupported', evidenceRef: 'ev3' },
+      at(4),
+    );
+    expect(resumeCapacityInterval(app, 'rw3', at(5))).toMatchObject({
+      resumed: false,
+      reason: 'missing_platform_evidence',
+    });
+    recordPlatformEvidence(
+      app,
+      { scopeKey: 'project:6', capability: 'capR', status: 'supported', evidenceRef: 'ev4' },
+      at(5),
+    );
+    const st = getCapacityStatus(app, { projectKey: 'project:6' }, at(5));
+    expect(st.pauses.some((pp) => pp.reason === 'missing_platform_evidence')).toBe(true);
+    expect(resumeCapacityInterval(app, 'rw3', at(6))).toMatchObject({
+      resumed: false,
+      reason: 'paused',
+    });
+    const legacyPause = st.pauses.find((pp) => pp.reason === 'missing_platform_evidence')!;
+    expect(clearCapacityPause(app, legacyPause.id, at(7)).state).toBe('cleared');
+    expect(resumeCapacityInterval(app, 'rw3', at(8))).toEqual({ resumed: true });
+    // replay with missing scope fields binds strictly
+    expect(() =>
+      admitCapacity(app, { schedulerId: 's', invocationId: 'np', idempotencyKey: 'k-np' }, at(9)),
+    ).toThrow(CapacityError);
+    expect(
+      recordCapacityWait(
+        app,
+        { schedulerId: 's', invocationId: 'w1', idempotencyKey: 'k-w1' },
+        at(0),
+      ),
+    ).toBeGreaterThan(0);
   });
 });

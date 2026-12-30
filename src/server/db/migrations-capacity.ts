@@ -32,3 +32,20 @@ export const capacityMigration: Migration = {
     `UPDATE app_meta SET value = '85' WHERE key = 'schema_version'`,
   ],
 };
+
+/** M2 S5 remediation: durable active segments, bound capabilities, checkpoint state. Additive only. */
+export const capacitySegmentsMigration: Migration = {
+  version: 87,
+  name: 'capacity_segments_s5',
+  sql: [
+    `CREATE TABLE IF NOT EXISTS capacity_segments (
+       id INTEGER PRIMARY KEY, invocation_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER)`,
+    `ALTER TABLE capacity_intervals ADD COLUMN required_capabilities TEXT`,
+    `ALTER TABLE capacity_pauses ADD COLUMN required_capabilities TEXT`,
+    `INSERT INTO capacity_segments (invocation_id, start_ms, end_ms)
+       SELECT invocation_id, started_at_ms, ended_at_ms FROM capacity_intervals WHERE state IN ('paused','closed')`,
+    `INSERT INTO capacity_segments (invocation_id, start_ms, end_ms)
+       SELECT invocation_id, started_at_ms, NULL FROM capacity_intervals WHERE state = 'active'`,
+    `UPDATE app_meta SET value = '86' WHERE key = 'schema_version'`,
+  ],
+};

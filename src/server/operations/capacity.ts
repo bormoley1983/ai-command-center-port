@@ -173,7 +173,10 @@ export function extendCapacityLimit(
       throw new CapacityError('stale version: extension denied');
     }
     const previous = input.kind === 'concurrency' ? row.concurrency_limit : row.runtime_limit_ms;
-    if (previous !== null && input.newValue <= previous) {
+    if (previous === null) {
+      throw new CapacityError('cannot extend an unset limit');
+    }
+    if (input.newValue <= previous) {
       throw new CapacityError('extension must increase the limit');
     }
     const version = row.version + 1;
@@ -191,7 +194,7 @@ export function extendCapacityLimit(
         input.scopeType,
         input.scopeKey,
         input.kind,
-        previous ?? 0,
+        previous,
         input.newValue,
         version,
         input.actor ?? 'operator',
@@ -248,16 +251,17 @@ interface IntervalRow {
   ended_at_ms: number | null;
   checkpoint_at_ms: number;
   owner_pid: number | null;
+  required_capabilities: string | null;
   project_key: string | null;
   task_key: string | null;
   plan_key: string | null;
   parent_key: string | null;
 }
 
-function activeCount(app: AppDatabase, type: ScopeType, key: string): number {
+function countOccupying(app: AppDatabase, type: ScopeType, key: string): number {
   const row = app
     .statement<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM capacity_intervals WHERE ${KEY_COLUMN[type]} = ? AND state = 'active'`,
+      `SELECT COUNT(*) AS n FROM capacity_intervals WHERE ${KEY_COLUMN[type]} = ? AND state IN ('active','uncertain')`,
     )
     .get(key);
   return row?.n ?? 0;
@@ -270,23 +274,27 @@ export function unionRuntimeMs(
   now: number,
 ): { unionMs: number; aggregateMs: number } {
   validateScope(scopeType, scopeKey);
-  const rows = app
-    .statement<Pick<IntervalRow, 'state' | 'started_at_ms' | 'ended_at_ms' | 'checkpoint_at_ms'>>(
-      `SELECT state, started_at_ms, ended_at_ms, checkpoint_at_ms FROM capacity_intervals WHERE ${KEY_COLUMN[scopeType]} = ?`,
+  const intervals = app
+    .statement<{ invocation_id: string; state: string; checkpoint_at_ms: number }>(
+      `SELECT invocation_id, state, checkpoint_at_ms FROM capacity_intervals WHERE ${KEY_COLUMN[scopeType]} = ?`,
     )
     .all(scopeKey);
   const segments: [number, number][] = [];
   let aggregate = 0;
-  for (const r of rows) {
-    const end =
-      r.state === 'active'
-        ? now
-        : r.state === 'uncertain'
-          ? r.checkpoint_at_ms
-          : (r.ended_at_ms ?? r.checkpoint_at_ms);
-    if (end > r.started_at_ms) {
-      segments.push([r.started_at_ms, end]);
-      aggregate += end - r.started_at_ms;
+  for (const iv of intervals) {
+    const segs = app
+      .statement<{ start_ms: number; end_ms: number | null }>(
+        'SELECT start_ms, end_ms FROM capacity_segments WHERE invocation_id = ?',
+      )
+      .all(iv.invocation_id);
+    for (const s of segs) {
+      const end =
+        s.end_ms ??
+        (iv.state === 'uncertain' ? iv.checkpoint_at_ms : Math.max(now, iv.checkpoint_at_ms));
+      if (end > s.start_ms) {
+        segments.push([s.start_ms, end]);
+        aggregate += end - s.start_ms;
+      }
     }
   }
   segments.sort((a, b) => a[0] - b[0]);
@@ -351,6 +359,7 @@ function createPause(
   scopeKey: string,
   reason: string,
   ms: number,
+  requiredCapabilities?: string[],
 ): number {
   const existing = app
     .statement<{ id: number }>(
@@ -363,10 +372,95 @@ function createPause(
   return Number(
     app
       .statement(
-        "INSERT INTO capacity_pauses (scope_type, scope_key, reason, state, created_at) VALUES (?, ?, ?, 'active', ?)",
+        "INSERT INTO capacity_pauses (scope_type, scope_key, reason, state, created_at, required_capabilities) VALUES (?, ?, ?, 'active', ?, ?)",
       )
-      .run(scopeType, scopeKey, reason, iso(ms)).lastInsertRowid,
+      .run(
+        scopeType,
+        scopeKey,
+        reason,
+        iso(ms),
+        requiredCapabilities ? JSON.stringify(requiredCapabilities) : null,
+      ).lastInsertRowid,
   );
+}
+function policiesFor(
+  app: AppDatabase,
+  scopes: ScopeKeys,
+): { type: ScopeType; key: string; concurrency: number | null; runtimeMs: number | null }[] {
+  const out: {
+    type: ScopeType;
+    key: string;
+    concurrency: number | null;
+    runtimeMs: number | null;
+  }[] = [];
+  for (const type of SCOPE_TYPES) {
+    const key = scopes[KEY_FIELD[type]];
+    if (!key) {
+      continue;
+    }
+    const row = app
+      .statement<{ concurrency_limit: number | null; runtime_limit_ms: number | null }>(
+        'SELECT concurrency_limit, runtime_limit_ms FROM capacity_policies WHERE scope_type = ? AND scope_key = ?',
+      )
+      .get(type, key);
+    if (row) {
+      out.push({ type, key, concurrency: row.concurrency_limit, runtimeMs: row.runtime_limit_ms });
+    }
+  }
+  return out;
+}
+type ScopeDenial = {
+  admitted: false;
+  reason: 'concurrency' | 'runtime_limit';
+  pauseId?: number;
+} | null;
+function checkAllScopes(app: AppDatabase, scopes: ScopeKeys, ms: number): ScopeDenial {
+  for (const pol of policiesFor(app, scopes)) {
+    if (pol.concurrency !== null && countOccupying(app, pol.type, pol.key) >= pol.concurrency) {
+      return { admitted: false, reason: 'concurrency' };
+    }
+    if (
+      pol.runtimeMs !== null &&
+      unionRuntimeMs(app, pol.type, pol.key, ms).unionMs >= pol.runtimeMs
+    ) {
+      return {
+        admitted: false,
+        reason: 'runtime_limit',
+        pauseId: createPause(app, pol.type, pol.key, 'runtime_limit', ms),
+      };
+    }
+  }
+  return null;
+}
+function checkEvidence(
+  app: AppDatabase,
+  scopes: ScopeKeys,
+  caps: string[],
+  ms: number,
+): { admitted: false; reason: 'missing_platform_evidence'; pauseId: number } | null {
+  const failed = caps.filter(
+    (cap) =>
+      app
+        .statement<{ status: string }>(
+          'SELECT status FROM capacity_platform_evidence WHERE scope_key = ? AND capability = ?',
+        )
+        .get(scopes.projectKey ?? '', cap)?.status !== 'supported',
+  );
+  if (failed.length > 0) {
+    return {
+      admitted: false,
+      reason: 'missing_platform_evidence',
+      pauseId: createPause(
+        app,
+        'project',
+        scopes.projectKey ?? '',
+        'missing_platform_evidence',
+        ms,
+        failed,
+      ),
+    };
+  }
+  return null;
 }
 
 export type AdmitResult =
@@ -402,64 +496,61 @@ export function admitCapacity(
   const ms = nowMs(deps);
   return withWriteTransaction(app, () => {
     const prior = app
-      .statement<{ id: number; invocation_id: string }>(
-        'SELECT id, invocation_id FROM capacity_intervals WHERE idempotency_key = ?',
+      .statement<{
+        id: number;
+        invocation_id: string;
+        scheduler_id: string;
+        kind: string;
+        project_key: string | null;
+        task_key: string | null;
+        plan_key: string | null;
+        parent_key: string | null;
+        state: string;
+      }>(
+        'SELECT id, invocation_id, scheduler_id, kind, project_key, task_key, plan_key, parent_key, state FROM capacity_intervals WHERE idempotency_key = ?',
       )
       .get(input.idempotencyKey);
     if (prior) {
+      const same =
+        prior.invocation_id === input.invocationId &&
+        prior.scheduler_id === input.schedulerId &&
+        prior.kind === (input.kind ?? 'admit') &&
+        prior.project_key === (input.projectKey ?? null) &&
+        prior.task_key === (input.taskKey ?? null) &&
+        prior.plan_key === (input.planKey ?? null) &&
+        prior.parent_key === (input.parentKey ?? null);
+      if (!same || !['active', 'closed'].includes(prior.state)) {
+        throw new CapacityError('idempotency key reuse conflict');
+      }
       return { admitted: true, intervalId: prior.id, invocationId: prior.invocation_id };
     }
-    // Platform evidence (scoped by projectKey, fail-closed).
-    for (const cap of input.requiredCapabilities ?? []) {
-      const ev = app
-        .statement<{ status: string }>(
-          'SELECT status FROM capacity_platform_evidence WHERE scope_key = ? AND capability = ?',
-        )
-        .get(input.projectKey ?? '', cap);
-      if (ev?.status !== 'supported') {
-        const pauseId = createPause(
-          app,
-          'project',
-          input.projectKey ?? '',
-          'missing_platform_evidence',
-          ms,
-        );
-        return { admitted: false, reason: 'missing_platform_evidence', pauseId };
-      }
+    const evDenial = checkEvidence(app, input, input.requiredCapabilities ?? [], ms);
+    if (evDenial) {
+      return evDenial;
     }
     const pauses = activePauses(app, input);
     if (pauses.length > 0) {
-      const p = pauses[0]!;
+      const pp = pauses[0]!;
       const reason: AdmitResult & { admitted: false } = (
         ['uncertain_ownership', 'runtime_limit', 'missing_platform_evidence'] as string[]
-      ).includes(p.reason)
+      ).includes(pp.reason)
         ? {
             admitted: false,
-            reason: p.reason as
+            reason: pp.reason as
               'uncertain_ownership' | 'runtime_limit' | 'missing_platform_evidence',
           }
         : { admitted: false, reason: 'paused' };
-      return { ...reason, pauseId: p.id };
+      return { ...reason, pauseId: pp.id };
     }
-    const eff = resolveEffective(app, input);
-    if (eff.concurrency !== null && eff.concurrencySource) {
-      const key = input[KEY_FIELD[eff.concurrencySource]]!;
-      if (activeCount(app, eff.concurrencySource, key) >= eff.concurrency) {
-        return { admitted: false, reason: 'concurrency' };
-      }
-    }
-    if (eff.runtimeMs !== null && eff.runtimeSource) {
-      const key = input[KEY_FIELD[eff.runtimeSource]]!;
-      if (unionRuntimeMs(app, eff.runtimeSource, key, ms).unionMs >= eff.runtimeMs) {
-        const pauseId = createPause(app, eff.runtimeSource, key, 'runtime_limit', ms);
-        return { admitted: false, reason: 'runtime_limit', pauseId };
-      }
+    const denial = checkAllScopes(app, input, ms);
+    if (denial) {
+      return denial;
     }
     const id = Number(
       app
         .statement(
-          `INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, task_key, plan_key, parent_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?, ?, ?)`,
+          `INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, task_key, plan_key, parent_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, required_capabilities, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?, ?, ?, ?)`,
         )
         .run(
           input.invocationId,
@@ -473,9 +564,15 @@ export function admitCapacity(
           ms,
           ms,
           deps.pid ?? process.pid,
+          JSON.stringify(input.requiredCapabilities ?? []),
           iso(ms),
         ).lastInsertRowid,
     );
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run(input.invocationId, ms);
     return { admitted: true, intervalId: id, invocationId: input.invocationId };
   });
 }
@@ -535,6 +632,11 @@ export function pauseCapacityInterval(
     }
     app
       .statement(
+        'UPDATE capacity_segments SET end_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+      )
+      .run(ms, invocationId);
+    app
+      .statement(
         "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ? WHERE invocation_id = ?",
       )
       .run(ms, ms, invocationId);
@@ -544,22 +646,91 @@ export function resumeCapacityInterval(
   app: AppDatabase,
   invocationId: string,
   deps: CapacityDeps = {},
-): void {
+): { resumed: true } | { resumed: false; reason: string; pauseId?: number } {
   const ms = nowMs(deps);
-  withWriteTransaction(app, () => {
+  return withWriteTransaction(app, () => {
     const row = loadInterval(app, invocationId);
     if (row.state !== 'paused') {
       throw new CapacityError(`interval '${invocationId}' in state ${row.state} cannot be resumed`);
     }
-    const shift =
-      (row.ended_at_ms ?? ms) - row.started_at_ms > 0 && row.ended_at_ms !== null
-        ? ms - row.ended_at_ms
-        : 0;
+    const scopes: ScopeKeys = {
+      projectKey: row.project_key ?? undefined,
+      taskKey: row.task_key ?? undefined,
+      planKey: row.plan_key ?? undefined,
+      parentKey: row.parent_key ?? undefined,
+    };
+    const caps: string[] = row.required_capabilities ? JSON.parse(row.required_capabilities) : [];
+    const evDenial = checkEvidence(app, scopes, caps, ms);
+    if (evDenial) {
+      return { resumed: false, reason: evDenial.reason, pauseId: evDenial.pauseId };
+    }
+    const pauses = activePauses(app, scopes);
+    if (pauses.length > 0) {
+      return { resumed: false, reason: 'paused', pauseId: pauses[0]!.id };
+    }
+    const denial = checkAllScopes(app, scopes, ms);
+    if (denial) {
+      return { resumed: false, reason: denial.reason, pauseId: denial.pauseId };
+    }
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
+      )
+      .run(invocationId, ms);
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'active', started_at_ms = ?, ended_at_ms = NULL, checkpoint_at_ms = ? WHERE invocation_id = ?",
       )
-      .run(row.started_at_ms + shift, ms, invocationId);
+      .run(ms, ms, invocationId);
+    return { resumed: true };
+  });
+}
+export function checkpointCapacityInterval(
+  app: AppDatabase,
+  invocationId: string,
+  deps: CapacityDeps = {},
+): { checkpointed: true; paused: boolean; pauseId?: number } {
+  const ms = nowMs(deps);
+  return withWriteTransaction(app, () => {
+    const row = loadInterval(app, invocationId);
+    if (row.state !== 'active') {
+      throw new CapacityError(
+        `interval '${invocationId}' in state ${row.state} cannot be checkpointed`,
+      );
+    }
+    const effective = Math.max(ms, row.checkpoint_at_ms);
+    app
+      .statement('UPDATE capacity_intervals SET checkpoint_at_ms = ? WHERE invocation_id = ?')
+      .run(effective, invocationId);
+    const scopes: ScopeKeys = {
+      projectKey: row.project_key ?? undefined,
+      taskKey: row.task_key ?? undefined,
+      planKey: row.plan_key ?? undefined,
+      parentKey: row.parent_key ?? undefined,
+    };
+    for (const pol of policiesFor(app, scopes)) {
+      if (
+        pol.runtimeMs !== null &&
+        unionRuntimeMs(app, pol.type, pol.key, effective).unionMs >= pol.runtimeMs
+      ) {
+        app
+          .statement(
+            'UPDATE capacity_segments SET end_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+          )
+          .run(effective, invocationId);
+        app
+          .statement(
+            "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ? WHERE invocation_id = ?",
+          )
+          .run(effective, effective, invocationId);
+        return {
+          checkpointed: true,
+          paused: true,
+          pauseId: createPause(app, pol.type, pol.key, 'runtime_limit', effective),
+        };
+      }
+    }
+    return { checkpointed: true, paused: false };
   });
 }
 export function closeCapacityInterval(
@@ -575,6 +746,13 @@ export function closeCapacityInterval(
     }
     if (row.state === 'uncertain') {
       throw new CapacityError(`interval '${invocationId}' is uncertain and cannot be closed`);
+    }
+    if (row.state === 'active') {
+      app
+        .statement(
+          'UPDATE capacity_segments SET end_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
+        )
+        .run(ms, invocationId);
     }
     app
       .statement(
@@ -592,8 +770,15 @@ export function reconcileCapacityOnRestart(
   const ms = nowMs(deps);
   return withWriteTransaction(app, () => {
     const rows = app
-      .statement<{ invocation_id: string; owner_pid: number | null; project_key: string | null }>(
-        "SELECT invocation_id, owner_pid, project_key FROM capacity_intervals WHERE state = 'active'",
+      .statement<{
+        invocation_id: string;
+        owner_pid: number | null;
+        project_key: string | null;
+        task_key: string | null;
+        plan_key: string | null;
+        parent_key: string | null;
+      }>(
+        "SELECT invocation_id, owner_pid, project_key, task_key, plan_key, parent_key FROM capacity_intervals WHERE state = 'active'",
       )
       .all();
     let uncertain = 0;
@@ -608,8 +793,15 @@ export function reconcileCapacityOnRestart(
         .run(r.invocation_id);
       if (Number(res.changes) > 0) {
         uncertain++;
-        if (r.project_key) {
-          createPause(app, 'project', r.project_key, 'uncertain_ownership', ms);
+        for (const [type, key] of [
+          ['project', r.project_key],
+          ['task', r.task_key],
+          ['plan', r.plan_key],
+          ['parent', r.parent_key],
+        ] as const) {
+          if (key) {
+            createPause(app, type, key, 'uncertain_ownership', ms);
+          }
         }
       }
     }
@@ -653,20 +845,53 @@ export function clearCapacityPause(
         state: string;
         created_at: string;
         cleared_at: string | null;
+        required_capabilities: string | null;
       }>('SELECT * FROM capacity_pauses WHERE id = ?')
       .get(pauseId);
     if (!row) {
       throw new CapacityError(`pause ${pauseId} not found`);
     }
     if (row.reason === 'missing_platform_evidence') {
-      const ok = app
+      const required: string[] = row.required_capabilities
+        ? JSON.parse(row.required_capabilities)
+        : [];
+      if (required.length > 0) {
+        const missing = required.filter(
+          (cap) =>
+            app
+              .statement<{ status: string }>(
+                'SELECT status FROM capacity_platform_evidence WHERE scope_key = ? AND capability = ?',
+              )
+              .get(row.scope_key, cap)?.status !== 'supported',
+        );
+        if (missing.length > 0) {
+          throw new CapacityError(
+            `cannot clear missing_platform_evidence pause: unsupported capabilities ${missing.join(', ')}`,
+          );
+        }
+      } else {
+        const ok = app
+          .statement<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM capacity_platform_evidence WHERE scope_key = ? AND status = 'supported'",
+          )
+          .get(row.scope_key);
+        if ((ok?.n ?? 0) === 0) {
+          throw new CapacityError(
+            'cannot clear missing_platform_evidence pause without supported evidence',
+          );
+        }
+      }
+    }
+    if (row.reason === 'uncertain_ownership') {
+      const col = KEY_COLUMN[row.scope_type as ScopeType];
+      const still = app
         .statement<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM capacity_platform_evidence WHERE scope_key = ? AND status = 'supported'",
+          `SELECT COUNT(*) AS n FROM capacity_intervals WHERE ${col} = ? AND state = 'uncertain'`,
         )
         .get(row.scope_key);
-      if ((ok?.n ?? 0) === 0) {
+      if ((still?.n ?? 0) > 0) {
         throw new CapacityError(
-          'cannot clear missing_platform_evidence pause without supported evidence',
+          'cannot clear uncertain_ownership pause while ownership is unproven',
         );
       }
     }
@@ -715,18 +940,27 @@ export function getCapacityStatus(
     aggregateMs = u.aggregateMs;
     remainingRuntime = Math.max(0, effective.runtimeMs - u.unionMs);
   }
-  const remainingConcurrency =
-    effective.concurrency !== null && effective.concurrencySource
-      ? Math.max(
-          0,
-          effective.concurrency -
-            activeCount(
-              app,
-              effective.concurrencySource,
-              scopes[KEY_FIELD[effective.concurrencySource]]!,
-            ),
-        )
-      : null;
+  let remainingConcurrency: number | null = null;
+  for (const pol of policiesFor(app, scopes)) {
+    if (pol.concurrency !== null) {
+      const rem = Math.max(0, pol.concurrency - countOccupying(app, pol.type, pol.key));
+      if (remainingConcurrency === null || rem < remainingConcurrency) {
+        remainingConcurrency = rem;
+      }
+    }
+  }
+  let runtimeRemaining: number | null = null;
+  for (const pol of policiesFor(app, scopes)) {
+    if (pol.runtimeMs !== null) {
+      const rem = Math.max(0, pol.runtimeMs - unionRuntimeMs(app, pol.type, pol.key, ms).unionMs);
+      if (runtimeRemaining === null || rem < runtimeRemaining) {
+        runtimeRemaining = rem;
+      }
+    }
+  }
+  if (runtimeRemaining !== null) {
+    remainingRuntime = runtimeRemaining;
+  }
   return {
     effective,
     remaining: { concurrency: remainingConcurrency, runtimeMs: remainingRuntime },
