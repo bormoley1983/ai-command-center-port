@@ -1015,7 +1015,7 @@ describe('M2 S5 capacity', () => {
       /without supported evidence/,
     );
   });
-  it('v87 to v89 upgrade preserves disjoint, overlapping, active and uncertain claims', () => {
+  it('v87 to head upgrade preserves disjoint, overlapping, active and uncertain claims', () => {
     const v87 = allMigrations.filter((m) => m.version <= 87);
     app.close();
     app = openDatabase({ path: ':memory:' });
@@ -1055,8 +1055,8 @@ describe('M2 S5 capacity', () => {
         .get()!.value,
     ).toBe('91');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
-      unionMs: 2_900,
-      aggregateMs: 3_400,
+      unionMs: 3_400,
+      aggregateMs: 5_900,
     });
   });
 });

@@ -97,7 +97,9 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     const prev = sharedClockState.get(app);
     const perfEstimate = prev
       ? prev.elapsed + (perf - prev.perf)
-      : stored + Math.max(0, perf - (row?.perf_ms ?? perf));
+      : row
+        ? stored + Math.max(0, perf - row.perf_ms)
+        : stored;
     advanced = Math.max(stored, perfEstimate);
     app
       .statement(
@@ -379,7 +381,7 @@ export function unionRuntimeMs(
           typeof elapsedNow === 'function'
             ? elapsedNow()
             : (elapsedNow ?? advanceSharedElapsedClock(app, {}));
-        endE = mono;
+        endE = Math.max(mono, iv.elapsed_checkpoint_ms ?? startE);
       } else {
         endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
       }

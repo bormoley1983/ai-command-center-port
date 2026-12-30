@@ -90,16 +90,6 @@ export const capacityElapsedCoordinateRepairMigration: Migration = {
   ],
 };
 
-/** Forward correction of the v89 end repair: only duration-backfill rows get wall ends. */
-export const capacityElapsedEndRepairCorrectionMigration: Migration = {
-  version: 91,
-  name: 'capacity_elapsed_end_repair_correction_s5',
-  sql: [
-    `UPDATE capacity_segments SET end_elapsed_ms = end_ms WHERE end_ms IS NOT NULL AND end_elapsed_ms = MAX(0, end_ms - start_ms)`,
-    `UPDATE app_meta SET value = '91' WHERE key = 'schema_version'`,
-  ],
-};
-
 /** M2 S5 shared clock wall stamp + preserve active/uncertain checkpoints. Additive only. */
 export const capacityElapsedClockStampMigration: Migration = {
   version: 90,
@@ -107,7 +97,19 @@ export const capacityElapsedClockStampMigration: Migration = {
   sql: [
     `ALTER TABLE capacity_elapsed_clock ADD COLUMN wall_ms INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE capacity_elapsed_clock ADD COLUMN perf_ms INTEGER NOT NULL DEFAULT 0`,
+    `UPDATE capacity_segments SET end_elapsed_ms = start_elapsed_ms + (end_ms - start_ms) WHERE end_ms IS NOT NULL AND end_elapsed_ms = end_ms AND end_elapsed_ms <> start_elapsed_ms + (end_ms - start_ms)`,
     `UPDATE capacity_intervals SET elapsed_checkpoint_ms = checkpoint_at_ms WHERE elapsed_checkpoint_ms IS NULL AND state IN ('active','uncertain')`,
+    `UPDATE capacity_intervals SET elapsed_total_ms = MAX(0, checkpoint_at_ms - started_at_ms) WHERE state IN ('active','uncertain') AND elapsed_total_ms = 0 AND elapsed_anchor_mono_ms IS NULL`,
     `UPDATE app_meta SET value = '90' WHERE key = 'schema_version'`,
+  ],
+};
+
+/** Forward correction of the v89 end repair: only duration-backfill rows get wall ends. */
+export const capacityElapsedEndRepairCorrectionMigration: Migration = {
+  version: 91,
+  name: 'capacity_elapsed_end_repair_correction_s5',
+  sql: [
+    `UPDATE capacity_segments SET end_elapsed_ms = end_ms WHERE end_ms IS NOT NULL AND end_elapsed_ms = MAX(0, end_ms - start_ms)`,
+    `UPDATE app_meta SET value = '91' WHERE key = 'schema_version'`,
   ],
 };
