@@ -119,13 +119,19 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
   return advanced;
 }
 function hasOpenClaims(app: AppDatabase, scopes: ScopeKeys): boolean {
-  void scopes;
+  const keys = [scopes.projectKey, scopes.taskKey, scopes.planKey, scopes.parentKey].filter(
+    Boolean,
+  ) as string[];
+  if (keys.length === 0) {
+    return false;
+  }
+  const placeholders = keys.map(() => '?').join(',');
   return (
     app
       .statement<{ n: number }>(
-        "SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain','paused')",
+        `SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain','paused') AND (project_key IN (${placeholders}) OR task_key IN (${placeholders}) OR plan_key IN (${placeholders}) OR parent_key IN (${placeholders}))`,
       )
-      .get()!.n > 0
+      .get(...keys, ...keys, ...keys, ...keys)!.n > 0
   );
 }
 function resolveMono(app: AppDatabase, deps: CapacityDeps): number {
@@ -685,11 +691,11 @@ export function admitCapacity(
       policiesFor(app, input).some((pol) => pol.runtimeMs !== null)
     ) {
       const row = app
-        .statement<{ elapsed_ms: number }>(
-          'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+        .statement<{ elapsed_ms: number; perf_ms: number }>(
+          'SELECT elapsed_ms, perf_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
         .get();
-      if (row && row.elapsed_ms > 0 && hasOpenClaims(app, input)) {
+      if (row && (row.elapsed_ms > 0 || row.perf_ms > 0) && hasOpenClaims(app, input)) {
         return { admitted: false, reason: 'paused' };
       }
     }
@@ -833,11 +839,11 @@ export function resumeCapacityInterval(
       policiesFor(app, scopes).some((pol) => pol.runtimeMs !== null)
     ) {
       const row = app
-        .statement<{ elapsed_ms: number }>(
-          'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
+        .statement<{ elapsed_ms: number; perf_ms: number }>(
+          'SELECT elapsed_ms, perf_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
         .get();
-      if (row && row.elapsed_ms > 0 && hasOpenClaims(app, scopes)) {
+      if (row && (row.elapsed_ms > 0 || row.perf_ms > 0) && hasOpenClaims(app, scopes)) {
         return { resumed: false, reason: 'paused' };
       }
     }

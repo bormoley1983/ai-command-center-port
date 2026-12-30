@@ -14,6 +14,7 @@ import {
   recordCapacityWait,
   unionRuntimeMs,
   reconcileCapacityOnRestart,
+  resumeCapacityInterval,
 } from '../../src/server/operations/capacity.js';
 
 let dir: string;
@@ -256,6 +257,75 @@ describe('capacity across independent file-backed connections', () => {
     if (!res.admitted) {
       expect(res.reason).toBe('paused');
     }
+    h1.close();
+    h2.close();
+  });
+  it('fresh handle admits into unrelated scope when only another project has an open claim', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      "INSERT INTO capacity_policies (scope_type, scope_key, concurrency_limit, runtime_limit_ms, version, updated_at) VALUES ('project', 'project:a', NULL, 5000, 1, '2026-12-30T00:00:00.000Z'), ('project', 'project:b', NULL, 5000, 1, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    admitCapacity(
+      h1,
+      {
+        projectKey: 'project:a',
+        schedulerId: 's1',
+        invocationId: 'sc-a',
+        idempotencyKey: 'k-sc-a',
+      },
+      { now: () => new Date(10_000) },
+    );
+    const h2 = openDatabase({ path });
+    expect(
+      admitCapacity(
+        h2,
+        {
+          projectKey: 'project:a',
+          schedulerId: 's2',
+          invocationId: 'sc-a2',
+          idempotencyKey: 'k-sc-a2',
+        },
+        { now: () => new Date(11_000) },
+      ).admitted,
+    ).toBe(false);
+    expect(
+      admitCapacity(
+        h2,
+        {
+          projectKey: 'project:b',
+          schedulerId: 's2',
+          invocationId: 'sc-b',
+          idempotencyKey: 'k-sc-b',
+        },
+        { now: () => new Date(11_000) },
+      ).admitted,
+    ).toBe(true);
+    h1.close();
+    h2.close();
+  });
+  it('fresh handle resume is held while a scoped open claim exists', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      "INSERT INTO capacity_policies (scope_type, scope_key, concurrency_limit, runtime_limit_ms, version, updated_at) VALUES ('project', 'project:rh', NULL, 5000, 1, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    admitCapacity(
+      h1,
+      {
+        projectKey: 'project:rh',
+        schedulerId: 's1',
+        invocationId: 'rh-a',
+        idempotencyKey: 'k-rh-a',
+      },
+      { now: () => new Date(10_000) },
+    );
+    h1.statement(
+      "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = 11000, checkpoint_at_ms = 11000 WHERE invocation_id = 'rh-a'",
+    ).run();
+    const h2 = openDatabase({ path });
+    const res = resumeCapacityInterval(h2, 'rh-a', { now: () => new Date(12_000) });
+    expect(res.resumed).toBe(false);
     h1.close();
     h2.close();
   });

@@ -118,6 +118,7 @@ export const capacityElapsedSegmentNormalizeMigration: Migration = {
   name: 'capacity_elapsed_segment_normalize_s5',
   sql: [
     `UPDATE capacity_segments SET start_elapsed_ms = start_ms, end_elapsed_ms = end_ms WHERE end_ms IS NOT NULL AND end_elapsed_ms = end_ms AND start_elapsed_ms = start_ms`,
+    `UPDATE capacity_segments SET end_elapsed_ms = start_elapsed_ms + (end_ms - start_ms) WHERE end_ms IS NOT NULL AND end_elapsed_ms = end_ms AND start_elapsed_ms <> start_ms AND end_elapsed_ms <> start_elapsed_ms + (end_ms - start_ms)`,
     `UPDATE app_meta SET value = '92' WHERE key = 'schema_version'`,
   ],
 };
