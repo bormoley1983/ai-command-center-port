@@ -151,3 +151,13 @@ export const capacityElapsedOpenOnlyRebaseMigration: Migration = {
     `UPDATE app_meta SET value = '94' WHERE key = 'schema_version'`,
   ],
 };
+
+/** Per-segment base for shared-coordinate endpoints: segment duration is lifetime elapsed minus the base recorded when the segment opened. Additive only. */
+export const capacitySegmentBaseMigration: Migration = {
+  version: 95,
+  name: 'capacity_segment_base_s5',
+  sql: [
+    `ALTER TABLE capacity_segments ADD COLUMN base_elapsed_total_ms INTEGER NOT NULL DEFAULT 0`,
+    `UPDATE app_meta SET value = '95' WHERE key = 'schema_version'`,
+  ],
+};

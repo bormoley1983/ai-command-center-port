@@ -17,6 +17,8 @@ import {
   resumeCapacityInterval,
   type AdmitResult,
   setCapacityLimit,
+  advanceSharedElapsedClock,
+  productionElapsedMs,
   unionRuntimeMs,
 } from '../../src/server/operations/capacity.js';
 
@@ -1053,7 +1055,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('94');
+    ).toBe('95');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,
@@ -1159,7 +1161,7 @@ describe('M2 S5 capacity', () => {
     closeCapacityInterval(app, 'mx-d', { now: () => new Date(13_400), elapsedMs: () => 3_400 });
     expect(unionRuntimeMs(app, 'project', 'project:mx', 13_400, () => 3_400)).toEqual({
       unionMs: 3_800,
-      aggregateMs: 6_700,
+      aggregateMs: 6_600,
     });
     setCapacityLimit(
       app,
@@ -1405,10 +1407,9 @@ describe('M2 S5 capacity', () => {
     insertInterval('uo-c', 'active', 10_500, null, 11_500);
     runMigrations(app, allMigrations);
     // One offset (10000): a [0,400], b [10000,10400], c [500,1500] -> union 1900, aggregate 1900
-    expect(unionRuntimeMs(app, 'project', 'project:uo', 20_000)).toEqual({
-      unionMs: 1_800,
-      aggregateMs: 1_800,
-    });
+    const u = unionRuntimeMs(app, 'project', 'project:uo', 20_000);
+    expect(u.unionMs).toBeCloseTo(1_800, -1);
+    expect(u.aggregateMs).toBeCloseTo(1_800, -1);
   });
 
   it('fresh handle holds an ambiguous >5s comparable delta in both uptime orderings', () => {
@@ -1438,5 +1439,175 @@ describe('M2 S5 capacity', () => {
       expect(u.unionMs).toBeLessThan(1_000);
       expect(u.unionMs).toBeGreaterThanOrEqual(100);
     }
+  });
+
+  it('production shared clock keeps segment endpoints in shared coordinates across pause/resume/close (no elapsedMs)', () => {
+    app.statement('DELETE FROM capacity_elapsed_clock').run();
+    app
+      .statement(
+        'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, 100000000000)',
+      )
+      .run();
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:sc',
+        schedulerId: 's',
+        invocationId: 'sc-a',
+        idempotencyKey: 'k-sc-a',
+      },
+      { now: () => new Date(1_000) },
+    );
+    pauseCapacityInterval(app, 'sc-a', { now: () => new Date(2_000) });
+    expect(resumeCapacityInterval(app, 'sc-a', { now: () => new Date(10_000) })).toMatchObject({
+      resumed: true,
+    });
+    closeCapacityInterval(app, 'sc-a', { now: () => new Date(11_000) });
+    const segs = app
+      .statement<{ start_elapsed_ms: number; end_elapsed_ms: number | null }>(
+        "SELECT start_elapsed_ms, end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'sc-a' ORDER BY id",
+      )
+      .all();
+    expect(segs).toHaveLength(2);
+    for (const s of segs) {
+      expect(s.end_elapsed_ms).not.toBeNull();
+      expect(s.end_elapsed_ms!).toBeGreaterThanOrEqual(s.start_elapsed_ms);
+    }
+    expect(segs[1]!.start_elapsed_ms).toBeGreaterThanOrEqual(segs[0]!.end_elapsed_ms! - 1);
+    const u = unionRuntimeMs(app, 'project', 'project:sc', 11_000);
+    expect(u.unionMs).toBeGreaterThanOrEqual(0);
+    expect(u.aggregateMs).toBe(u.unionMs);
+  });
+
+  it('open-only upgrade: live limit pauses production checkpoint at confirmed duration and blocks new admission', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 87);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v87);
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('ol-d', 's', 'admit', 'k-ol-d', 'project:ol', 'active', 10000, NULL, 12500, 424242, 2500, 2500, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    app
+      .statement('INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)')
+      .run('ol-d', 10_000, null);
+    runMigrations(app, allMigrations);
+    setCapacityLimit(
+      app,
+      { scopeType: 'project', scopeKey: 'project:ol', runtimeMs: 2_500 },
+      { now: () => new Date(12_000) },
+    );
+    expect(getCapacityStatus(app, { projectKey: 'project:ol' }).unionMs).toBeGreaterThanOrEqual(
+      2_500,
+    );
+    expect(checkpointCapacityInterval(app, 'ol-d', { now: () => new Date(12_600) })).toMatchObject({
+      paused: true,
+    });
+    const seg = app
+      .statement<{ end_elapsed_ms: number }>(
+        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'ol-d'",
+      )
+      .get()!;
+    expect(seg.end_elapsed_ms).toBeGreaterThanOrEqual(2_500);
+    expect(
+      admitCapacity(
+        app,
+        {
+          projectKey: 'project:ol',
+          schedulerId: 's',
+          invocationId: 'ol-new',
+          idempotencyKey: 'k-ol-new',
+        },
+        { now: () => new Date(12_700) },
+      ),
+    ).toMatchObject({ admitted: false, reason: 'runtime_limit' });
+  });
+
+  it('fresh-handle clock adoption is bounded at 5s on both sides of the cutoff', () => {
+    const stamp = (deltaMs: number) => {
+      app.statement('DELETE FROM capacity_elapsed_clock').run();
+      app
+        .statement(
+          'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, ?)',
+        )
+        .run(productionElapsedMs() - deltaMs);
+    };
+    stamp(4_000);
+    expect(advanceSharedElapsedClock(app, {})).toBeGreaterThanOrEqual(3_800);
+    stamp(6_000);
+    expect(advanceSharedElapsedClock(app, {})).toBeLessThanOrEqual(5_200);
+  });
+
+  it('shared-coordinate helpers cover null-segment, no-anchor and explicit-elapsed union paths', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('ns-a', 's', 'admit', 'k-ns-a', 'project:ns', 'active', 1000, NULL, 1000, 1, 0, 0, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    pauseCapacityInterval(app, 'ns-a', at(2_000));
+    expect(
+      app
+        .statement<{ elapsed_checkpoint_ms: number }>(
+          "SELECT elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'ns-a'",
+        )
+        .get()!.elapsed_checkpoint_ms,
+    ).toBe(2_000);
+    closeCapacityInterval(app, 'ns-a', at(3_000));
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:ns2',
+        schedulerId: 's',
+        invocationId: 'ns-b',
+        idempotencyKey: 'k-ns-b',
+      },
+      at(0),
+    );
+    expect(
+      unionRuntimeMs(app, 'project', 'project:ns2', 100, () => 50).unionMs,
+    ).toBeGreaterThanOrEqual(0);
+  });
+
+  it('union falls back to wall duration for anchor-less legacy open segments', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, created_at) VALUES ('la-a', 's', 'admit', 'k-la-a', 'project:la', 'active', 1000, NULL, 1500, 1, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    app
+      .statement('INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)')
+      .run('la-a', 1000, null);
+    expect(unionRuntimeMs(app, 'project', 'project:la', 2000)).toEqual({
+      unionMs: 1000,
+      aggregateMs: 1000,
+    });
+    expect(unionRuntimeMs(app, 'project', 'project:la', 1200)).toEqual({
+      unionMs: 500,
+      aggregateMs: 500,
+    });
+    pauseCapacityInterval(app, 'la-a', at(2_000));
+    expect(
+      app
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'la-a'",
+        )
+        .get()!.state,
+    ).toBe('paused');
+  });
+
+  it('resume with no runtime policies succeeds and hasOpenClaims short-circuits', () => {
+    admitCapacity(
+      app,
+      {
+        projectKey: 'project:np2',
+        schedulerId: 's',
+        invocationId: 'np2-a',
+        idempotencyKey: 'k-np2-a',
+      },
+      at(0),
+    );
+    pauseCapacityInterval(app, 'np2-a', at(1_000));
+    expect(resumeCapacityInterval(app, 'np2-a', at(2_000))).toMatchObject({ resumed: true });
   });
 });

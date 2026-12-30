@@ -101,8 +101,9 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     // a legacy small perf stamp is treated as unstamped and re-anchored at stored.
     // A fresh handle with a comparable delta above 5s is ambiguous: the host
     // clock may have jumped between process starts, and uptime ordering cannot
-    // distinguish a jump from real idle time. Hold at stored elapsed and
-    // re-stamp; this process then advances only by its own monotonic delta.
+    // distinguish a jump from real idle time. Adopt at most 5s of unverified
+    // delta (bounded in both directions), re-stamp, and let this process
+    // advance thereafter only by its own monotonic delta.
     const perfEstimate = prev
       ? prev.elapsed + (perf - prev.perf)
       : row && row.perf_ms >= 1e11 && comparable - row.perf_ms <= 5_000
@@ -148,14 +149,43 @@ function resolveMono(app: AppDatabase, deps: CapacityDeps): number {
   return deps.elapsedMs ? deps.elapsedMs() : advanceSharedElapsedClock(app, deps);
 }
 function elapsedResolver(app: AppDatabase, deps: CapacityDeps): () => number {
-  return deps.elapsedMs
-    ? (): number => deps.elapsedMs!()
-    : (): number => advanceSharedElapsedClock(app, deps);
+  if (deps.elapsedMs) {
+    return (): number => deps.elapsedMs!();
+  }
+  const fn = (): number => advanceSharedElapsedClock(app, deps);
+  (fn as { sharedClock?: boolean }).sharedClock = true;
+  return fn;
 }
 function floorMs(ms: number, checkpoint: number): number {
   return Math.max(ms, checkpoint);
 }
 type ElapsedRow = { elapsed_total_ms: number; elapsed_anchor_mono_ms: number | null };
+/** Shared-coordinate end of the open segment: segment start plus this segment's own duration (lifetime elapsed minus the base recorded when it opened). */
+function openSegmentEndElapsed(
+  app: AppDatabase,
+  invocationId: string,
+  mono: number,
+): number | null {
+  const seg = app
+    .statement<{
+      start_elapsed_ms: number;
+      base_elapsed_total_ms: number | null;
+    }>(
+      'SELECT start_elapsed_ms, base_elapsed_total_ms FROM capacity_segments WHERE invocation_id = ? AND end_ms IS NULL ORDER BY id DESC LIMIT 1',
+    )
+    .get(invocationId);
+  const row = app
+    .statement<ElapsedRow>(
+      'SELECT elapsed_total_ms, elapsed_anchor_mono_ms FROM capacity_intervals WHERE invocation_id = ?',
+    )
+    .get(invocationId);
+  const anchor = row?.elapsed_anchor_mono_ms;
+  if (!seg || anchor === undefined || anchor === null) {
+    return null;
+  }
+  const lifetime = row!.elapsed_total_ms + Math.max(0, mono - anchor);
+  return seg.start_elapsed_ms + Math.max(0, lifetime - (seg.base_elapsed_total_ms ?? 0));
+}
 function elapsedTotal(app: AppDatabase, invocationId: string, monoNow: number | undefined): number {
   const row = app
     .statement<ElapsedRow>(
@@ -399,8 +429,9 @@ export function unionRuntimeMs(
         end_ms: number | null;
         start_elapsed_ms: number;
         end_elapsed_ms: number | null;
+        base_elapsed_total_ms: number | null;
       }>(
-        'SELECT start_ms, end_ms, start_elapsed_ms, end_elapsed_ms FROM capacity_segments WHERE invocation_id = ? ORDER BY id',
+        'SELECT start_ms, end_ms, start_elapsed_ms, end_elapsed_ms, base_elapsed_total_ms FROM capacity_segments WHERE invocation_id = ? ORDER BY id',
       )
       .all(iv.invocation_id);
     for (const s of segs) {
@@ -415,13 +446,19 @@ export function unionRuntimeMs(
           typeof elapsedNow === 'function'
             ? elapsedNow()
             : (elapsedNow ?? advanceSharedElapsedClock(app, {}));
-        endE =
-          elapsedNow === undefined
-            ? Math.max(
-                (iv.elapsed_total_ms ?? 0) + Math.max(0, mono - iv.elapsed_anchor_mono_ms),
-                iv.elapsed_checkpoint_ms ?? startE,
-              )
-            : Math.max(mono, iv.elapsed_checkpoint_ms ?? startE);
+        const sharedClock =
+          elapsedNow === undefined ||
+          (typeof elapsedNow === 'function' &&
+            (elapsedNow as { sharedClock?: boolean }).sharedClock === true);
+        endE = sharedClock
+          ? Math.max(
+              startE +
+                (iv.elapsed_total_ms ?? 0) +
+                Math.max(0, mono - iv.elapsed_anchor_mono_ms) -
+                (s.base_elapsed_total_ms ?? 0),
+              iv.elapsed_checkpoint_ms ?? startE,
+            )
+          : Math.max(mono, iv.elapsed_checkpoint_ms ?? startE);
       } else {
         endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
       }
@@ -816,22 +853,20 @@ export function pauseCapacityInterval(
       mono !== undefined && row.elapsed_anchor_mono_ms !== null
         ? row.started_at_ms + (elapsed - row.elapsed_total_ms)
         : effective;
+    const sharedEnd =
+      row.elapsed_anchor_mono_ms !== null
+        ? openSegmentEndElapsed(app, invocationId, mono ?? 0)
+        : null;
     app
       .statement(
         'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
       )
-      .run(
-        end,
-        !deps.elapsedMs && row.elapsed_anchor_mono_ms !== null
-          ? elapsedTotal(app, invocationId, mono)
-          : Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0),
-        invocationId,
-      );
+      .run(end, sharedEnd ?? Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0), invocationId);
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
       )
-      .run(end, end, elapsed, mono, invocationId);
+      .run(end, end, elapsed, sharedEnd ?? mono, invocationId);
   });
 }
 export function resumeCapacityInterval(
@@ -889,9 +924,14 @@ export function resumeCapacityInterval(
     }
     app
       .statement(
-        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) VALUES (?, ?, NULL, ?)',
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, ?, NULL, ?, ?)',
       )
-      .run(invocationId, floorMs(ms, row.checkpoint_at_ms), advanceSharedElapsedClock(app, deps));
+      .run(
+        invocationId,
+        floorMs(ms, row.checkpoint_at_ms),
+        advanceSharedElapsedClock(app, deps),
+        row.elapsed_total_ms,
+      );
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'active', started_at_ms = ?, ended_at_ms = NULL, checkpoint_at_ms = ?, elapsed_anchor_mono_ms = ? WHERE invocation_id = ?",
@@ -926,11 +966,19 @@ export function checkpointCapacityInterval(
             row.started_at_ms + (elapsedTotal(app, invocationId, mono) - row.elapsed_total_ms),
           )
         : Math.max(ms, row.checkpoint_at_ms);
+    const sharedCheckpoint =
+      row.elapsed_anchor_mono_ms !== null ? openSegmentEndElapsed(app, invocationId, mono) : null;
     app
       .statement(
         'UPDATE capacity_intervals SET checkpoint_at_ms = ?, elapsed_checkpoint_ms = ? WHERE invocation_id = ?',
       )
-      .run(effective, Math.max(row.elapsed_checkpoint_ms ?? -Infinity, mono), invocationId);
+      .run(
+        effective,
+        sharedCheckpoint !== null
+          ? Math.max(row.elapsed_checkpoint_ms ?? -Infinity, sharedCheckpoint)
+          : Math.max(row.elapsed_checkpoint_ms ?? -Infinity, mono),
+        invocationId,
+      );
     const scopes: ScopeKeys = {
       projectKey: row.project_key ?? undefined,
       taskKey: row.task_key ?? undefined,
@@ -949,16 +997,20 @@ export function checkpointCapacityInterval(
           )
           .run(
             effective,
-            !deps.elapsedMs && row.elapsed_anchor_mono_ms !== null
-              ? elapsedTotal(app, invocationId, mono)
-              : Math.max(mono, row.elapsed_checkpoint_ms ?? 0),
+            sharedCheckpoint ?? Math.max(mono, row.elapsed_checkpoint_ms ?? 0),
             invocationId,
           );
         app
           .statement(
             "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
           )
-          .run(effective, effective, elapsedTotal(app, invocationId, mono), mono, invocationId);
+          .run(
+            effective,
+            effective,
+            elapsedTotal(app, invocationId, mono),
+            sharedCheckpoint ?? mono,
+            invocationId,
+          );
         return {
           checkpointed: true,
           paused: true,
@@ -990,24 +1042,22 @@ export function closeCapacityInterval(
       row.state === 'active' && mono !== undefined && row.elapsed_anchor_mono_ms !== null
         ? row.started_at_ms + (elapsed - row.elapsed_total_ms)
         : floorMs(ms, row.checkpoint_at_ms);
+    const sharedEnd =
+      row.state === 'active' && row.elapsed_anchor_mono_ms !== null
+        ? openSegmentEndElapsed(app, invocationId, mono ?? 0)
+        : null;
     if (row.state === 'active') {
       app
         .statement(
           'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
         )
-        .run(
-          end,
-          !deps.elapsedMs && row.elapsed_anchor_mono_ms !== null
-            ? elapsed
-            : Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0),
-          invocationId,
-        );
+        .run(end, sharedEnd ?? Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0), invocationId);
     }
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
       )
-      .run(end, end, elapsed, mono, invocationId);
+      .run(end, end, elapsed, sharedEnd ?? mono, invocationId);
   });
 }
 

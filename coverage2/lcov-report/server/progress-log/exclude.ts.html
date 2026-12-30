@@ -1,0 +1,722 @@
+
+<!doctype html>
+<html lang="en">
+
+<head>
+    <title>Code coverage report for server/progress-log/exclude.ts</title>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="../../prettify.css" />
+    <link rel="stylesheet" href="../../base.css" />
+    <link rel="shortcut icon" type="image/x-icon" href="../../favicon.png" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script src="../../theme.js"></script>
+    <style type='text/css'>
+        .coverage-summary .sorter {
+            background-image: url(../../sort-arrow-sprite.png);
+        }
+    </style>
+</head>
+    
+<body>
+<div class='wrapper'>
+    
+    <div class='pad1'>
+        
+        <label class="theme-select quiet">
+            Theme
+            <select id="themeSelect" autocomplete="off">
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+                <option value="legacy">Legacy</option>
+            </select>
+        </label>
+
+        <h1><a href="../../index.html">All files</a> / <a href="index.html">server/progress-log</a> exclude.ts</h1>
+        <div class='clearfix'>
+            
+            <div class='fl pad1y space-right2'>
+                <span class="strong">0% </span>
+                <span class="quiet">Statements</span>
+                <span class='fraction'>0/71</span>
+            </div>
+        
+            
+            <div class='fl pad1y space-right2'>
+                <span class="strong">0% </span>
+                <span class="quiet">Branches</span>
+                <span class='fraction'>0/41</span>
+            </div>
+        
+            
+            <div class='fl pad1y space-right2'>
+                <span class="strong">0% </span>
+                <span class="quiet">Functions</span>
+                <span class='fraction'>0/4</span>
+            </div>
+        
+            
+            <div class='fl pad1y space-right2'>
+                <span class="strong">0% </span>
+                <span class="quiet">Lines</span>
+                <span class='fraction'>0/70</span>
+            </div>
+        
+            
+        </div>
+        <p class="quiet">
+            Press <em>n</em> or <em>j</em> to go to the next uncovered block, <em>b</em>, <em>p</em> or <em>k</em> for the previous block.
+        </p>
+        <template id="filterTemplate">
+            <div class="quiet">
+                Filter:
+                <input type="search" id="fileSearch">
+            </div>
+        </template>
+    </div>
+    <div class='status-line low'></div>
+    
+    <pre><table class="coverage">
+<tr><td class="line-count quiet"><a name='L1'></a><a href='#L1'>1</a>
+<a name='L2'></a><a href='#L2'>2</a>
+<a name='L3'></a><a href='#L3'>3</a>
+<a name='L4'></a><a href='#L4'>4</a>
+<a name='L5'></a><a href='#L5'>5</a>
+<a name='L6'></a><a href='#L6'>6</a>
+<a name='L7'></a><a href='#L7'>7</a>
+<a name='L8'></a><a href='#L8'>8</a>
+<a name='L9'></a><a href='#L9'>9</a>
+<a name='L10'></a><a href='#L10'>10</a>
+<a name='L11'></a><a href='#L11'>11</a>
+<a name='L12'></a><a href='#L12'>12</a>
+<a name='L13'></a><a href='#L13'>13</a>
+<a name='L14'></a><a href='#L14'>14</a>
+<a name='L15'></a><a href='#L15'>15</a>
+<a name='L16'></a><a href='#L16'>16</a>
+<a name='L17'></a><a href='#L17'>17</a>
+<a name='L18'></a><a href='#L18'>18</a>
+<a name='L19'></a><a href='#L19'>19</a>
+<a name='L20'></a><a href='#L20'>20</a>
+<a name='L21'></a><a href='#L21'>21</a>
+<a name='L22'></a><a href='#L22'>22</a>
+<a name='L23'></a><a href='#L23'>23</a>
+<a name='L24'></a><a href='#L24'>24</a>
+<a name='L25'></a><a href='#L25'>25</a>
+<a name='L26'></a><a href='#L26'>26</a>
+<a name='L27'></a><a href='#L27'>27</a>
+<a name='L28'></a><a href='#L28'>28</a>
+<a name='L29'></a><a href='#L29'>29</a>
+<a name='L30'></a><a href='#L30'>30</a>
+<a name='L31'></a><a href='#L31'>31</a>
+<a name='L32'></a><a href='#L32'>32</a>
+<a name='L33'></a><a href='#L33'>33</a>
+<a name='L34'></a><a href='#L34'>34</a>
+<a name='L35'></a><a href='#L35'>35</a>
+<a name='L36'></a><a href='#L36'>36</a>
+<a name='L37'></a><a href='#L37'>37</a>
+<a name='L38'></a><a href='#L38'>38</a>
+<a name='L39'></a><a href='#L39'>39</a>
+<a name='L40'></a><a href='#L40'>40</a>
+<a name='L41'></a><a href='#L41'>41</a>
+<a name='L42'></a><a href='#L42'>42</a>
+<a name='L43'></a><a href='#L43'>43</a>
+<a name='L44'></a><a href='#L44'>44</a>
+<a name='L45'></a><a href='#L45'>45</a>
+<a name='L46'></a><a href='#L46'>46</a>
+<a name='L47'></a><a href='#L47'>47</a>
+<a name='L48'></a><a href='#L48'>48</a>
+<a name='L49'></a><a href='#L49'>49</a>
+<a name='L50'></a><a href='#L50'>50</a>
+<a name='L51'></a><a href='#L51'>51</a>
+<a name='L52'></a><a href='#L52'>52</a>
+<a name='L53'></a><a href='#L53'>53</a>
+<a name='L54'></a><a href='#L54'>54</a>
+<a name='L55'></a><a href='#L55'>55</a>
+<a name='L56'></a><a href='#L56'>56</a>
+<a name='L57'></a><a href='#L57'>57</a>
+<a name='L58'></a><a href='#L58'>58</a>
+<a name='L59'></a><a href='#L59'>59</a>
+<a name='L60'></a><a href='#L60'>60</a>
+<a name='L61'></a><a href='#L61'>61</a>
+<a name='L62'></a><a href='#L62'>62</a>
+<a name='L63'></a><a href='#L63'>63</a>
+<a name='L64'></a><a href='#L64'>64</a>
+<a name='L65'></a><a href='#L65'>65</a>
+<a name='L66'></a><a href='#L66'>66</a>
+<a name='L67'></a><a href='#L67'>67</a>
+<a name='L68'></a><a href='#L68'>68</a>
+<a name='L69'></a><a href='#L69'>69</a>
+<a name='L70'></a><a href='#L70'>70</a>
+<a name='L71'></a><a href='#L71'>71</a>
+<a name='L72'></a><a href='#L72'>72</a>
+<a name='L73'></a><a href='#L73'>73</a>
+<a name='L74'></a><a href='#L74'>74</a>
+<a name='L75'></a><a href='#L75'>75</a>
+<a name='L76'></a><a href='#L76'>76</a>
+<a name='L77'></a><a href='#L77'>77</a>
+<a name='L78'></a><a href='#L78'>78</a>
+<a name='L79'></a><a href='#L79'>79</a>
+<a name='L80'></a><a href='#L80'>80</a>
+<a name='L81'></a><a href='#L81'>81</a>
+<a name='L82'></a><a href='#L82'>82</a>
+<a name='L83'></a><a href='#L83'>83</a>
+<a name='L84'></a><a href='#L84'>84</a>
+<a name='L85'></a><a href='#L85'>85</a>
+<a name='L86'></a><a href='#L86'>86</a>
+<a name='L87'></a><a href='#L87'>87</a>
+<a name='L88'></a><a href='#L88'>88</a>
+<a name='L89'></a><a href='#L89'>89</a>
+<a name='L90'></a><a href='#L90'>90</a>
+<a name='L91'></a><a href='#L91'>91</a>
+<a name='L92'></a><a href='#L92'>92</a>
+<a name='L93'></a><a href='#L93'>93</a>
+<a name='L94'></a><a href='#L94'>94</a>
+<a name='L95'></a><a href='#L95'>95</a>
+<a name='L96'></a><a href='#L96'>96</a>
+<a name='L97'></a><a href='#L97'>97</a>
+<a name='L98'></a><a href='#L98'>98</a>
+<a name='L99'></a><a href='#L99'>99</a>
+<a name='L100'></a><a href='#L100'>100</a>
+<a name='L101'></a><a href='#L101'>101</a>
+<a name='L102'></a><a href='#L102'>102</a>
+<a name='L103'></a><a href='#L103'>103</a>
+<a name='L104'></a><a href='#L104'>104</a>
+<a name='L105'></a><a href='#L105'>105</a>
+<a name='L106'></a><a href='#L106'>106</a>
+<a name='L107'></a><a href='#L107'>107</a>
+<a name='L108'></a><a href='#L108'>108</a>
+<a name='L109'></a><a href='#L109'>109</a>
+<a name='L110'></a><a href='#L110'>110</a>
+<a name='L111'></a><a href='#L111'>111</a>
+<a name='L112'></a><a href='#L112'>112</a>
+<a name='L113'></a><a href='#L113'>113</a>
+<a name='L114'></a><a href='#L114'>114</a>
+<a name='L115'></a><a href='#L115'>115</a>
+<a name='L116'></a><a href='#L116'>116</a>
+<a name='L117'></a><a href='#L117'>117</a>
+<a name='L118'></a><a href='#L118'>118</a>
+<a name='L119'></a><a href='#L119'>119</a>
+<a name='L120'></a><a href='#L120'>120</a>
+<a name='L121'></a><a href='#L121'>121</a>
+<a name='L122'></a><a href='#L122'>122</a>
+<a name='L123'></a><a href='#L123'>123</a>
+<a name='L124'></a><a href='#L124'>124</a>
+<a name='L125'></a><a href='#L125'>125</a>
+<a name='L126'></a><a href='#L126'>126</a>
+<a name='L127'></a><a href='#L127'>127</a>
+<a name='L128'></a><a href='#L128'>128</a>
+<a name='L129'></a><a href='#L129'>129</a>
+<a name='L130'></a><a href='#L130'>130</a>
+<a name='L131'></a><a href='#L131'>131</a>
+<a name='L132'></a><a href='#L132'>132</a>
+<a name='L133'></a><a href='#L133'>133</a>
+<a name='L134'></a><a href='#L134'>134</a>
+<a name='L135'></a><a href='#L135'>135</a>
+<a name='L136'></a><a href='#L136'>136</a>
+<a name='L137'></a><a href='#L137'>137</a>
+<a name='L138'></a><a href='#L138'>138</a>
+<a name='L139'></a><a href='#L139'>139</a>
+<a name='L140'></a><a href='#L140'>140</a>
+<a name='L141'></a><a href='#L141'>141</a>
+<a name='L142'></a><a href='#L142'>142</a>
+<a name='L143'></a><a href='#L143'>143</a>
+<a name='L144'></a><a href='#L144'>144</a>
+<a name='L145'></a><a href='#L145'>145</a>
+<a name='L146'></a><a href='#L146'>146</a>
+<a name='L147'></a><a href='#L147'>147</a>
+<a name='L148'></a><a href='#L148'>148</a>
+<a name='L149'></a><a href='#L149'>149</a>
+<a name='L150'></a><a href='#L150'>150</a>
+<a name='L151'></a><a href='#L151'>151</a>
+<a name='L152'></a><a href='#L152'>152</a>
+<a name='L153'></a><a href='#L153'>153</a>
+<a name='L154'></a><a href='#L154'>154</a>
+<a name='L155'></a><a href='#L155'>155</a>
+<a name='L156'></a><a href='#L156'>156</a>
+<a name='L157'></a><a href='#L157'>157</a>
+<a name='L158'></a><a href='#L158'>158</a>
+<a name='L159'></a><a href='#L159'>159</a>
+<a name='L160'></a><a href='#L160'>160</a>
+<a name='L161'></a><a href='#L161'>161</a>
+<a name='L162'></a><a href='#L162'>162</a>
+<a name='L163'></a><a href='#L163'>163</a>
+<a name='L164'></a><a href='#L164'>164</a>
+<a name='L165'></a><a href='#L165'>165</a>
+<a name='L166'></a><a href='#L166'>166</a>
+<a name='L167'></a><a href='#L167'>167</a>
+<a name='L168'></a><a href='#L168'>168</a>
+<a name='L169'></a><a href='#L169'>169</a>
+<a name='L170'></a><a href='#L170'>170</a>
+<a name='L171'></a><a href='#L171'>171</a>
+<a name='L172'></a><a href='#L172'>172</a>
+<a name='L173'></a><a href='#L173'>173</a>
+<a name='L174'></a><a href='#L174'>174</a>
+<a name='L175'></a><a href='#L175'>175</a>
+<a name='L176'></a><a href='#L176'>176</a>
+<a name='L177'></a><a href='#L177'>177</a>
+<a name='L178'></a><a href='#L178'>178</a>
+<a name='L179'></a><a href='#L179'>179</a>
+<a name='L180'></a><a href='#L180'>180</a>
+<a name='L181'></a><a href='#L181'>181</a>
+<a name='L182'></a><a href='#L182'>182</a>
+<a name='L183'></a><a href='#L183'>183</a>
+<a name='L184'></a><a href='#L184'>184</a>
+<a name='L185'></a><a href='#L185'>185</a>
+<a name='L186'></a><a href='#L186'>186</a>
+<a name='L187'></a><a href='#L187'>187</a>
+<a name='L188'></a><a href='#L188'>188</a>
+<a name='L189'></a><a href='#L189'>189</a>
+<a name='L190'></a><a href='#L190'>190</a>
+<a name='L191'></a><a href='#L191'>191</a>
+<a name='L192'></a><a href='#L192'>192</a>
+<a name='L193'></a><a href='#L193'>193</a>
+<a name='L194'></a><a href='#L194'>194</a>
+<a name='L195'></a><a href='#L195'>195</a>
+<a name='L196'></a><a href='#L196'>196</a>
+<a name='L197'></a><a href='#L197'>197</a>
+<a name='L198'></a><a href='#L198'>198</a>
+<a name='L199'></a><a href='#L199'>199</a>
+<a name='L200'></a><a href='#L200'>200</a>
+<a name='L201'></a><a href='#L201'>201</a>
+<a name='L202'></a><a href='#L202'>202</a>
+<a name='L203'></a><a href='#L203'>203</a>
+<a name='L204'></a><a href='#L204'>204</a>
+<a name='L205'></a><a href='#L205'>205</a>
+<a name='L206'></a><a href='#L206'>206</a>
+<a name='L207'></a><a href='#L207'>207</a>
+<a name='L208'></a><a href='#L208'>208</a>
+<a name='L209'></a><a href='#L209'>209</a>
+<a name='L210'></a><a href='#L210'>210</a></td><td class="line-coverage quiet"><span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-no">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span>
+<span class="cline-any cline-neutral">&nbsp;</span></td><td class="text"><pre class="prettyprint lang-js">/**
+ * F5-6 slice 2 — the Git-local exclude service operation (ADR 0011 §6).
+ *
+ * The reused path-guard REFUSES `.git` under DEFAULT_EXCLUSIONS, so writing
+ * the local exclude is NOT a general path-guard operation — it is a NARROWLY
+ * SCOPED service operation targeting the exact local exclude file
+ * (`.git/info/exclude`). Tracked ignore files (`.gitignore`) are NEVER
+ * modified.
+ *
+ * Identity discipline (ADR 0011 §6): metadata traversal, reads and writes
+ * are anchored to VERIFIED identities — the registered root is validated
+ * (a redirected/symlink root is refused), `.git` / `.git/info` are
+ * realpath-checked for containment and PINNED (dev+ino) before use, and the
+ * exclude append is an atomic identity-verified replacement (safe-write.ts).
+ * ONLY a CONFIRMED absence (ENOENT) is treated as missing — a permission or
+ * read failure is SURFACED (typed error), never conflated with absence, so
+ * an unreadable existing rule set is never replaced by a fresh file.
+ *
+ * Fail-closed rules:
+ *   - `.git` a FILE (linked worktree / submodule / separate Git dir): REFUSED.
+ *   - `.git` / `.git/info` / the exclude file a SYMLINK or resolving outside
+ *     the canonical root: REFUSED (redirected / unverifiable metadata).
+ *   - No `.git`: a non-Git workspace — the limitation is REPORTED (no error,
+ *     no fabricated exclusion).
+ */
+import { lstatSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
+import type { AppDatabase } from '../db/database.js';
+import { createPathGuard } from '../workspace/path-guard.js';
+import { ProgressLogError, type EnsureGitExcludeResult } from './types.js';
+import {
+  pinDirectoryIdentity,
+  safeWriteFileVerified,
+  type SafeWriteOptions,
+} from './safe-write.js';
+import { requireMutationBackend } from './mutation-backend.js';
+&nbsp;
+function <span class="fstat-no" title="function not covered" >isUnder(</span>parentCanonical: string, childCanonical: string): boolean {
+<span class="cstat-no" title="statement not covered" >  return childCanonical === parentCanonical || childCanonical.startsWith(parentCanonical + sep);</span>
+}
+&nbsp;
+/** True only for a CONFIRMED absence (ENOENT) — never a permission error. */
+function <span class="fstat-no" title="function not covered" >isConfirmedMissing(</span>err: unknown): boolean {
+<span class="cstat-no" title="statement not covered" >  return (err as NodeJS.ErrnoException)?.code === 'ENOENT';</span>
+}
+&nbsp;
+export function <span class="fstat-no" title="function not covered" >ensureGitExclude(</span>
+  db: AppDatabase,
+  projectId: number,
+  logFileName: string,
+  options: SafeWriteOptions = <span class="branch-0 cbranch-no" title="branch not covered" >{},</span>
+): EnsureGitExcludeResult {
+  const projectRow = <span class="cstat-no" title="statement not covered" >db.statement('SELECT root_path FROM projects WHERE id = ?').get(projectId) as</span>
+    { root_path: string } | undefined;
+<span class="cstat-no" title="statement not covered" >  if (projectRow === undefined) {</span>
+<span class="cstat-no" title="statement not covered" >    throw new ProgressLogError('project-not-found', `project ${String(projectId)} not found`);</span>
+  }
+  const rootPath = <span class="cstat-no" title="statement not covered" >projectRow.root_path;</span>
+&nbsp;
+  // CAPABILITY GATE (ADR 0011 §6; round-2 P1): the verified backend covers
+  // metadata traversal, directory creation and exclude reading — fail BEFORE
+  // any filesystem traversal/mutation when it is unavailable (the current
+  // runtime). Nothing is touched.
+<span class="cstat-no" title="statement not covered" >  requireMutationBackend();</span>
+&nbsp;
+  // Validate the REGISTERED root before traversal: a redirected/symlink root
+  // is refused (the exclusion is anchored to the registered canonical root).
+  let rootStat;
+<span class="cstat-no" title="statement not covered" >  try {</span>
+<span class="cstat-no" title="statement not covered" >    rootStat = lstatSync(rootPath);</span>
+  } catch (err) {
+<span class="cstat-no" title="statement not covered" >    if (isConfirmedMissing(err)) {</span>
+<span class="cstat-no" title="statement not covered" >      throw new ProgressLogError('root-not-found', 'project root is not accessible');</span>
+    }
+<span class="cstat-no" title="statement not covered" >    throw new ProgressLogError('root-unreadable', 'project root could not be inspected', {</span>
+      cause: err,
+    });
+  }
+  // root_path is stored as its realpath identity, so the registered root must
+  // BE its own canonical form: a symlink/junction redirect is REFUSED. realpath
+  // catches BOTH POSIX symlinks and Windows junctions cross-platform (a junction
+  // does not flag under lstat.isSymbolicLink), so this single check precedes
+  // the isDirectory check.
+  const <span class="cstat-no" title="statement not covered" >realRoot = realpathSync(rootPath);</span>
+<span class="cstat-no" title="statement not covered" >  if (realRoot !== rootPath) {</span>
+<span class="cstat-no" title="statement not covered" >    return { status: 'refused', reason: 'redirected-root' };</span>
+  }
+<span class="cstat-no" title="statement not covered" >  if (!rootStat.isDirectory()) {</span>
+<span class="cstat-no" title="statement not covered" >    throw new ProgressLogError('root-not-found', 'the registered project root is not a directory');</span>
+  }
+&nbsp;
+  // Reuse the F4 guard for the canonical root.
+  const <span class="cstat-no" title="statement not covered" >guard = createPathGuard(rootPath);</span>
+  const canonicalRoot = <span class="cstat-no" title="statement not covered" >guard.root;</span>
+&nbsp;
+  const <span class="cstat-no" title="statement not covered" >gitPath = join(canonicalRoot, '.git');</span>
+  let gitStat;
+<span class="cstat-no" title="statement not covered" >  try {</span>
+<span class="cstat-no" title="statement not covered" >    gitStat = lstatSync(gitPath);</span>
+  } catch (err) {
+<span class="cstat-no" title="statement not covered" >    if (isConfirmedMissing(err)) {</span>
+      // No `.git` — a non-Git workspace: report the limitation, fabricate nothing.
+<span class="cstat-no" title="statement not covered" >      return { status: 'non-git' };</span>
+    }
+    // A permission/inspection failure is surfaced, never conflated with absence.
+<span class="cstat-no" title="statement not covered" >    throw new ProgressLogError('git-metadata-unreadable', '.git could not be inspected', {</span>
+      cause: err,
+    });
+  }
+<span class="cstat-no" title="statement not covered" >  if (gitStat.isFile()) {</span>
+    // A `.git` FILE: a linked worktree / submodule / separate Git dir.
+<span class="cstat-no" title="statement not covered" >    return { status: 'refused', reason: 'linked-worktree' };</span>
+  }
+&nbsp;
+  // `.git` must resolve inside the canonical root (not redirected). This
+  // realpath check precedes the isDirectory check: a Windows junction does
+  // NOT report isDirectory() under lstat, so the containment check (which
+  // resolves the junction) must run first to classify a redirect correctly.
+  const <span class="cstat-no" title="statement not covered" >canonicalGit = realpathSync(gitPath);</span>
+<span class="cstat-no" title="statement not covered" >  if (!isUnder(canonicalRoot, canonicalGit)) {</span>
+<span class="cstat-no" title="statement not covered" >    return { status: 'refused', reason: 'redirected-metadata' };</span>
+  }
+<span class="cstat-no" title="statement not covered" >  if (!gitStat.isDirectory()) {</span>
+<span class="cstat-no" title="statement not covered" >    return { status: 'refused', reason: 'unexpected-git-layout' };</span>
+  }
+  // PIN the .git identity before traversing into it.
+  const <span class="cstat-no" title="statement not covered" >gitFacts = pinDirectoryIdentity(canonicalGit);</span>
+&nbsp;
+  const <span class="cstat-no" title="statement not covered" >infoDir = join(canonicalGit, 'info');</span>
+  // The info directory: a CONFIRMED absence is created; anything else is
+  // verified + PINNED (a permission failure is surfaced, not treated as absence).
+<span class="cstat-no" title="statement not covered" >  try {</span>
+<span class="cstat-no" title="statement not covered" >    lstatSync(infoDir);</span>
+  } catch (err) {
+<span class="cstat-no" title="statement not covered" >    if (isConfirmedMissing(err)) {</span>
+<span class="cstat-no" title="statement not covered" >      try {</span>
+<span class="cstat-no" title="statement not covered" >        mkdirSync(infoDir, { recursive: true });</span>
+      } catch (mkdirErr) {
+<span class="cstat-no" title="statement not covered" >        throw new ProgressLogError('info-create-failed', '.git/info could not be created', {</span>
+          cause: mkdirErr,
+        });
+      }
+    } else {
+<span class="cstat-no" title="statement not covered" >      throw new ProgressLogError('info-unreadable', '.git/info could not be inspected', {</span>
+        cause: err,
+      });
+    }
+  }
+  // Redirect detection (realpath resolves any symlink/junction): the info
+  // directory must resolve to itself and stay under the pinned .git.
+  let canonicalInfo: string;
+<span class="cstat-no" title="statement not covered" >  try {</span>
+<span class="cstat-no" title="statement not covered" >    canonicalInfo = realpathSync(infoDir);</span>
+  } catch (err) {
+<span class="cstat-no" title="statement not covered" >    throw new ProgressLogError('info-unreadable', '.git/info could not be resolved', {</span>
+      cause: err,
+    });
+  }
+<span class="cstat-no" title="statement not covered" >  if (canonicalInfo !== infoDir || !isUnder(canonicalGit, canonicalInfo)) {</span>
+<span class="cstat-no" title="statement not covered" >    return { status: 'refused', reason: 'redirected-metadata' };</span>
+  }
+  const <span class="cstat-no" title="statement not covered" >canonicalInfoStat = lstatSync(canonicalInfo);</span>
+<span class="cstat-no" title="statement not covered" >  if (!canonicalInfoStat.isDirectory()) {</span>
+<span class="cstat-no" title="statement not covered" >    return { status: 'refused', reason: 'unexpected-info-layout' };</span>
+  }
+  // PIN the info identity (the exclusion write is anchored to it).
+  const <span class="cstat-no" title="statement not covered" >infoFacts = pinDirectoryIdentity(canonicalInfo);</span>
+  // The .git identity must still hold after the info traversal (fail closed
+  // if the metadata changed identity underneath us).
+  const <span class="cstat-no" title="statement not covered" >gitNow = lstatSync(canonicalGit);</span>
+<span class="cstat-no" title="statement not covered" >  if (gitNow.dev !== gitFacts.dev || gitNow.ino !== gitFacts.ino) {</span>
+<span class="cstat-no" title="statement not covered" >    return { status: 'refused', reason: 'redirected-metadata' };</span>
+  }
+&nbsp;
+  const <span class="cstat-no" title="statement not covered" >excludePath = join(canonicalInfo, 'exclude');</span>
+  let existing = <span class="cstat-no" title="statement not covered" >'';</span>
+<span class="cstat-no" title="statement not covered" >  try {</span>
+    const <span class="cstat-no" title="statement not covered" >exStat = lstatSync(excludePath);</span>
+    // A symlinked or non-regular exclude is refused (a symlink's lstat is not
+    // a regular file); testable cross-platform via a directory at the path.
+<span class="cstat-no" title="statement not covered" >    if (!exStat.isFile()) {</span>
+<span class="cstat-no" title="statement not covered" >      return { status: 'refused', reason: 'unexpected-exclude-layout' };</span>
+    }
+    // A READ failure on an existing exclude is surfaced — never conflated
+    // with absence (an unreadable rule set is never replaced by a fresh file).
+<span class="cstat-no" title="statement not covered" >    existing = readFileSync(excludePath, 'utf-8');</span>
+  } catch (err) {
+<span class="cstat-no" title="statement not covered" >    if (!isConfirmedMissing(err)) {</span>
+<span class="cstat-no" title="statement not covered" >      throw new ProgressLogError('exclude-read-failed', 'the local exclude could not be read', {</span>
+        cause: err,
+      });
+    }
+    // Confirmed absence: the exclude file will be created.
+<span class="cstat-no" title="statement not covered" >    existing = '';</span>
+  }
+&nbsp;
+  // Idempotent: the entry is present as its own line -&gt; already-present.
+  const lines = <span class="cstat-no" title="statement not covered" >existing.split('\n').map(<span class="fstat-no" title="function not covered" >(l</span>) =&gt; <span class="cstat-no" title="statement not covered" >l.trim())</span>;</span>
+<span class="cstat-no" title="statement not covered" >  if (lines.includes(logFileName)) {</span>
+<span class="cstat-no" title="statement not covered" >    return { status: 'already-present', path: excludePath };</span>
+  }
+&nbsp;
+  // Append (idempotent) via an atomic, identity-verified replacement anchored
+  // to the pinned info identity.
+  const prefix = <span class="cstat-no" title="statement not covered" >existing.length === 0 || existing.endsWith('\n') ? existing : `${existing}\n`;</span>
+  const content = <span class="cstat-no" title="statement not covered" >`${prefix}${logFileName}\n`;</span>
+<span class="cstat-no" title="statement not covered" >  safeWriteFileVerified(canonicalInfo, infoFacts, 'exclude', content, options);</span>
+<span class="cstat-no" title="statement not covered" >  return { status: 'written', path: excludePath };</span>
+}
+&nbsp;</pre></td></tr></table></pre>
+
+                <div class='push'></div><!-- for sticky footer -->
+            </div><!-- /wrapper -->
+            <div class='footer quiet pad2 space-top1 center small'>
+                Code coverage generated by
+                <a href="https://vitest.dev/" target="_blank" rel="noopener noreferrer">Vitest</a>
+                at 2026-12-30T21:08:56.934Z
+            </div>
+        <script src="../../prettify.js"></script>
+        <script src="../../sorter.js"></script>
+        <script src="../../block-navigation.js"></script>
+        <script src="../../tooltip.js"></script>
+        <script src="../../init.js"></script>
+    </body>
+</html>
+    

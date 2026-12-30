@@ -94,6 +94,7 @@ import {
   capacityElapsedClockStampMigration,
   capacityElapsedEndRepairCorrectionMigration,
   capacityElapsedOpenOnlyRebaseMigration,
+  capacitySegmentBaseMigration,
   capacityElapsedOpenRebaseMigration,
   capacityElapsedSegmentNormalizeMigration,
   capacityMigration,
@@ -203,4 +204,5 @@ export const allMigrations: readonly Migration[] = [
   capacityElapsedSegmentNormalizeMigration,
   capacityElapsedOpenRebaseMigration,
   capacityElapsedOpenOnlyRebaseMigration,
+  capacitySegmentBaseMigration,
 ];
