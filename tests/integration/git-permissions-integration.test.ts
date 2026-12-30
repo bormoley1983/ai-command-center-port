@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { GitCliAdapter, treeObjectDigest } from '../../src/server/git-permissions/cli-adapter.js';
 import {
   GitPermissionService,
@@ -18,14 +18,30 @@ const git = (args: string[], cwd: string) =>
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' },
   });
 const out = (args: string[], cwd: string) => git(args, cwd).trim();
+// Template repo is built once per file and copied per test: `git init` +
+// config + commit is ~6 child-process spawns, which pushed this file past
+// the 5s test timeout under full-suite parallel load on CI runners.
+let templateDir: string;
+let templateRepo: string;
+
+beforeAll(() => {
+  templateDir = mkdtempSync(join(tmpdir(), 'git-int-template-'));
+  templateRepo = join(templateDir, 'repo');
+  execFileSync(GIT, ['init', '-b', 'main', templateRepo], { encoding: 'utf8' });
+  git(['config', 'user.name', 'A'], templateRepo);
+  git(['config', 'user.email', 'a@x'], templateRepo);
+  writeFileSync(join(templateRepo, 'f.txt'), '1');
+  git(['add', 'f.txt'], templateRepo);
+  git(['commit', '-m', 'i'], templateRepo);
+});
+
+afterAll(() => {
+  rmSync(templateDir, { recursive: true, force: true });
+});
+
 function repo() {
   const work = mkdtempSync(join(tmpdir(), 'git-int-'));
-  execFileSync(GIT, ['init', '-b', 'main', work], { encoding: 'utf8' });
-  git(['config', 'user.name', 'A'], work);
-  git(['config', 'user.email', 'a@x'], work);
-  writeFileSync(join(work, 'f.txt'), '1');
-  git(['add', 'f.txt'], work);
-  git(['commit', '-m', 'i'], work);
+  cpSync(templateRepo, work, { recursive: true });
   return work;
 }
 function reviewedTreeFor(work: string, parent: string, paths: string[]): string {
@@ -113,6 +129,8 @@ describe('cli-adapter integration', () => {
     ).toThrow(/parent/i);
     expect(out(['rev-parse', 'HEAD'], work)).not.toBe(parent);
   });
+  // Measured 923-1109ms isolated; the test's own ~15 git spawns exceed the
+  // 5s default under full-suite parallel load on CI runners (run 52786425886).
   it('push uses the approved push URL; pushurl change is refused', () => {
     const root = mkdtempSync(join(tmpdir(), 'git-int-'));
     const remote = join(root, 'remote.git');
@@ -138,7 +156,7 @@ describe('cli-adapter integration', () => {
     git(['remote', 'set-url', '--push', 'origin', other], work);
     expect(() => ad.perform(push)).toThrow(/push destination/i);
     expect(out(['ls-remote', other, 'refs/heads/feat'], work)).toBe('');
-  });
+  }, 20000);
   it('push with two pushurls is ambiguous and refused', () => {
     const work = repo();
     git(['remote', 'add', 'origin', 'https://a/r.git'], work);
