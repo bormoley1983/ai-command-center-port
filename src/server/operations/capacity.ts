@@ -99,19 +99,13 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
     // Persist only the wall-epoch comparable stamp (never a bare performance.now()
     // epoch, which differs per process). Trust it only if epoch-like (>= 1e11);
     // a legacy small perf stamp is treated as unstamped and re-anchored at stored.
-    // Distrust a large comparable delta when this process is younger (raw
-    // performance.now()) than the stamp's raw perf: that pattern indicates a
-    // host wall-clock jump between process starts, not real elapsed work.
-    // Re-anchor at stored elapsed instead of persisting the jump.
-    const untrustedJump =
-      !prev &&
-      row !== undefined &&
-      row.perf_ms >= 1e11 &&
-      comparable - row.perf_ms > 5_000 &&
-      perf < row.wall_ms;
+    // A fresh handle with a comparable delta above 5s is ambiguous: the host
+    // clock may have jumped between process starts, and uptime ordering cannot
+    // distinguish a jump from real idle time. Hold at stored elapsed and
+    // re-stamp; this process then advances only by its own monotonic delta.
     const perfEstimate = prev
       ? prev.elapsed + (perf - prev.perf)
-      : row && row.perf_ms >= 1e11 && !untrustedJump
+      : row && row.perf_ms >= 1e11 && comparable - row.perf_ms <= 5_000
         ? stored + Math.max(0, comparable - row.perf_ms)
         : stored;
     advanced = Math.max(stored, perfEstimate);
@@ -420,8 +414,14 @@ export function unionRuntimeMs(
         const mono =
           typeof elapsedNow === 'function'
             ? elapsedNow()
-            : (elapsedNow ?? iv.elapsed_checkpoint_ms ?? advanceSharedElapsedClock(app, {}));
-        endE = Math.max(mono, iv.elapsed_checkpoint_ms ?? startE);
+            : (elapsedNow ?? advanceSharedElapsedClock(app, {}));
+        endE =
+          elapsedNow === undefined
+            ? Math.max(
+                (iv.elapsed_total_ms ?? 0) + Math.max(0, mono - iv.elapsed_anchor_mono_ms),
+                iv.elapsed_checkpoint_ms ?? startE,
+              )
+            : Math.max(mono, iv.elapsed_checkpoint_ms ?? startE);
       } else {
         endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
       }
@@ -820,7 +820,13 @@ export function pauseCapacityInterval(
       .statement(
         'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
       )
-      .run(end, Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0), invocationId);
+      .run(
+        end,
+        !deps.elapsedMs && row.elapsed_anchor_mono_ms !== null
+          ? elapsedTotal(app, invocationId, mono)
+          : Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0),
+        invocationId,
+      );
     app
       .statement(
         "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
@@ -941,7 +947,13 @@ export function checkpointCapacityInterval(
           .statement(
             'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
           )
-          .run(effective, Math.max(mono, row.elapsed_checkpoint_ms ?? 0), invocationId);
+          .run(
+            effective,
+            !deps.elapsedMs && row.elapsed_anchor_mono_ms !== null
+              ? elapsedTotal(app, invocationId, mono)
+              : Math.max(mono, row.elapsed_checkpoint_ms ?? 0),
+            invocationId,
+          );
         app
           .statement(
             "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
@@ -983,7 +995,13 @@ export function closeCapacityInterval(
         .statement(
           'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
         )
-        .run(end, Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0), invocationId);
+        .run(
+          end,
+          !deps.elapsedMs && row.elapsed_anchor_mono_ms !== null
+            ? elapsed
+            : Math.max(mono ?? 0, row.elapsed_checkpoint_ms ?? 0),
+          invocationId,
+        );
     }
     app
       .statement(

@@ -1200,7 +1200,7 @@ describe('M2 S5 capacity', () => {
           'SELECT elapsed_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
         .get()!.elapsed_ms,
-    ).toBeGreaterThanOrEqual(2_500);
+    ).toBe(0);
     expect(unionRuntimeMs(app, 'project', 'project:oo', 20_000, () => 2_500)).toEqual({
       unionMs: 2_500,
       aggregateMs: 2_500,
@@ -1253,7 +1253,7 @@ describe('M2 S5 capacity', () => {
   it('legacy small perf stamp is re-anchored at stored elapsed, not interpreted as an epoch', () => {
     app
       .statement(
-        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('lg-a', 's', 'admit', 'k-lg-a', 'project:lg', 'active', 10000, NULL, 10000, 1, 0, 100, '2026-12-30T00:00:00.000Z')",
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('lg-a', 's', 'admit', 'k-lg-a', 'project:lg', 'active', 10000, NULL, 10000, 1, 0, 0, '2026-12-30T00:00:00.000Z')",
       )
       .run();
     app
@@ -1325,12 +1325,12 @@ describe('M2 S5 capacity', () => {
       )
       .get()!;
     expect(seg.end_elapsed_ms).toBeGreaterThanOrEqual(2_500);
-    expect(seg.end_elapsed_ms).toBeLessThan(3_100);
+    expect(seg.end_elapsed_ms).toBeLessThan(2_600);
     const mu = unionRuntimeMs(app, 'project', 'project:md', 13_400, () => 3_400);
     expect(mu.unionMs).toBeGreaterThan(3_399);
     expect(mu.unionMs).toBeLessThan(3_401);
     expect(mu.aggregateMs).toBeGreaterThanOrEqual(5_900);
-    expect(mu.aggregateMs).toBeLessThanOrEqual(6_401);
+    expect(mu.aggregateMs).toBeLessThan(6_000);
   });
 
   it('v85 upgrade backfills disjoint uncertain claims on the historical offset alongside closed history', () => {
@@ -1364,7 +1364,7 @@ describe('M2 S5 capacity', () => {
   it('fresh handle distrusts a large comparable delta from a younger process (wall jump)', () => {
     app
       .statement(
-        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('wj-a', 's', 'admit', 'k-wj-a', 'project:wj', 'active', 10000, NULL, 10000, 1, 0, 100, '2026-12-30T00:00:00.000Z')",
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('wj-a', 's', 'admit', 'k-wj-a', 'project:wj', 'active', 10000, NULL, 10000, 1, 0, 0, '2026-12-30T00:00:00.000Z')",
       )
       .run();
     app
@@ -1380,5 +1380,63 @@ describe('M2 S5 capacity', () => {
     const u = unionRuntimeMs(app, 'project', 'project:wj', 10_300);
     expect(u.unionMs).toBeLessThan(1_000);
     expect(u.unionMs).toBeGreaterThanOrEqual(100);
+  });
+
+  it('v85 upgrade uses one offset for existing and missing segments when no closed history exists', () => {
+    const v85 = allMigrations.filter((m) => m.version <= 85);
+    app.close();
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, v85);
+    const insertInterval = (
+      id: string,
+      state: string,
+      start: number,
+      end: number | null,
+      checkpoint: number,
+    ) => {
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, created_at) VALUES (?, 's', 'admit', ?, 'project:uo', ?, ?, ?, ?, 424242, '2026-12-30T00:00:00.000Z')",
+        )
+        .run(id, `k-${id}`, state, start, end, checkpoint);
+    };
+    insertInterval('uo-a', 'active', 10_000, null, 10_400);
+    insertInterval('uo-b', 'uncertain', 20_000, null, 20_400);
+    insertInterval('uo-c', 'active', 10_500, null, 11_500);
+    runMigrations(app, allMigrations);
+    // One offset (10000): a [0,400], b [10000,10400], c [500,1500] -> union 1900, aggregate 1900
+    expect(unionRuntimeMs(app, 'project', 'project:uo', 20_000)).toEqual({
+      unionMs: 1_800,
+      aggregateMs: 1_800,
+    });
+  });
+
+  it('fresh handle holds an ambiguous >5s comparable delta in both uptime orderings', () => {
+    const setup = (wallMs: number) => {
+      app.close();
+      app = openDatabase({ path: ':memory:' });
+      runMigrations(app, allMigrations);
+      app
+        .statement(
+          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('wj-a', 's', 'admit', 'k-wj-a', 'project:wj', 'active', 10000, NULL, 10000, 1, 0, 0, '2026-12-30T00:00:00.000Z')",
+        )
+        .run();
+      app
+        .statement(
+          'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) VALUES (?, ?, NULL, 0)',
+        )
+        .run('wj-a', 10_000);
+      app
+        .statement(
+          'UPDATE capacity_elapsed_clock SET elapsed_ms = 100, perf_ms = ?, wall_ms = ? WHERE id = 1',
+        )
+        .run(Date.now() - 60_000, wallMs);
+    };
+    for (const wallMs of [100, 100_000]) {
+      setup(wallMs);
+      const u = unionRuntimeMs(app, 'project', 'project:wj', 10_300);
+      expect(u.unionMs).toBeLessThan(1_000);
+      expect(u.unionMs).toBeGreaterThanOrEqual(100);
+    }
   });
 });
