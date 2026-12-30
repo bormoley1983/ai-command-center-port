@@ -84,6 +84,7 @@ import { reviewDispatchBridgeIntentMigration } from './migrations-review-dispatc
 import { reviewCompletionSnapshotMigration } from './migrations-review-completion-snapshot.js';
 import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
+import { attachmentsMigration } from './migrations-attachments.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -175,4 +176,5 @@ export const allMigrations: readonly Migration[] = [
   accessPoliciesMigration,
   accessExpansionEventsMigration,
   accessRevisionsMigration,
+  attachmentsMigration,
 ];

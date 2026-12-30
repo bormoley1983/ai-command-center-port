@@ -308,6 +308,7 @@ describe('ConversationPanel queue submission', () => {
       expect.stringContaining('queue-'),
       'follow-up',
       3,
+      undefined,
     );
   });
 });
@@ -365,6 +366,7 @@ describe('ConversationPanel queue/autosave race', () => {
       expect.stringContaining('queue-'),
       'follow-up',
       3,
+      undefined,
     );
     expect(vi.mocked(api.discardDraft)).toHaveBeenCalledWith(1, 2, 'follow-up');
     // Wait past the autosave interval: the cancelled timer must not save
@@ -590,6 +592,7 @@ describe('ConversationPanel typing while enqueue pending', () => {
       expect.stringContaining('queue-'),
       'follow-up',
       3,
+      undefined,
     );
     expect(textarea.value).toBe('newer typing');
     expect(vi.mocked(api.discardDraft)).not.toHaveBeenCalled();

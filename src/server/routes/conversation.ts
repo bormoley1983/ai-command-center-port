@@ -8,6 +8,7 @@ import { loadCredentialByAccountId } from '../auth/account-store.js';
 import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js';
 import { invalidIdError } from '../board/errors.js';
 import { invalidConversationError } from '../conversation/errors.js';
+import { attachToMessage } from '../attachments/store.js';
 import {
   appendEntry,
   discardDraft,
@@ -212,6 +213,7 @@ export async function conversationRoutes(
         deliveryKind?: string;
         purpose?: string;
         expectedDraftRevision?: number;
+        attachmentIds?: number[];
       };
     }
   >('/api/v1/cards/:cardId/messages', { preHandler: guard }, async (request, reply) => {
@@ -238,10 +240,18 @@ export async function conversationRoutes(
         deliveryKind: request.body.deliveryKind,
         purpose: request.body.purpose,
         expectedDraftRevision: request.body.expectedDraftRevision,
+        attachmentIds: request.body.attachmentIds,
       },
       { actor: user, now: options.now },
     );
-    return reply.code(before.some((m) => m.id === message.id) ? 200 : 201).send({ message });
+    const attachments =
+      request.body.attachmentIds !== undefined && request.body.attachmentIds.length > 0
+        ? attachToMessage(db, { user, projectId: request.body.projectId, cardId: parseId(request.params.cardId), messageId: message.id, attachmentIds: request.body.attachmentIds })
+        : [];
+    return reply.code(before.some((m) => m.id === message.id) ? 200 : 201).send({
+      message, attachments,
+      requiresConfirmation: request.body.body.trim().length === 0 && attachments.length > 0,
+    });
   });
   function listQueuedMessagesSafe(
     db: AppDatabase,

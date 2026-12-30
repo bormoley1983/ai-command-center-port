@@ -8,6 +8,7 @@ import {
   queuedStateConflictError,
 } from './errors.js';
 import { MAX_BODY_LENGTH, type StoreDeps } from './store.js';
+import { attachmentBrief, checkSubmissionCeilings } from '../attachments/validate.js';
 
 export const QUEUED_STATUSES = [
   'queued',
@@ -111,6 +112,7 @@ export function enqueueMessage(
     deliveryKind?: string;
     purpose?: string;
     expectedDraftRevision?: number;
+    attachmentIds?: number[];
   },
   deps: StoreDeps,
 ): QueuedMessage {
@@ -119,9 +121,17 @@ export function enqueueMessage(
       'Only queued follow-ups may be queued; answers to questions use the question route.',
     );
   }
-  if (input.body.trim().length === 0) {
+  // D3c: an attachment-only submission is allowed; its body becomes the
+  // synthetic confirmation brief. Attachments are validated/attached only
+  // after the message commits (see routes), so a rejected enqueue never
+  // consumes a staged attachment.
+  const attachmentOnly = input.body.trim().length === 0;
+  if (attachmentOnly && (input.attachmentIds === undefined || input.attachmentIds.length === 0)) {
     throw invalidConversationError('Body must not be empty.');
   }
+  const body = attachmentOnly
+    ? attachmentBrief(input.attachmentIds?.map((id) => `#${String(id)}`) ?? [])
+    : input.body;
   if (input.body.length > MAX_BODY_LENGTH) {
     throw invalidConversationError(`Body must be at most ${String(MAX_BODY_LENGTH)} characters.`);
   }
@@ -142,6 +152,18 @@ export function enqueueMessage(
       .get(input.cardId, input.user, input.clientIntent);
     if (existing !== undefined) {
       return toRecord(existing);
+    }
+    if (input.attachmentIds !== undefined && input.attachmentIds.length > 0) {
+      const unique = [...new Set(input.attachmentIds)];
+      const rows = unique.map((id) =>
+        app
+          .statement<{ id: number; size: number; state: string }>(
+            "SELECT id, size, state FROM attachments WHERE id = ? AND user = ? AND project_id = ? AND card_id = ? AND state IN ('staged','attached')",
+          )
+          .get(id, input.user, input.projectId, input.cardId),
+      );
+      if (rows.some((r) => r === undefined)) {throw invalidConversationError('Attachment not found for this task.');}
+      checkSubmissionCeilings(rows as { size: number }[]);
     }
     let draftRevision: number | null = null;
     if (input.purpose !== undefined && input.expectedDraftRevision !== undefined) {
@@ -187,7 +209,7 @@ export function enqueueMessage(
         input.cardId,
         input.projectId,
         seq,
-        input.body,
+        body,
         input.clientIntent,
         input.purpose ?? null,
         draftRevision,

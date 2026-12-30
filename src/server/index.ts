@@ -31,6 +31,7 @@ import { recoveryRoutes } from './routes/recovery.js';
 import { operationsRoutes } from './routes/operations.js';
 import { integrationRoutes } from './routes/integration.js';
 import { conversationRoutes } from './routes/conversation.js';
+import { attachmentRoutes } from './routes/attachments.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
@@ -514,6 +515,10 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     });
     // P08 D3a: per-task text history and drafts.
     await server.register(conversationRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    await server.register(attachmentRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });
