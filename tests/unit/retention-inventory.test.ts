@@ -50,6 +50,8 @@ const EXPECTED_TABLES = [
   'reservations',
   'retention_cleanup_intents',
   'retention_content_claims',
+  'retention_holds',
+  'retention_tombstones',
   'review_completion_snapshots',
   'reviewer_dispatch_bridge',
   'reviewer_invocations',
@@ -136,11 +138,11 @@ describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => 
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 84 (the verified head)', () => {
+  it('tracks the schema marker at version 85 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('84');
+    expect(meta.value).toBe('85');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {

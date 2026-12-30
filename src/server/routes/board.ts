@@ -40,6 +40,14 @@ import { getProjectRetention, updateProjectRetention } from '../retention/settin
 import { previewProjectRetention } from '../retention/preview.js';
 import { deleteProjectRetentionHistory } from '../retention/deletion.js';
 import { listRetentionCleanupIntents } from '../retention/cleanup.js';
+import {
+  placeRetentionHold,
+  previewRetentionSurfaces,
+  purgeRetentionTombstones,
+  recoverRetentionSurfaces,
+  releaseRetentionHold,
+  removeRetentionSurfaces,
+} from '../retention/surfaces.js';
 import { readEvents } from '../board/events.js';
 import {
   createCard,
@@ -334,6 +342,92 @@ export async function boardRoutes(
       const raw = request.query.projectId;
       const projectId = raw === undefined ? undefined : parseIdParam(raw);
       return { intents: listRetentionCleanupIntents(db, projectId) };
+    },
+  );
+
+  // --- R2 retention surfaces ---------------------------------------------
+  server.get<IdParams & { Querystring: { includePrivateDrafts?: string } }>(
+    '/api/v1/projects/:id/retention/surfaces/preview',
+    { preHandler: guard },
+    async (request) => ({
+      preview: previewRetentionSurfaces(db, parseIdParam(request.params.id), opts.now, {
+        includePrivateDrafts: request.query.includePrivateDrafts === 'true',
+      }),
+    }),
+  );
+  const surfaceMutation: (
+    path: string,
+    resourceType: string,
+    apply: (request: FastifyRequest, id: number) => unknown,
+  ) => void = (
+    path: string,
+    resourceType: string,
+    apply: (request: FastifyRequest, id: number) => unknown,
+  ) =>
+    server.post<{ Body: Record<string, unknown>; Params: { id: string } }>(
+      path,
+      { preHandler: guard },
+      async (request, reply: FastifyReply) => {
+        assertCsrf(request);
+        const id = parseIdParam(request.params.id);
+        const outcome = runIdempotent(
+          db,
+          {
+            key: idempotencyKeyHeader(request) ?? '',
+            resourceType,
+            intent: { projectId: id, body: request.body },
+            apply: () => apply(request, id),
+          },
+          { now: opts.now },
+        );
+        return reply.code(200).send({ result: outcome.result, duplicate: outcome.duplicate });
+      },
+    );
+  surfaceMutation(
+    '/api/v1/projects/:id/retention/surfaces/hold',
+    'project.retention.surface.hold',
+    (req, id) =>
+      placeRetentionHold(db, id, String((req.body as Record<string, unknown>).surface), {
+        actor: actorFor(req),
+        now: opts.now,
+      }),
+  );
+  surfaceMutation(
+    '/api/v1/projects/:id/retention/surfaces/remove',
+    'project.retention.surface.remove',
+    (req, id) =>
+      removeRetentionSurfaces(db, id, String((req.body as Record<string, unknown>).token), {
+        actor: actorFor(req),
+        now: opts.now,
+        includePrivateDrafts: (req.body as Record<string, unknown>).includePrivateDrafts === true,
+      }),
+  );
+  surfaceMutation(
+    '/api/v1/projects/:id/retention/surfaces/recover',
+    'project.retention.surface.recover',
+    (req, id) =>
+      recoverRetentionSurfaces(db, id, String((req.body as Record<string, unknown>).batchId), {
+        actor: actorFor(req),
+        now: opts.now,
+      }),
+  );
+  surfaceMutation(
+    '/api/v1/projects/:id/retention/surfaces/cleanup',
+    'project.retention.surface.cleanup',
+    (req, id) =>
+      purgeRetentionTombstones(db, id, {
+        actor: actorFor(req),
+        now: opts.now,
+        permanent: (req.body as Record<string, unknown>).permanent === true,
+      }),
+  );
+  server.post<{ Body: { holdId: number }; Params: { id: string } }>(
+    '/api/v1/projects/:id/retention/surfaces/hold-release',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      releaseRetentionHold(db, request.body.holdId, { actor: actorFor(request), now: opts.now });
+      return reply.code(200).send({ released: request.body.holdId });
     },
   );
 
