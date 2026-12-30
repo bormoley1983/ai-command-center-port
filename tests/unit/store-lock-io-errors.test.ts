@@ -34,12 +34,21 @@ vi.mock('node:fs', () => ({
       e.code = 'EEXIST';
       throw e;
     }
-    if (dest.endsWith('.lock') || dest.endsWith('.lock.claim')) {
+    if (dest.endsWith('.lock') || dest.includes('.lock.claim')) {
       const e = new Error('EACCES') as NodeJS.ErrnoException;
       e.code = 'EACCES';
       throw e;
     }
     files.set(dest, files.get(src) ?? '');
+  },
+  renameSync: (src: string, dest: string) => {
+    if (!files.has(src)) {
+      const e = new Error('ENOENT') as NodeJS.ErrnoException;
+      e.code = 'ENOENT';
+      throw e;
+    }
+    files.set(dest, files.get(src)!);
+    files.delete(src);
   },
   rmSync: (path: string) => {
     files.delete(path);

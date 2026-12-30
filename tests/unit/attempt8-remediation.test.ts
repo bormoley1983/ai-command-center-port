@@ -15,7 +15,7 @@ import {
   type GitAdapter,
   type GitPreview,
 } from '../../src/server/git-permissions/service.js';
-import { StoreLockedError, withStoreLock } from '../../src/server/store-lock.js';
+import { withStoreLock } from '../../src/server/store-lock.js';
 
 const grant = {
   destination: 'ext-reviewer',
