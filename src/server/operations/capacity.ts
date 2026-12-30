@@ -132,7 +132,7 @@ function hasOpenClaims(
   return (
     app
       .statement<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain','paused') AND (${conditions.join(' OR ')})${exclude}`,
+        `SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain') AND (${conditions.join(' OR ')})${exclude}`,
       )
       .get(...params)!.n > 0
   );
@@ -383,11 +383,17 @@ export function unionRuntimeMs(
       `SELECT invocation_id, state, checkpoint_at_ms, started_at_ms, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE ${KEY_COLUMN[scopeType]} = ?`,
     )
     .all(scopeKey);
-  const baseRow = app
-    .statement<{ base: number | null }>(
-      'SELECT MIN(start_ms) AS base FROM capacity_segments WHERE end_ms IS NOT NULL',
-    )
+  const schemaRow = app
+    .statement<{ value: string | null }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
     .get();
+  const legacyRebased = Number(schemaRow?.value ?? '0') >= 92;
+  const baseRow = legacyRebased
+    ? app
+        .statement<{ base: number | null }>(
+          'SELECT MIN(start_ms) AS base FROM capacity_segments WHERE end_ms IS NOT NULL',
+        )
+        .get()
+    : undefined;
   const wallBase = baseRow?.base ?? 0;
   const segments: [number, number][] = [];
   let aggregate = 0;
@@ -419,7 +425,7 @@ export function unionRuntimeMs(
         endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
       }
       if (endE > startE) {
-        const wallShift = s.end_ms === null ? wallBase : 0;
+        const wallShift = s.end_ms === null && legacyRebased ? wallBase : 0;
         segments.push([startE - wallShift, endE - wallShift]);
         aggregate += endE - startE;
       }
