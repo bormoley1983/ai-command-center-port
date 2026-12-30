@@ -157,6 +157,30 @@ export class GitCliAdapter implements GitAdapter {
         fs.writeFileSync(tmp, String(value));
         fs.renameSync(tmp, target);
       };
+      // Launch lock: held from before the first proof check until the
+      // git pid is durably in the sidecar. Reconcile cancellation
+      // takes the same lock, so launch and cancellation are mutually
+      // exclusive for this attempt.
+      const launchPath = proofPath.endsWith('.proof') ? proofPath.slice(0, -6) + '.launch' : '';
+      const launchToken = process.pid + '-' + Date.now() + '-' + Math.random();
+      const acquireLaunch = () => {
+        if (!launchPath) return true;
+        const tmp = launchPath + '.tmp-' + launchToken;
+        try {
+          fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, token: launchToken }));
+          fs.linkSync(tmp, launchPath);
+          return true;
+        } catch { return false; } finally { try { fs.unlinkSync(tmp); } catch {} }
+      };
+      const releaseLaunch = () => {
+        if (!launchPath) return;
+        try {
+          if (JSON.parse(fs.readFileSync(launchPath, 'utf8')).token === launchToken) {
+            fs.unlinkSync(launchPath);
+          }
+        } catch {}
+      };
+      if (!acquireLaunch()) process.exit(1);
       const proofOk = () => {
         if (!proofPath) return true;
         try {
@@ -176,20 +200,38 @@ export class GitCliAdapter implements GitAdapter {
       // The gate is re-checked immediately before spawn, so a
       // suspended helper cannot publish after its attempt was
       // cancelled or revoked.
-      if (!proofOk()) { markProof('cancelled'); process.exit(1); }
+      if (!proofOk()) { markProof('cancelled'); releaseLaunch(); process.exit(1); }
       // Durable handshake BEFORE publication: publish this helper's
       // pid first, atomically, so a reconciler sees a live owner even
       // if the server dies while the helper is starting. A failed
       // write aborts before git is spawned at all.
-      try { writeAtomic(sidecar, String(process.pid)); } catch { markProof('cancelled'); process.exit(1); }
-      if (!proofOk()) { markProof('cancelled'); process.exit(1); }
+      try { writeAtomic(sidecar, String(process.pid)); } catch { markProof('cancelled'); releaseLaunch(); process.exit(1); }
+      if (!proofOk()) { markProof('cancelled'); releaseLaunch(); process.exit(1); }
       let child;
       // Drain git output: stdio ignore prevents a verbose pre-push
       // hook or remote progress from blocking on a full pipe buffer.
-      try { child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'ignore', 'ignore'] }); } catch { markProof('cancelled'); process.exit(1); }
-      if (child.pid !== undefined) { try { writeAtomic(sidecar, String(child.pid)); } catch {} }
-      child.on('exit', (code) => { try { writeAtomic(sidecar + '.status', String(code ?? -1)); } catch {} markProof(code === 0 ? 'finished' : 'cancelled'); process.exit(code ?? 1); });
-      child.on('error', () => { try { writeAtomic(sidecar + '.status', '-2'); } catch {} markProof('cancelled'); process.exit(1); });
+      try { child = spawn('git', gitArgs, { cwd, stdio: ['ignore', 'ignore', 'ignore'] }); } catch { markProof('cancelled'); releaseLaunch(); process.exit(1); }
+      let handoffFailed = false;
+      if (child.pid !== undefined) {
+        try {
+          writeAtomic(sidecar, String(child.pid));
+          releaseLaunch();
+        } catch {
+          // Git pid not durably recorded: kill git and wait for its
+          // termination before releasing the launch lock, so no
+          // unaccounted publisher survives the helper.
+          handoffFailed = true;
+          child.kill('SIGKILL');
+        }
+      } else {
+        releaseLaunch();
+      }
+      if (handoffFailed) {
+        child.once('exit', () => { try { writeAtomic(sidecar + '.status', '-3'); } catch {} markProof('cancelled'); releaseLaunch(); process.exit(1); });
+      } else {
+        child.on('exit', (code) => { try { writeAtomic(sidecar + '.status', String(code ?? -1)); } catch {} markProof(code === 0 ? 'finished' : 'cancelled'); process.exit(code ?? 1); });
+      }
+      child.on('error', () => { try { writeAtomic(sidecar + '.status', '-2'); } catch {} markProof('cancelled'); releaseLaunch(); process.exit(1); });
     `;
     try {
       execFileSync(process.execPath, ['-e', helper, cwd, sidecar, proofPath, proofNonce, ...args], {

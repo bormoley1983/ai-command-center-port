@@ -16,16 +16,19 @@ export class StoreLockedError extends Error {
     super(message);
   }
 }
-function readLockRecord(lock: string): LockRecord | null {
+type LockObservation =
+  { kind: 'absent' } | { kind: 'corrupt' } | { kind: 'record'; record: LockRecord };
+function readLockRecord(lock: string): LockObservation {
   let raw: string;
   try {
     raw = readFileSync(lock, 'utf8');
   } catch (e) {
-    // Absence is the only "no record" signal. Any other I/O error
-    // (EIO, EACCES, ...) must propagate: treating it as null would
-    // make a live lock look stale and let a contender remove it.
+    // Absence must be retried from scratch, never auto-eligible: the
+    // next raw record may belong to a live successor. Any other I/O
+    // error (EIO, EACCES, ...) propagates: treating it as absent
+    // would make a live lock look stale.
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-      return null;
+      return { kind: 'absent' };
     }
     throw e;
   }
@@ -33,9 +36,9 @@ function readLockRecord(lock: string): LockRecord | null {
     // Records are published atomically (temp file + linkSync), so a
     // visible lock always contains a complete record. An unparseable
     // record is corrupt/abandoned and reclaimable.
-    return JSON.parse(raw) as LockRecord;
+    return { kind: 'record', record: JSON.parse(raw) as LockRecord };
   } catch {
-    return null;
+    return { kind: 'corrupt' };
   }
 }
 interface ClaimRecord {
@@ -170,25 +173,44 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
       // record changed) retries against the new owner instead of
       // deleting a replacement lock.
       const observed = readLockRecord(lock);
+      if (observed.kind === 'absent') {
+        // The lock vanished between publish and observation; retry
+        // from scratch so a live successor's record is re-observed.
+        continue;
+      }
       // Unparseable record: publication is atomic, so this is an
       // abandoned/corrupt lock, reclaimable as stale.
       const stale =
-        observed === null || typeof observed.pid !== 'number' || !pidAlive(observed.pid);
+        observed.kind === 'corrupt' ||
+        typeof observed.record.pid !== 'number' ||
+        !pidAlive(observed.record.pid);
       if (!stale) {
         throw new StoreLockedError(lockedMessage);
       }
-      // Recovery claim: a unique file per contender (never a shared
-      // path a suspended contender could detach from a successor).
-      // The claim records intent only; the reclaim itself detaches
-      // the lock to a unique quarantine and verifies the detached
-      // record, so at most one contender can detach a given lock and
-      // a paused contender only ever touches its own quarantine.
-      // Per-attempt claim: a failed detach must not leave a claim
-      // that blocks this same call's retry on its own token.
-      const claim = `${lock}.claim-${process.pid}-${token}-${attempt}`;
+      // Serialize reclamation with acquisition: one shared claim file,
+      // won by exclusive-create. Only the claim holder may detach the
+      // stale lock, so a contender paused before its rename cannot
+      // detach a successor's live lock. A stale claim (dead owner pid)
+      // is detached through the same quarantine path and retried; a
+      // live claim retries the whole attempt.
+      const claim = `${lock}.claim`;
       if (
         !publishExclusive(claim, JSON.stringify({ pid: process.pid, token, at: Date.now() }), token)
       ) {
+        const holder = readClaimRecord(claim);
+        // A live holder always published a complete record atomically,
+        // so a missing/unparseable claim is abandoned and reclaimable.
+        if (!holder || typeof holder.pid !== 'number' || !pidAlive(holder.pid)) {
+          try {
+            const raw = readFileSync(claim, 'utf8');
+            const q = detachAndVerify(claim, raw);
+            if (q) {
+              rmSync(q, { force: true });
+            }
+          } catch {
+            /* claim vanished or changed; retry the attempt */
+          }
+        }
         continue;
       }
       try {
@@ -196,24 +218,22 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
         if (readClaimRecord(claim)?.token !== token) {
           continue;
         }
-        // Detach the observed lock only if it is still the record we
-        // observed (or, when the observed record was absent/corrupt,
-        // the raw snapshot itself); detachAndVerify restores a
-        // mismatched detach.
+        // Detach only if the on-disk record is still the one observed;
+        // detachAndVerify restores a mismatched detach.
         let observedRaw: string;
         try {
           observedRaw = readFileSync(lock, 'utf8');
         } catch {
-          // Another contender detached the lock first; retry below.
+          // Another writer detached the lock first; retry below.
           continue;
         }
-        let stillObserved = observed === null;
-        if (!stillObserved) {
-          try {
-            stillObserved = JSON.stringify(JSON.parse(observedRaw)) === JSON.stringify(observed);
-          } catch {
-            stillObserved = false;
-          }
+        let stillObserved: boolean;
+        try {
+          stillObserved =
+            observed.kind === 'corrupt' ||
+            JSON.stringify(JSON.parse(observedRaw)) === JSON.stringify(observed.record);
+        } catch {
+          stillObserved = false;
         }
         // Delete only our own detached quarantine, never the
         // canonical path: a successor may already have acquired it.
@@ -222,13 +242,14 @@ export function withStoreLock<T>(path: string, fn: () => T, lockedMessage?: stri
           rmSync(quarantine, { force: true });
         }
       } finally {
-        // Mark the claim done; unique claim files are never removed
-        // by anyone else, so a suspended contender cannot detach a
-        // successor's claim.
+        // Release our claim only if it is still ours, so the next
+        // attempt (ours or another contender's) can claim again.
         try {
-          publishExclusive(`${claim}.done`, JSON.stringify({ token }), token);
+          if (readClaimRecord(claim)?.token === token) {
+            unlinkSync(claim);
+          }
         } catch {
-          /* best effort */
+          /* claim already gone */
         }
       }
       continue;
