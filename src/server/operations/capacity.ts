@@ -78,9 +78,48 @@ const monoStart = performance.now();
 export function productionElapsedMs(): number {
   return monoEpoch + (performance.now() - monoStart);
 }
-const sharedClockState = new WeakMap<object, { perf: number; elapsed: number }>();
+const sharedClockState = new WeakMap<
+  object,
+  { perf: number; elapsed: number; comparable: number; holdSincePerf: number | null }
+>();
 const clockVerified = new WeakMap<object, Set<string>>();
-/** Advance the DB-backed shared elapsed clock by this process's monotonic delta. Comparable across schedulers on the host. */
+
+/** Record an ambiguous delta against the claims actually open across it. */
+function snapshotGapClaims(app: AppDatabase, gapMs: number, comparable: number): void {
+  const rows = app
+    .statement<{
+      invocation_id: string;
+      project_key: string | null;
+      task_key: string | null;
+      plan_key: string | null;
+      parent_key: string | null;
+    }>(
+      "SELECT invocation_id, project_key, task_key, plan_key, parent_key FROM capacity_intervals WHERE state = 'active'",
+    )
+    .all();
+  for (const r of rows) {
+    const scope = r.project_key
+      ? { scope_type: 'project', scope_key: r.project_key }
+      : r.task_key
+        ? { scope_type: 'task', scope_key: r.task_key }
+        : r.plan_key
+          ? { scope_type: 'plan', scope_key: r.plan_key }
+          : r.parent_key
+            ? { scope_type: 'parent', scope_key: r.parent_key }
+            : null;
+    if (scope) {
+      app
+        .statement(
+          'INSERT OR IGNORE INTO capacity_unverified_gap_claims (invocation_id, gap_ms, detected_wall_ms, scope_type, scope_key) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(r.invocation_id, gapMs, comparable, scope.scope_type, scope.scope_key);
+    }
+  }
+}
+
+/** Advance the DB-backed shared elapsed clock by this process's monotonic delta. Comparable across schedulers on the host.
+ * Wall-epoch deltas from a fresh handle are never adopted as elapsed work: small jitter (<=1s) is adopted, larger deltas
+ * are held durably and attributed only to claims open across the boundary (see snapshotGapClaims). */
 export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps): number {
   if (deps.elapsedMs) {
     return deps.elapsedMs();
@@ -88,6 +127,12 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
   const perf = performance.now();
   const comparable = productionElapsedMs();
   let advanced = 0;
+  let nextState: {
+    perf: number;
+    elapsed: number;
+    comparable: number;
+    holdSincePerf: number | null;
+  } = { perf, elapsed: 0, comparable, holdSincePerf: null };
   withWriteTransaction(app, () => {
     const row = app
       .statement<{
@@ -100,84 +145,140 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
       )
       .get();
     const stored = row?.elapsed_ms ?? 0;
+    let prev = sharedClockState.get(app);
+    // Rollback guard: if the persisted row no longer matches the cached sample
+    // (outer transaction rolled back), discard the cache and re-derive.
+    if (prev && row && row.elapsed_ms < prev.elapsed) {
+      prev = undefined;
+    }
     const existingGap = row?.unverified_gap_ms ?? 0;
-    const prev = sharedClockState.get(app);
-    // Persist only the wall-epoch comparable stamp (never a bare performance.now()
-    // epoch, which differs per process). Trust it only if epoch-like (>= 1e11);
-    // a legacy small perf stamp is treated as unstamped and re-anchored at stored.
-    // A fresh handle with a comparable delta above 5s is ambiguous: the host
-    // clock may have jumped between process starts, and uptime ordering cannot
-    // distinguish a jump from real idle time. Adopt at most 5s of unverified
-    // delta (bounded in both directions), re-stamp, and let this process
-    // advance thereafter only by its own monotonic delta.
-    let gap = existingGap;
     if (existingGap > 0) {
-      // A pending hold is durable: no handle adopts or erases it. Only an
-      // owner write (reconcileUnverifiedGapInner) may adopt it.
-      advanced = stored;
+      // Hold active. A sample that predates the hold has monotonic continuity
+      // across the boundary: advance by its own delta only. Otherwise keep
+      // the baseline and the hold untouched.
+      if (prev && row && prev.comparable < row.perf_ms) {
+        advanced = prev.elapsed + Math.max(0, perf - prev.perf);
+        nextState = { perf, elapsed: advanced, comparable, holdSincePerf: null };
+        app
+          .statement(
+            'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+          )
+          .run(advanced, perf, comparable, 0);
+      } else if (prev) {
+        advanced = prev.elapsed;
+        nextState = prev;
+      } else {
+        advanced = stored;
+        nextState = { perf, elapsed: stored, comparable, holdSincePerf: perf };
+      }
     } else if (prev) {
       advanced = Math.max(stored, prev.elapsed + (perf - prev.perf));
+      nextState = { perf, elapsed: advanced, comparable, holdSincePerf: null };
+      app
+        .statement(
+          'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+        )
+        .run(advanced, perf, comparable, 0);
     } else if (row && row.perf_ms >= 1e11) {
       const delta = Math.max(0, comparable - row.perf_ms);
-      if (delta <= 5_000) {
+      if (delta <= 1_000) {
         advanced = stored + delta;
+        nextState = { perf, elapsed: advanced, comparable, holdSincePerf: null };
+        app
+          .statement(
+            'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+          )
+          .run(advanced, perf, comparable, 0);
       } else {
         // Ambiguous fresh-handle delta: hold it durably instead of adopting.
-        // Reads keep seeing `stored`; an owner pause/close/checkpoint
-        // reconciles the full gap (see reconcileUnverifiedGap).
         advanced = stored;
-        gap = delta;
+        nextState = { perf, elapsed: stored, comparable, holdSincePerf: perf };
+        app
+          .statement(
+            'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+          )
+          .run(advanced, perf, comparable, delta);
+        snapshotGapClaims(app, delta, comparable);
       }
     } else {
       advanced = stored;
+      nextState = { perf, elapsed: stored, comparable, holdSincePerf: null };
+      app
+        .statement(
+          'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+        )
+        .run(advanced, perf, comparable, 0);
     }
-    app
-      .statement(
-        'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
-      )
-      .run(advanced, perf, comparable, gap);
   });
-  sharedClockState.set(app, { perf, elapsed: advanced });
+  sharedClockState.set(app, nextState);
   return advanced;
 }
-/** Owner writes only: adopt a held fresh-handle gap plus this process's monotonic delta since adoption, then clear the hold.
- * Must be called inside the owner's transition transaction, after the
- * interval has been loaded and its state validated, and after resolveMono
- * has primed this process's monotonic sample. */
-function reconcileUnverifiedGapInner(app: AppDatabase): number {
+
+/** Owner writes only: if this claim has a snapshotted gap and this process's
+ * monotonic sample predates the hold, adopt monotonic elapsed (never the wall
+ * delta) and clear the hold for this claim. Without monotonic evidence the
+ * hold persists and no elapsed is charged. Called inside the owner's
+ * transition transaction, after the interval has been loaded and its state
+ * validated, and after resolveMono has primed this process's sample. */
+function reconcileUnverifiedGapInner(app: AppDatabase, invocationId?: string): number {
   const perf = performance.now();
   let reconciled = 0;
   {
     const row = app
-      .statement<{ elapsed_ms: number; unverified_gap_ms: number }>(
-        'SELECT elapsed_ms, unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+      .statement<{ elapsed_ms: number; perf_ms: number; unverified_gap_ms: number }>(
+        'SELECT elapsed_ms, perf_ms, unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
       )
       .get();
     const prev = sharedClockState.get(app);
     const gap = row?.unverified_gap_ms ?? 0;
     const base = row?.elapsed_ms ?? 0;
-    if (gap > 0 && prev) {
-      reconciled = base + gap + Math.max(0, perf - prev.perf);
+    reconciled = base;
+    if (gap > 0 && prev && row && prev.comparable < row.perf_ms) {
+      reconciled = prev.elapsed + Math.max(0, perf - prev.perf);
       app
         .statement(
           'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, unverified_gap_ms = 0 WHERE id = 1',
         )
         .run(reconciled);
-      sharedClockState.set(app, { perf, elapsed: reconciled });
-    } else if (gap > 0) {
-      // Fresh handle with no prior sample: keep the hold; resolveMono will
-      // prime prev from the persisted stamp and a later owner write reconciles.
-      reconciled = base;
-    } else {
-      reconciled = base;
+      sharedClockState.set(app, {
+        perf,
+        elapsed: reconciled,
+        comparable: productionElapsedMs(),
+        holdSincePerf: null,
+      });
+    }
+    if (gap === 0 && invocationId) {
+      // The hold was already adopted by the monotonic-evidence advance;
+      // mark this claim's snapshot resolved.
+      app
+        .statement(
+          'UPDATE capacity_unverified_gap_claims SET resolved_at_ms = ? WHERE invocation_id = ? AND resolved_at_ms IS NULL',
+        )
+        .run(perf, invocationId);
     }
   }
   return reconciled;
 }
 /** Standalone reconcile for tests/tools; production owner writes use the inner form inside their transition transaction. */
-export function reconcileUnverifiedGap(app: AppDatabase): number {
-  return withWriteTransaction(app, () => reconcileUnverifiedGapInner(app));
+export function reconcileUnverifiedGap(app: AppDatabase, invocationId?: string): number {
+  return withWriteTransaction(app, () => reconcileUnverifiedGapInner(app, invocationId));
 }
+/** Scopes with an unresolved unverified-gap hold: budget release is blocked until monotonic evidence reconciles them. */
+function unresolvedGapScopes(app: AppDatabase): Set<string> {
+  try {
+    return new Set(
+      app
+        .statement<{ scope_type: string; scope_key: string }>(
+          'SELECT scope_type, scope_key FROM capacity_unverified_gap_claims WHERE resolved_at_ms IS NULL',
+        )
+        .all()
+        .map((r) => `${r.scope_type}:${r.scope_key}`),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
 function hasOpenClaims(
   app: AppDatabase,
   runtimePolicies: { type: ScopeType; key: string }[],
@@ -873,6 +974,13 @@ export function admitCapacity(
         : { admitted: false, reason: 'paused' };
       return { ...reason, pauseId: pp.id };
     }
+    if (!deps.elapsedMs) {
+      const held = unresolvedGapScopes(app);
+      const blocked = policiesFor(app, input).some((pol) => held.has(`${pol.type}:${pol.key}`));
+      if (blocked) {
+        return { admitted: false, reason: 'paused' };
+      }
+    }
     const runtimePolicies = policiesFor(app, input).filter((pol) => pol.runtimeMs !== null);
     if (!deps.elapsedMs && runtimePolicies.length > 0) {
       const verified = clockVerified.get(app) ?? new Set<string>();
@@ -984,7 +1092,7 @@ export function pauseCapacityInterval(
     const effective = floorMs(ms, row.checkpoint_at_ms);
     let mono = resolveMono(app, deps);
     if (!deps.elapsedMs) {
-      reconcileUnverifiedGapInner(app);
+      reconcileUnverifiedGapInner(app, invocationId);
       mono = advanceSharedElapsedClock(app, deps);
     }
     const elapsed = elapsedTotal(app, invocationId, mono);
@@ -1059,6 +1167,12 @@ export function resumeCapacityInterval(
         clockVerified.set(app, verified);
       }
     }
+    if (!deps.elapsedMs) {
+      const held = unresolvedGapScopes(app);
+      if (policiesFor(app, scopes).some((pol) => held.has(`${pol.type}:${pol.key}`))) {
+        return { resumed: false, reason: 'paused' };
+      }
+    }
     const denial = checkAllScopes(app, scopes, ms, elapsedResolver(app, deps));
     if (denial) {
       return { resumed: false, reason: denial.reason, pauseId: denial.pauseId };
@@ -1097,7 +1211,7 @@ export function checkpointCapacityInterval(
     }
     let mono = resolveMono(app, deps);
     if (!deps.elapsedMs) {
-      reconcileUnverifiedGapInner(app);
+      reconcileUnverifiedGapInner(app, invocationId);
       mono = advanceSharedElapsedClock(app, deps);
     }
     const effective =
@@ -1185,7 +1299,7 @@ export function closeCapacityInterval(
     }
     let mono = resolveMono(app, deps);
     if (row.state === 'active' && !deps.elapsedMs) {
-      reconcileUnverifiedGapInner(app);
+      reconcileUnverifiedGapInner(app, invocationId);
       mono = advanceSharedElapsedClock(app, deps);
     }
     const elapsed =

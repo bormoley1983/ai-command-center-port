@@ -172,3 +172,13 @@ export const capacityClockUnverifiedGapMigration: Migration = {
     `UPDATE app_meta SET value = '96' WHERE key = 'schema_version'`,
   ],
 };
+
+/** Per-claim attribution of ambiguous fresh-handle deltas: only claims open across the boundary may ever be charged, and only after monotonic evidence. Additive only. */
+export const capacityUnverifiedGapClaimsMigration: Migration = {
+  version: 97,
+  name: 'capacity_unverified_gap_claims_s5',
+  sql: [
+    `CREATE TABLE IF NOT EXISTS capacity_unverified_gap_claims (invocation_id TEXT PRIMARY KEY, gap_ms INTEGER NOT NULL, detected_wall_ms INTEGER NOT NULL, scope_type TEXT NOT NULL, scope_key TEXT NOT NULL, resolved_at_ms INTEGER)`,
+    `UPDATE app_meta SET value = '97' WHERE key = 'schema_version'`,
+  ],
+};

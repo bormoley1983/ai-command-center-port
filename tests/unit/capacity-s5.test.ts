@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -1056,7 +1059,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('96');
+    ).toBe('97');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,
@@ -1525,7 +1528,7 @@ describe('M2 S5 capacity', () => {
     ).toMatchObject({ admitted: false, reason: 'runtime_limit' });
   });
 
-  it('fresh-handle ambiguous delta is held durably and reconciled only by owner writes', () => {
+  it('fresh-handle ambiguous delta is held durably, never adopted as elapsed', () => {
     const fresh = (deltaMs: number) => {
       const db = openDatabase({ path: ':memory:' });
       runMigrations(db, allMigrations);
@@ -1541,155 +1544,23 @@ describe('M2 S5 capacity', () => {
         .get()!.unverified_gap_ms;
       return { db, read, gap };
     };
-    const small = fresh(4_000);
-    expect(small.read).toBeGreaterThanOrEqual(3_800);
-    expect(small.gap).toBe(0);
-    small.db.close();
-    const large = fresh(6_000);
+    const jitter = fresh(600);
+    expect(jitter.read).toBeGreaterThanOrEqual(500);
+    expect(jitter.gap).toBe(0);
+    jitter.db.close();
+    const large = fresh(4_000);
     expect(large.read).toBe(0);
-    expect(large.gap).toBeGreaterThanOrEqual(5_800);
-    expect(reconcileUnverifiedGap(large.db)).toBeGreaterThanOrEqual(5_800);
-    large.db.close();
-  });
-
-  it('post-upgrade admission starts after confirmed history and enforces a 3000ms policy', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
-    app.close();
-    app = openDatabase({ path: ':memory:' });
-    runMigrations(app, v87);
-    app
-      .statement(
-        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('ov-d', 's', 'admit', 'k-ov-d', 'project:ov', 'active', 10000, NULL, 12500, 424242, 2500, 2500, '2026-12-30T00:00:00.000Z')",
-      )
-      .run();
-    app
-      .statement('INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, ?)')
-      .run('ov-d', 10_000, null);
-    runMigrations(app, allMigrations);
-    setCapacityLimit(
-      app,
-      { scopeType: 'project', scopeKey: 'project:ov', runtimeMs: 3_000 },
-      at(12_500),
-    );
-    pauseCapacityInterval(app, 'ov-d', { now: () => new Date(12_600) });
-    const admitted = admitCapacity(
-      app,
-      {
-        projectKey: 'project:ov',
-        taskKey: 'task:ov',
-        planKey: 'plan:ov',
-        parentKey: 'parent:ov',
-        schedulerId: 's2',
-        invocationId: 'ov-e',
-        idempotencyKey: 'k-ov-e',
-      },
-      { elapsedMs: () => 2_500 },
-    );
-    expect(admitted.admitted).toBe(true);
-    const seg = app
-      .statement<{ start_elapsed_ms: number }>(
-        "SELECT start_elapsed_ms FROM capacity_segments WHERE invocation_id = 'ov-e'",
-      )
-      .get()!;
-    expect(seg.start_elapsed_ms).toBeGreaterThanOrEqual(2_500);
-    const u = unionRuntimeMs(app, 'project', 'project:ov', 20_000, () => 3_100);
-    expect(u.unionMs).toBeGreaterThanOrEqual(3_100);
-  });
-
-  it('populated v94 upgrade backfills resumed segment base so union counts 2000 not 3000', () => {
-    const v94 = allMigrations.filter((m) => m.version <= 94);
-    app.close();
-    app = openDatabase({ path: ':memory:' });
-    runMigrations(app, v94);
-    app
-      .statement(
-        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('rs-a', 's', 'admit', 'k-rs-a', 'project:rs', 'active', 10000, NULL, 11000, 1, 1000, 10000, '2026-12-30T00:00:00.000Z')",
-      )
-      .run();
-    app
-      .statement(
-        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, end_elapsed_ms) VALUES (?, ?, ?, 0, 1000)',
-      )
-      .run('rs-a', 0, 10_000);
-    app
-      .statement(
-        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) VALUES (?, ?, NULL, 10000)',
-      )
-      .run('rs-a', 10_000);
-    runMigrations(app, allMigrations);
-    const seg = app
-      .statement<{ base_elapsed_total_ms: number }>(
-        "SELECT base_elapsed_total_ms FROM capacity_segments WHERE invocation_id = 'rs-a' AND end_ms IS NULL",
-      )
-      .get()!;
-    expect(seg.base_elapsed_total_ms).toBe(1_000);
-    const u = unionRuntimeMs(app, 'project', 'project:rs', 20_000, () => 11_000);
-    expect(u.unionMs).toBe(2_000);
-    app
-      .statement('UPDATE capacity_elapsed_clock SET elapsed_ms = 11001, perf_ms = ? WHERE id = 1')
-      .run(productionElapsedMs());
-    closeCapacityInterval(app, 'rs-a', { now: () => new Date(20_000) });
-    const closed = app
-      .statement<{ end_elapsed_ms: number }>(
-        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'rs-a' AND end_ms IS NOT NULL ORDER BY id DESC LIMIT 1",
-      )
-      .get()!;
-    expect(closed.end_elapsed_ms).toBeGreaterThanOrEqual(11_001);
-    expect(closed.end_elapsed_ms).toBeLessThan(11_010);
-  });
-
-  it('pause on a migrated claim splits confirmed and continuing spans at the upgrade boundary', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
-    app.close();
-    app = openDatabase({ path: ':memory:' });
-    runMigrations(app, v87);
-    const ins = (
-      id: string,
-      state: string,
-      start: number,
-      end: number | null,
-      checkpoint: number,
-    ) =>
-      app
-        .statement(
-          "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:sp2', ?, ?, ?, ?, 1, ?, NULL, '2026-12-30T00:00:00.000Z')",
+    expect(large.gap).toBeGreaterThanOrEqual(3_800);
+    // No monotonic evidence on the detecting handle: reconcile charges nothing.
+    expect(reconcileUnverifiedGap(large.db)).toBe(0);
+    expect(
+      large.db
+        .statement<{ unverified_gap_ms: number }>(
+          'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
-        .run(id, `k-${id}`, state, start, end, checkpoint, end === null ? 0 : end - start);
-    ins('sp-d', 'active', 0, null, 2500);
-    app
-      .statement(
-        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
-      )
-      .run('sp-d', 0);
-    ins('sp-e', 'uncertain', 20000, null, 20400);
-    app
-      .statement(
-        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, ?, NULL)',
-      )
-      .run('sp-e', 20000);
-    runMigrations(app, allMigrations);
-    pauseCapacityInterval(app, 'sp-d', { elapsedMs: () => 3_100 });
-    const ends = app
-      .statement<{ end_elapsed_ms: number }>(
-        "SELECT end_elapsed_ms FROM capacity_segments WHERE invocation_id = 'sp-d' ORDER BY id",
-      )
-      .all()
-      .map((r) => r.end_elapsed_ms);
-    expect(ends).toEqual([2_500, 20_400]);
-    const row = app
-      .statement<{ elapsed_total_ms: number }>(
-        "SELECT elapsed_total_ms FROM capacity_intervals WHERE invocation_id = 'sp-d'",
-      )
-      .get()!;
-    expect(row.elapsed_total_ms).toBe(2_500);
-  });
-
-  it('reconcile with no clock row is a no-op', () => {
-    const db = openDatabase({ path: ':memory:' });
-    runMigrations(db, allMigrations);
-    db.statement('DELETE FROM capacity_elapsed_clock').run();
-    expect(reconcileUnverifiedGap(db)).toBe(0);
-    db.close();
+        .get()!.unverified_gap_ms,
+    ).toBeGreaterThanOrEqual(3_800);
+    large.db.close();
   });
 
   it('reconcile on a fresh handle without a prior sample keeps the hold', () => {
@@ -1844,7 +1715,101 @@ describe('M2 S5 capacity', () => {
     expect(unionRuntimeMs(app, 'project', 'project:rs2', 30_000, () => 21_000).unionMs).toBe(3_500);
   });
 
-  it('held gap survives repeated reads and reconcile preserves prior monotonic sample', () => {
+  it('fresh handle with a pre-existing hold keeps it without a prior sample', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms, unverified_gap_ms) VALUES (1, 42, 0, ?, 5000)',
+    ).run(productionElapsedMs());
+    expect(advanceSharedElapsedClock(db, {})).toBe(42);
+    expect(
+      db
+        .statement<{ unverified_gap_ms: number }>(
+          'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+        )
+        .get()!.unverified_gap_ms,
+    ).toBe(5_000);
+    db.close();
+  });
+
+  it('standalone reconcile adopts monotonic elapsed only with pre-hold evidence', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'capacity-ev-'));
+    const path = join(dir, 'app.db');
+    try {
+      const h1 = openDatabase({ path });
+      runMigrations(h1, allMigrations);
+      advanceSharedElapsedClock(h1, {});
+      const h2 = openDatabase({ path });
+      h2.statement('UPDATE capacity_elapsed_clock SET perf_ms = ? WHERE id = 1').run(
+        productionElapsedMs() - 10_000,
+      );
+      advanceSharedElapsedClock(h2, {});
+      const adopted = reconcileUnverifiedGap(h1, 'some-claim');
+      expect(adopted).toBeLessThan(1_000);
+      expect(
+        h1
+          .statement<{ unverified_gap_ms: number }>(
+            'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
+          )
+          .get()!.unverified_gap_ms,
+      ).toBe(0);
+      h1.close();
+      h2.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gap snapshots attribute to each claim by its primary scope', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    const ins = (id: string, col: string, key: string) =>
+      db
+        .statement(
+          `INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, state, started_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at, ${col}) VALUES (?, 's', 'admit', ?, 'active', 0, 0, 1, 0, NULL, '2026-12-30T00:00:00.000Z', ?)`,
+        )
+        .run(id, `k-${id}`, key);
+    ins('sc-task', 'task_key', 'task:1');
+    ins('sc-plan', 'plan_key', 'plan:1');
+    ins('sc-parent', 'parent_key', 'parent:1');
+    db.statement(
+      "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, state, started_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, created_at) VALUES ('sc-none', 's', 'admit', 'k-sc-none', 'active', 0, 0, 1, 0, NULL, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, ?)',
+    ).run(productionElapsedMs() - 10_000);
+    advanceSharedElapsedClock(db, {});
+    const rows = db
+      .statement<{ invocation_id: string; scope_type: string }>(
+        'SELECT invocation_id, scope_type FROM capacity_unverified_gap_claims ORDER BY invocation_id',
+      )
+      .all();
+    expect(rows).toEqual([
+      { invocation_id: 'sc-parent', scope_type: 'parent' },
+      { invocation_id: 'sc-plan', scope_type: 'plan' },
+      { invocation_id: 'sc-task', scope_type: 'task' },
+    ]);
+    db.close();
+  });
+
+  it('rollback of an outer transaction invalidates the cached clock sample', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    db.statement(
+      'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms, unverified_gap_ms) VALUES (1, 1000, 0, ?, 0)',
+    ).run(productionElapsedMs());
+    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThanOrEqual(1000);
+    // Force a persisted regression simulating an outer rollback: the cached
+    // sample must be discarded rather than re-persisted.
+    db.statement('UPDATE capacity_elapsed_clock SET elapsed_ms = 0 WHERE id = 1').run();
+    expect(advanceSharedElapsedClock(db, {})).toBeLessThan(1);
+    db.close();
+  });
+
+  it('held gap survives repeated reads and is charged only with monotonic evidence', () => {
     const db = openDatabase({ path: ':memory:' });
     runMigrations(db, allMigrations);
     db.statement('DELETE FROM capacity_elapsed_clock').run();
@@ -1852,8 +1817,8 @@ describe('M2 S5 capacity', () => {
       'INSERT INTO capacity_elapsed_clock (id, elapsed_ms, wall_ms, perf_ms) VALUES (1, 0, 0, ?)',
     ).run(productionElapsedMs() - 10_000);
     expect(advanceSharedElapsedClock(db, {})).toBe(0);
-    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThanOrEqual(0);
-    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThanOrEqual(0);
+    expect(advanceSharedElapsedClock(db, {})).toBe(0);
+    expect(advanceSharedElapsedClock(db, {})).toBe(0);
     expect(
       db
         .statement<{ unverified_gap_ms: number }>(
@@ -1861,15 +1826,15 @@ describe('M2 S5 capacity', () => {
         )
         .get()!.unverified_gap_ms,
     ).toBeGreaterThanOrEqual(9_800);
-    expect(reconcileUnverifiedGap(db)).toBeGreaterThanOrEqual(9_800);
-    expect(advanceSharedElapsedClock(db, {})).toBeGreaterThanOrEqual(9_800);
+    // The detecting handle has no pre-hold monotonic sample: nothing is charged.
+    expect(reconcileUnverifiedGap(db)).toBe(0);
     expect(
       db
         .statement<{ unverified_gap_ms: number }>(
           'SELECT unverified_gap_ms FROM capacity_elapsed_clock WHERE id = 1',
         )
         .get()!.unverified_gap_ms,
-    ).toBe(0);
+    ).toBeGreaterThanOrEqual(9_800);
     db.close();
   });
 

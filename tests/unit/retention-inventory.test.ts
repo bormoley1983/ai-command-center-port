@@ -33,6 +33,7 @@ const EXPECTED_TABLES = [
   'capacity_platform_evidence',
   'capacity_policies',
   'capacity_segments',
+  'capacity_unverified_gap_claims',
   'capacity_waits',
   'attempts',
   'cards',
@@ -142,7 +143,7 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 91 inventoried tables — no more, no less', () => {
+  it('creates exactly the 92 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
@@ -150,7 +151,7 @@ describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => 
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('96');
+    expect(meta.value).toBe('97');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {
