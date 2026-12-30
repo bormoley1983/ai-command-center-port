@@ -337,21 +337,36 @@ describe('P05 enablement gate', () => {
       moveFile() {},
     };
     const ws = mkdtempSync(join(tmpdir(), 'p05-hook-'));
+    // This test only asserts the beforeMutation check; inject the
+    // restart stub (as the restartRunner test does) instead of
+    // running the full SQLite restart proof twice, which pushed
+    // the test past the 5s timeout under full-suite load.
+    const restartRunner = () => ({
+      classification: 'confirmed-postimage' as const,
+      preimageClassification: 'confirmed-preimage' as const,
+      divergentClassification: 'uncertain' as const,
+      deleteTombstone: 'confirmed-postimage' as const,
+      deleteTombstoneEvidence: 'stub',
+      noOpClassification: 'confirmed-preimage' as const,
+      omittedPathClassification: 'uncertain' as const,
+      tombstoneRecreation: 'uncertain' as const,
+      tombstoneRecreationBlocked: true,
+    });
     try {
       expect(
         Object.fromEntries(
-          collectPlatformProof(ws, noHook, { probe: injectedAvailableProbe }).checks.map((c) => [
-            c.id,
-            c.passed,
-          ]),
+          collectPlatformProof(ws, noHook, {
+            probe: injectedAvailableProbe,
+            restartRunner,
+          }).checks.map((c) => [c.id, c.passed]),
         )['before-mutation-failure-preserves-preimage'],
       ).toBe(false);
       expect(
         Object.fromEntries(
-          collectPlatformProof(ws, swallows, { probe: injectedAvailableProbe }).checks.map((c) => [
-            c.id,
-            c.passed,
-          ]),
+          collectPlatformProof(ws, swallows, {
+            probe: injectedAvailableProbe,
+            restartRunner,
+          }).checks.map((c) => [c.id, c.passed]),
         )['before-mutation-failure-preserves-preimage'],
       ).toBe(false);
     } finally {
