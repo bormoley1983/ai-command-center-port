@@ -198,9 +198,11 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
             'UPDATE capacity_elapsed_clock SET elapsed_ms = ?, wall_ms = ?, perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
           )
           .run(advanced, perf, comparable, 0);
-      } else if (prev) {
+      } else if (prev && row) {
+        // Taint the sample: reads taken during a hold are not pre-hold
+        // evidence, even if this process's epoch is behind the detector's.
         advanced = prev.elapsed;
-        nextState = prev;
+        nextState = { ...prev, comparable: row.perf_ms, persistedPerf: row.perf_ms };
       } else {
         advanced = stored;
         nextState = {
@@ -318,7 +320,7 @@ function reconcileUnverifiedGapInner(app: AppDatabase, invocationId?: string): n
         gap: 0,
       });
     }
-    if (gap === 0 && invocationId) {
+    if ((gap === 0 || (gap > 0 && prev && row && prev.comparable < row.perf_ms)) && invocationId) {
       // The hold was already adopted by the monotonic-evidence advance;
       // mark this claim's snapshot resolved.
       app
@@ -1045,7 +1047,8 @@ export function admitCapacity(
         : { admitted: false, reason: 'paused' };
       return { ...reason, pauseId: pp.id };
     }
-    if (!deps.elapsedMs && hasUnresolvedGap(app)) {
+    const mono = !deps.elapsedMs ? resolveMono(app, deps) : undefined;
+    if (mono !== undefined && hasUnresolvedGap(app)) {
       return { admitted: false, reason: 'paused' };
     }
     const runtimePolicies = policiesFor(app, input).filter((pol) => pol.runtimeMs !== null);
@@ -1090,7 +1093,7 @@ export function admitCapacity(
           ms,
           deps.pid ?? process.pid,
           JSON.stringify(input.requiredCapabilities ?? []),
-          advanceSharedElapsedClock(app, deps),
+          mono ?? advanceSharedElapsedClock(app, deps),
           iso(ms),
         ).lastInsertRowid,
     );
@@ -1098,7 +1101,7 @@ export function admitCapacity(
       .statement(
         'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms) VALUES (?, ?, NULL, ?)',
       )
-      .run(input.invocationId, ms, advanceSharedElapsedClock(app, deps));
+      .run(input.invocationId, ms, mono ?? advanceSharedElapsedClock(app, deps));
     return { admitted: true, intervalId: id, invocationId: input.invocationId };
   });
 }
@@ -1359,12 +1362,62 @@ export function closeCapacityInterval(
       return;
     }
     if (row.state === 'uncertain') {
-      throw new CapacityError(`interval '${invocationId}' is uncertain and cannot be closed`);
+      // Recoverable ambiguous finalization: settle only once monotonic
+      // evidence has resolved this claim's gap snapshots.
+      if (!deps.elapsedMs) {
+        reconcileUnverifiedGapInner(app, invocationId);
+        if (
+          app
+            .statement<{ n: number }>(
+              'SELECT COUNT(*) AS n FROM capacity_unverified_gap_claims WHERE invocation_id = ? AND resolved_at_ms IS NULL',
+            )
+            .get(invocationId)!.n > 0
+        ) {
+          throw new CapacityError(
+            `interval '${invocationId}' has an unresolved unverified gap and cannot be closed`,
+          );
+        }
+      }
+      const end = floorMs(ms, row.checkpoint_at_ms);
+      app
+        .statement(
+          "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL WHERE invocation_id = ?",
+        )
+        .run(end, end, row.elapsed_total_ms, row.elapsed_checkpoint_ms, invocationId);
+      return;
     }
     let mono = resolveMono(app, deps);
     if (row.state === 'active' && !deps.elapsedMs) {
       reconcileUnverifiedGapInner(app, invocationId);
       mono = advanceSharedElapsedClock(app, deps);
+    }
+    if (
+      row.state === 'active' &&
+      !deps.elapsedMs &&
+      app
+        .statement<{ n: number }>(
+          'SELECT COUNT(*) AS n FROM capacity_unverified_gap_claims WHERE invocation_id = ? AND resolved_at_ms IS NULL',
+        )
+        .get(invocationId)!.n > 0
+    ) {
+      // No monotonic evidence for this claim's gap: keep the confirmed
+      // work and leave the claim uncertain so a later close can settle it.
+      const end =
+        mono !== undefined && row.elapsed_anchor_mono_ms !== null
+          ? row.started_at_ms + (elapsedTotal(app, invocationId, mono) - row.elapsed_total_ms)
+          : floorMs(ms, row.checkpoint_at_ms);
+      app
+        .statement(
+          "UPDATE capacity_intervals SET state = 'uncertain', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ? WHERE invocation_id = ?",
+        )
+        .run(
+          end,
+          end,
+          elapsedTotal(app, invocationId, mono ?? 0),
+          openSegmentEndElapsed(app, invocationId, mono ?? 0),
+          invocationId,
+        );
+      return;
     }
     const elapsed =
       row.state === 'active' ? elapsedTotal(app, invocationId, mono) : row.elapsed_total_ms;

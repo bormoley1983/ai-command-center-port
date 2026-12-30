@@ -394,4 +394,80 @@ describe('capacity across independent file-backed connections', () => {
     h1.close();
     h2.close();
   });
+
+  it('first-touch admission samples the clock first and is denied while a gap is held', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    advanceSharedElapsedClock(h1, {});
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'ft-a', idempotencyKey: 'k-ft-a' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    // Fresh handle, no prior status read: admission itself must detect the
+    // gap and be denied rather than admitted at the frozen baseline.
+    const h2 = openDatabase({ path });
+    h2.statement('UPDATE capacity_elapsed_clock SET perf_ms = ? WHERE id = 1').run(
+      productionElapsedMs() - 10_000,
+    );
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's2', invocationId: 'ft-b', idempotencyKey: 'k-ft-b' },
+        { now: () => new Date(1_000), pid: 998 },
+      ),
+    ).toMatchObject({ admitted: false, reason: 'paused' });
+    expect(
+      h2
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM capacity_intervals WHERE invocation_id = 'ft-b'",
+        )
+        .get()!.n,
+    ).toBe(0);
+    h1.close();
+    h2.close();
+  });
+
+  it('fresh close after a gap stays uncertain until evidence settles it', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    advanceSharedElapsedClock(h1, {});
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'fc-a', idempotencyKey: 'k-fc-a' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    // Only the fresh handle remains after the gap; close must not finalize
+    // at the frozen baseline or orphan the claim.
+    const h2 = openDatabase({ path });
+    h2.statement('UPDATE capacity_elapsed_clock SET perf_ms = ? WHERE id = 1').run(
+      productionElapsedMs() - 10_000,
+    );
+    closeCapacityInterval(h2, 'fc-a', { now: () => new Date(2_000) });
+    expect(
+      h2
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'fc-a'",
+        )
+        .get()?.state,
+    ).toBe('uncertain');
+    expect(() => closeCapacityInterval(h2, 'fc-a', { now: () => new Date(3_000) })).toThrow(
+      'unresolved unverified gap',
+    );
+    // The pre-gap handle reconciles and settles on close.
+    closeCapacityInterval(h1, 'fc-a', { now: () => new Date(5_000) });
+    expect(
+      h1
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'fc-a'",
+        )
+        .get()?.state,
+    ).toBe('closed');
+    h1.close();
+    h2.close();
+  });
 });

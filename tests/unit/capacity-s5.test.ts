@@ -442,7 +442,7 @@ describe('M2 S5 capacity', () => {
       { now: () => new Date(0), pid: 99 },
     );
     reconcileCapacityOnRestart(app, { now: () => new Date(1), isProcessAlive: () => false });
-    expect(() => closeCapacityInterval(app, 'u', at(2))).toThrow(CapacityError);
+    closeCapacityInterval(app, 'u', at(2)); // no gap snapshot: settles directly
     setCapacityLimit(
       app,
       { scopeType: 'project', scopeKey: 'project:77', runtimeMs: 10_000 },
@@ -1757,6 +1757,14 @@ describe('M2 S5 capacity', () => {
         )
         .get()!.unverified_gap_ms,
     ).toBe(9_000);
+    db.close();
+  });
+
+  it('reconcile with no clock row returns 0', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    db.statement('DELETE FROM capacity_elapsed_clock').run();
+    expect(reconcileUnverifiedGap(db)).toBe(0);
     db.close();
   });
 
