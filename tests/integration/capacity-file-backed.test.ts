@@ -13,6 +13,7 @@ import {
   getCapacityStatus,
   recordCapacityWait,
   unionRuntimeMs,
+  pauseCapacityInterval,
   reconcileCapacityOnRestart,
   resumeCapacityInterval,
 } from '../../src/server/operations/capacity.js';
@@ -320,12 +321,11 @@ describe('capacity across independent file-backed connections', () => {
       },
       { now: () => new Date(10_000) },
     );
-    h1.statement(
-      "UPDATE capacity_intervals SET state = 'paused', ended_at_ms = 11000, checkpoint_at_ms = 11000 WHERE invocation_id = 'rh-a'",
-    ).run();
+    pauseCapacityInterval(h1, 'rh-a', { now: () => new Date(11_000) });
     const h2 = openDatabase({ path });
-    const res = resumeCapacityInterval(h2, 'rh-a', { now: () => new Date(12_000) });
-    expect(res.resumed).toBe(false);
+    // The paused row itself does not self-block: with no other open claims in
+    // scope, a fresh handle re-anchors and resumes, excluding idle time.
+    expect(resumeCapacityInterval(h2, 'rh-a', { now: () => new Date(12_000) }).resumed).toBe(true);
     h1.close();
     h2.close();
   });

@@ -79,7 +79,7 @@ export function productionElapsedMs(): number {
   return monoEpoch + (performance.now() - monoStart);
 }
 const sharedClockState = new WeakMap<object, { perf: number; elapsed: number }>();
-const clockVerified = new WeakSet<object>();
+const clockVerified = new WeakMap<object, Set<string>>();
 /** Advance the DB-backed shared elapsed clock by this process's monotonic delta. Comparable across schedulers on the host. */
 export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps): number {
   if (deps.elapsedMs) {
@@ -111,24 +111,28 @@ export function advanceSharedElapsedClock(app: AppDatabase, deps: CapacityDeps):
   sharedClockState.set(app, { perf, elapsed: advanced });
   return advanced;
 }
-function hasOpenClaims(app: AppDatabase, scopes: ScopeKeys): boolean {
+function hasOpenClaims(
+  app: AppDatabase,
+  runtimePolicies: { type: ScopeType; key: string }[],
+  excludeInvocationId?: string,
+): boolean {
   const conditions: string[] = [];
   const params: string[] = [];
-  for (const type of SCOPE_TYPES) {
-    const key = scopes[KEY_FIELD[type]];
-    if (!key) {
-      continue;
-    }
-    conditions.push(`${type}_key = ?`);
-    params.push(key);
+  for (const pol of runtimePolicies) {
+    conditions.push(`${pol.type}_key = ?`);
+    params.push(pol.key);
   }
   if (conditions.length === 0) {
     return false;
   }
+  const exclude = excludeInvocationId ? ' AND invocation_id <> ?' : '';
+  if (excludeInvocationId) {
+    params.push(excludeInvocationId);
+  }
   return (
     app
       .statement<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain','paused') AND (${conditions.join(' OR ')})`,
+        `SELECT COUNT(*) AS n FROM capacity_intervals WHERE state IN ('active','uncertain','paused') AND (${conditions.join(' OR ')})${exclude}`,
       )
       .get(...params)!.n > 0
   );
@@ -379,6 +383,12 @@ export function unionRuntimeMs(
       `SELECT invocation_id, state, checkpoint_at_ms, started_at_ms, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE ${KEY_COLUMN[scopeType]} = ?`,
     )
     .all(scopeKey);
+  const baseRow = app
+    .statement<{ base: number | null }>(
+      'SELECT MIN(start_ms) AS base FROM capacity_segments WHERE end_ms IS NOT NULL',
+    )
+    .get();
+  const wallBase = baseRow?.base ?? 0;
   const segments: [number, number][] = [];
   let aggregate = 0;
   for (const iv of intervals) {
@@ -409,7 +419,8 @@ export function unionRuntimeMs(
         endE = startE + (Math.max(now, iv.checkpoint_at_ms) - s.start_ms);
       }
       if (endE > startE) {
-        segments.push([startE, endE]);
+        const wallShift = s.end_ms === null ? wallBase : 0;
+        segments.push([startE - wallShift, endE - wallShift]);
         aggregate += endE - startE;
       }
     }
@@ -684,20 +695,24 @@ export function admitCapacity(
         : { admitted: false, reason: 'paused' };
       return { ...reason, pauseId: pp.id };
     }
-    if (
-      !deps.elapsedMs &&
-      !clockVerified.has(app) &&
-      policiesFor(app, input).some((pol) => pol.runtimeMs !== null)
-    ) {
-      const row = app
-        .statement<{ elapsed_ms: number; perf_ms: number }>(
-          'SELECT elapsed_ms, perf_ms FROM capacity_elapsed_clock WHERE id = 1',
-        )
-        .get();
-      if (row && (row.elapsed_ms > 0 || row.perf_ms > 0) && hasOpenClaims(app, input)) {
-        return { admitted: false, reason: 'paused' };
+    const runtimePolicies = policiesFor(app, input).filter((pol) => pol.runtimeMs !== null);
+    if (!deps.elapsedMs && runtimePolicies.length > 0) {
+      const verified = clockVerified.get(app) ?? new Set<string>();
+      const unverified = runtimePolicies.filter((pol) => !verified.has(`${pol.type}:${pol.key}`));
+      if (unverified.length > 0) {
+        const row = app
+          .statement<{ elapsed_ms: number; perf_ms: number }>(
+            'SELECT elapsed_ms, perf_ms FROM capacity_elapsed_clock WHERE id = 1',
+          )
+          .get();
+        if (row && (row.elapsed_ms > 0 || row.perf_ms > 0) && hasOpenClaims(app, unverified)) {
+          return { admitted: false, reason: 'paused' };
+        }
+        for (const pol of unverified) {
+          verified.add(`${pol.type}:${pol.key}`);
+        }
+        clockVerified.set(app, verified);
       }
-      clockVerified.add(app);
     }
     const denial = checkAllScopes(app, input, ms, elapsedResolver(app, deps));
     if (denial) {
@@ -833,20 +848,28 @@ export function resumeCapacityInterval(
     if (pauses.length > 0) {
       return { resumed: false, reason: 'paused', pauseId: pauses[0]!.id };
     }
-    if (
-      !deps.elapsedMs &&
-      !clockVerified.has(app) &&
-      policiesFor(app, scopes).some((pol) => pol.runtimeMs !== null)
-    ) {
-      const row = app
-        .statement<{ elapsed_ms: number; perf_ms: number }>(
-          'SELECT elapsed_ms, perf_ms FROM capacity_elapsed_clock WHERE id = 1',
-        )
-        .get();
-      if (row && (row.elapsed_ms > 0 || row.perf_ms > 0) && hasOpenClaims(app, scopes)) {
-        return { resumed: false, reason: 'paused' };
+    const runtimePolicies = policiesFor(app, scopes).filter((pol) => pol.runtimeMs !== null);
+    if (!deps.elapsedMs && runtimePolicies.length > 0) {
+      const verified = clockVerified.get(app) ?? new Set<string>();
+      const unverified = runtimePolicies.filter((pol) => !verified.has(`${pol.type}:${pol.key}`));
+      if (unverified.length > 0) {
+        const row = app
+          .statement<{ elapsed_ms: number; perf_ms: number }>(
+            'SELECT elapsed_ms, perf_ms FROM capacity_elapsed_clock WHERE id = 1',
+          )
+          .get();
+        if (
+          row &&
+          (row.elapsed_ms > 0 || row.perf_ms > 0) &&
+          hasOpenClaims(app, unverified, invocationId)
+        ) {
+          return { resumed: false, reason: 'paused' };
+        }
+        for (const pol of unverified) {
+          verified.add(`${pol.type}:${pol.key}`);
+        }
+        clockVerified.set(app, verified);
       }
-      clockVerified.add(app);
     }
     const denial = checkAllScopes(app, scopes, ms, elapsedResolver(app, deps));
     if (denial) {
