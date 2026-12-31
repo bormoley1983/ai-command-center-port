@@ -25,6 +25,7 @@ import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
 import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { conversationRoutes } from '../../src/server/routes/conversation.js';
 import { claimPlanningIntent } from '../../src/server/launch/store.js';
+import { transitionRun } from '../../src/server/runs/store.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -371,8 +372,17 @@ describe('D6c acceptance journey', () => {
     expect(reconcile.statusCode).toBe(409);
     expect(() => claimPlanningIntent(reopened, 42, { actor: 'owner' })).toThrow(/drain/i);
     await expect(schedulerTick(reopened, {} as never, 999, {} as never)).resolves.toBeUndefined();
-    // Settle work, then reconcile + confirm through HTTP.
-    reopened.prepare("UPDATE runs SET state='completed' WHERE id=1").run();
+    // Settle work via a real lifecycle transition (awaiting_plan_approval
+    // -> rejected), not a synthetic state UPDATE, then release the lease.
+    const runRow = reopened.prepare('SELECT state_version AS v FROM runs WHERE id=1').get() as {
+      v: number;
+    };
+    transitionRun(
+      reopened,
+      1,
+      { to: 'rejected', expectedStateVersion: runRow.v },
+      { actor: 'owner' },
+    );
     reopened.prepare("UPDATE worker_step_reservations SET state='released' WHERE run_id=1").run();
     const rec = await server.inject({
       method: 'POST',
@@ -400,7 +410,8 @@ describe('D6c acceptance journey', () => {
       reopened.prepare('SELECT state FROM execution_releases WHERE id=1').get() as {
         state?: string;
       },
-    ).toMatchObject({ state: 'held' });
+      // The real rejected transition supersedes the held release.
+    ).toMatchObject({ state: 'superseded' });
     expect(
       reopened.prepare("SELECT body FROM conversation_drafts WHERE user='owner'").get() as {
         body?: string;

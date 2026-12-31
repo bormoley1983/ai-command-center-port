@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { logout } from './auth.js';
 import { cancelRun } from './runs-api.js';
 import {
+  confirmShutdown,
+  reconcileDrain,
   detachViewer,
   fetchActiveWork,
   getDrain,
@@ -40,7 +42,7 @@ export interface SessionActionsProps {
 
 export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
   const [activeWork, setActiveWork] = useState<ActiveWork | null>(null);
-  const [confirmShutdown, setConfirmShutdown] = useState(false);
+  const [showConfirmShutdown, setShowConfirmShutdown] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [recovery, setRecovery] = useState<string | null>(null);
   // Stop and exit is only available after a fresh, successful preview
@@ -167,37 +169,68 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
   };
 
   const handleStopAndExit = async (): Promise<void> => {
-    if (!previewOk) {
-      setMessage('Refresh the active-work preview before stopping the host.');
-      return;
-    }
+    // The button is disabled until a fresh preview succeeds.
     try {
       const drain = await requestDrain('launcher stop');
-      setConfirmShutdown(false);
+      setShowConfirmShutdown(false);
       setMessage('Drain requested. New claims are stopped; reconcile active work before exit.');
       // Check immediately, then poll the persisted drain until it
       // leaves the draining state so proof expiry (uncertain) is
       // surfaced on this session, not only on the initial response.
-      const pollDrain = (): void => {
-        void getDrain(drain.id)
-          .then((refreshed) => {
-            if (refreshed.status === 'uncertain') {
-              setMessage(`Shutdown uncertain: ${refreshed.recoveryInstructions}`);
-              setRecovery(
-                `Shutdown uncertain (drain ${String(drain.id)}): ${refreshed.recoveryInstructions}`,
-              );
-            }
-            if (refreshed.status !== 'draining' && drainPollRef.current !== null) {
-              clearInterval(drainPollRef.current);
-              drainPollRef.current = null;
-            }
-          })
-          .catch(() => undefined);
+      // Drive the drain to shutdown: when no active runs or live
+      // leases remain, reconcile; when reconciled, confirm. The claim
+      // gate stays closed through confirmation until the operator
+      // releases it after a safe restart. Proof expiry (uncertain)
+      // is surfaced on this session instead of only on reconnect.
+      const stopPolling = (): void => {
+        if (drainPollRef.current !== null) {
+          clearInterval(drainPollRef.current);
+          drainPollRef.current = null;
+        }
       };
-      pollDrain();
-      if (drainPollRef.current !== null) {
-        clearInterval(drainPollRef.current);
-      }
+      const pollDrain = async (): Promise<void> => {
+        try {
+          const refreshed = await getDrain(drain.id);
+          if (refreshed.status === 'uncertain') {
+            setMessage(`Shutdown uncertain: ${refreshed.recoveryInstructions}`);
+            setRecovery(
+              `Shutdown uncertain (drain ${String(drain.id)}): ${refreshed.recoveryInstructions}`,
+            );
+            return;
+          }
+          if (refreshed.status === 'confirmed' || refreshed.status === 'released') {
+            setMessage(
+              `Shutdown confirmed (drain ${String(drain.id)}). Claim gate remains closed until released after a safe restart.`,
+            );
+            stopPolling();
+            return;
+          }
+          if (refreshed.status === 'reconciled') {
+            await confirmShutdown(drain.id);
+            setMessage(
+              `Shutdown confirmed (drain ${String(drain.id)}). Claim gate remains closed until released after a safe restart.`,
+            );
+            stopPolling();
+            return;
+          }
+          const work = await fetchActiveWork();
+          if (work.activeWork.activeRuns === 0 && work.activeWork.activeLeases === 0) {
+            const reconciled = await reconcileDrain(drain.id);
+            if (reconciled.status === 'reconciled') {
+              await confirmShutdown(drain.id);
+              setMessage(
+                `Shutdown confirmed (drain ${String(drain.id)}). Claim gate remains closed until released after a safe restart.`,
+              );
+              stopPolling();
+            }
+          }
+        } catch {
+          // Reconcile/confirm rejected while work is still active:
+          // keep polling; the drain stays gated and visible.
+        }
+      };
+      await pollDrain();
+      stopPolling();
       drainPollRef.current = setInterval(pollDrain, 5000);
     } catch (err) {
       setMessage(errMessage(err, 'Shutdown request failed (host-only, local operator required)'));
@@ -234,7 +267,7 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
           type="button"
           onClick={() => {
             void refreshActiveWork(true);
-            setConfirmShutdown(true);
+            setShowConfirmShutdown(true);
           }}
           data-testid="shut-down-host"
         >
@@ -249,12 +282,12 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
           sessions, {activeWork.drafts} drafts
         </p>
       )}
-      {confirmShutdown && (
+      {showConfirmShutdown && (
         <div role="dialog" aria-label="Shut down host" data-testid="shutdown-confirm">
           <p>Active work will be reconciled. New claims stop once the drain is persisted.</p>
           <button
             type="button"
-            onClick={() => setConfirmShutdown(false)}
+            onClick={() => setShowConfirmShutdown(false)}
             data-testid="keep-running"
           >
             Keep running

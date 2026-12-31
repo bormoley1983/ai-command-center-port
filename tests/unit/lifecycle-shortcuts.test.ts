@@ -17,6 +17,7 @@ import {
   reconcileDrain,
   isDraining,
   refreshDrainProof,
+  releaseDrainGate,
   saveLastSafeScreen,
 } from '../../src/server/lifecycle/store.js';
 
@@ -67,8 +68,17 @@ describe('D6c lifecycle store', () => {
     expect(expired?.recoveryInstructions).toMatch(/Do not launch a replacement/);
     // Confirming directly from uncertain is refused; reconcile first.
     expect(() => confirmShutdown(db, drain.id)).toThrow(/reconcile active work first/);
-    expect(reconcileDrain(db, drain.id)?.status).toBe('reconciled');
-    expect(confirmShutdown(db, drain.id)?.status).toBe('confirmed');
+    expect(reconcileDrain(db, drain.id, new Date('2026-01-01T00:00:01.000Z'))?.status).toBe(
+      'reconciled',
+    );
+    expect(confirmShutdown(db, drain.id, new Date('2026-01-01T00:00:02.000Z'))?.status).toBe(
+      'confirmed',
+    );
+    // Gate stays closed through confirmation until released.
+    expect(isDraining(db)).toBe(true);
+    expect(releaseDrainGate(db, drain.id, new Date('2026-01-01T00:00:03.000Z'))?.status).toBe(
+      'released',
+    );
     expect(isDraining(db)).toBe(false);
     saveLastSafeScreen(db, 'owner', 'metrics');
     expect(getLastSafeScreen(db, 'owner')).toBe('metrics');
@@ -107,10 +117,15 @@ describe('D6c claim gates in production claim transactions', () => {
       ),
     ).toThrow(/drain/i);
     // Reconciled is not enough: the gate stays closed until confirmed.
-    expect(reconcileDrain(db, drain.id)?.status).toBe('reconciled');
+    expect(reconcileDrain(db, drain.id, new Date('2026-01-01T00:00:01.000Z'))?.status).toBe(
+      'reconciled',
+    );
     expect(isDraining(db)).toBe(true);
     expect(() => claimPlanningIntent(db, 42, { actor: 'owner', now: () => now })).toThrow(/drain/i);
-    expect(confirmShutdown(db, drain.id)?.status).toBe('confirmed');
+    expect(confirmShutdown(db, drain.id, now)?.status).toBe('confirmed');
+    expect(isDraining(db)).toBe(true);
+    expect(() => claimPlanningIntent(db, 42, { actor: 'owner', now: () => now })).toThrow(/drain/i);
+    expect(releaseDrainGate(db, drain.id, now)?.status).toBe('released');
     expect(isDraining(db)).toBe(false);
     expect(claimPlanningIntent(db, 42, { actor: 'owner', now: () => now })).toBeNull();
     db.close();
@@ -124,7 +139,9 @@ describe('D6c claim gates in production claim transactions', () => {
       reason: 'test',
       now: new Date('2026-01-01T00:00:00.000Z'),
     });
-    expect(reconcileDrain(db, drain.id)?.status).toBe('reconciled');
+    expect(reconcileDrain(db, drain.id, new Date('2026-01-01T00:00:01.000Z'))?.status).toBe(
+      'reconciled',
+    );
     const projectId = Number(
       db
         .prepare(
@@ -142,9 +159,14 @@ describe('D6c claim gates in production claim transactions', () => {
     db.prepare(
       "INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at) VALUES (?, ?, 'feature', 'executing', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
     ).run(cardId, projectId);
-    expect(() => confirmShutdown(db, drain.id)).toThrow(/active runs/);
+    expect(() => confirmShutdown(db, drain.id, new Date('2026-01-01T00:00:02.000Z'))).toThrow(
+      /active runs/,
+    );
     db.prepare('DELETE FROM runs').run();
-    expect(confirmShutdown(db, drain.id)?.status).toBe('confirmed');
+    expect(confirmShutdown(db, drain.id, new Date('2026-01-01T00:00:03.000Z'))?.status).toBe(
+      'confirmed',
+    );
+    expect(isDraining(db)).toBe(true);
     db.close();
   });
 });
@@ -166,9 +188,15 @@ describe('D6c lifecycle store edges', () => {
     expect(refreshDrainProof(db, drain.id, new Date('2026-01-01T00:00:01.000Z'))?.status).toBe(
       'draining',
     );
-    expect(reconcileDrain(db, drain.id)?.status).toBe('reconciled');
-    expect(confirmShutdown(db, drain.id)?.status).toBe('confirmed');
-    expect(confirmShutdown(db, drain.id)?.status).toBe('confirmed');
+    expect(reconcileDrain(db, drain.id, new Date('2026-01-01T00:00:02.000Z'))?.status).toBe(
+      'reconciled',
+    );
+    expect(confirmShutdown(db, drain.id, new Date('2026-01-01T00:00:03.000Z'))?.status).toBe(
+      'confirmed',
+    );
+    expect(confirmShutdown(db, drain.id, new Date('2026-01-01T00:00:04.000Z'))?.status).toBe(
+      'confirmed',
+    );
     expect(getLastSafeScreen(db, 'nobody')).toBeNull();
     db.close();
   });

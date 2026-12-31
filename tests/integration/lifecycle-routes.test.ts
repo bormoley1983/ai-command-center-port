@@ -182,6 +182,26 @@ describe('lifecycle routes (D6c)', () => {
       ).statusCode,
     ).toBe(404);
     expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/host/drain/9999/release-gate',
+          headers: headers(),
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(404);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/api/v1/host/drain/${String(drainId)}/release-gate`,
+          headers: headers(),
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
       (await server.inject({ method: 'GET', url: '/api/v1/host/active-work' })).statusCode,
     ).toBe(401);
     expect(

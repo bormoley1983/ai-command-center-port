@@ -211,6 +211,8 @@ export function Board(): JSX.Element {
   // Project each dirty draft belongs to, so persistence never saves a
   // card's draft under whichever project happens to be selected.
   const draftProjectsRef = useRef(new Map<number, number>());
+  const draftRevisionsRef = useRef(new Map<number, number>());
+  const dirtyDraftsRef = useRef(new Set<number>());
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
@@ -625,23 +627,28 @@ export function Board(): JSX.Element {
       persistDraft: async () => {
         // Persist every dirty draft under its own project/card, not
         // just the last one under the currently selected project.
-        for (const [cardId, draft] of draftsRef.current.entries()) {
+        for (const cardId of [...dirtyDraftsRef.current]) {
+          const draft = draftsRef.current.get(cardId);
           const projectId = draftProjectsRef.current.get(cardId);
-          if (projectId === undefined) {
+          if (draft === undefined || projectId === undefined) {
             continue;
           }
           try {
-            const { draft: existing } = await fetchDraft(projectId, cardId, 'd6c-board');
-            await saveDraft(
+            // Save only local edits, against the revision loaded for
+            // this card: a stale tab gets a 409 instead of overwriting
+            // another session's newer text.
+            const saved = await saveDraft(
               projectId,
               cardId,
               'd6c-board',
               JSON.stringify(draft),
-              existing?.revision ?? 0,
+              draftRevisionsRef.current.get(cardId) ?? 0,
             );
+            draftRevisionsRef.current.set(cardId, saved.draft.revision);
+            dirtyDraftsRef.current.delete(cardId);
           } catch {
-            // Best effort only: navigation proceeds; the mounted board
-            // preserves the in-memory draft until sign-out.
+            // Conflict or transient failure: keep the draft dirty and
+            // in memory; navigation proceeds.
           }
         }
       },
@@ -679,6 +686,9 @@ export function Board(): JSX.Element {
           };
           draftsRef.current.set(card.id, parsed);
           draftProjectsRef.current.set(card.id, card.projectId);
+          draftRevisionsRef.current.set(card.id, draft.revision);
+          // Re-render so RunsPanel mounts with initialDraft (hydration).
+          setRunsTick((tick) => tick + 1);
         } catch {
           // Corrupt saved draft: ignore; local editing starts fresh.
         }
@@ -1528,6 +1538,7 @@ export function Board(): JSX.Element {
                 onDraftChange={(draft) => {
                   draftsRef.current.set(cardDetail.card.id, draft);
                   draftProjectsRef.current.set(cardDetail.card.id, cardDetail.card.projectId);
+                  dirtyDraftsRef.current.add(cardDetail.card.id);
                 }}
                 cardId={cardDetail.card.id}
                 projectId={cardDetail.card.projectId}

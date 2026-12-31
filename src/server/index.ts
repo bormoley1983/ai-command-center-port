@@ -36,6 +36,7 @@ import { conversationRoutes } from './routes/conversation.js';
 import { attachmentRoutes } from './routes/attachments.js';
 import { preferenceRoutes } from './routes/preferences.js';
 import { lifecycleRoutes } from './routes/lifecycle.js';
+import { isDraining } from './lifecycle/store.js';
 import { cleanupStagedAttachments } from './attachments/store.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
@@ -573,6 +574,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
         deliverToLocalWorker: options.s3s4Assistance?.deliverToLocalWorker,
         verifyReceipt: options.s3s4Assistance?.verifyReceipt,
         budgetReader: options.s3s4Assistance?.config.budgetReader,
+        drainBlocked: () => isDraining(authDb),
         repositoryRegistry: {
           resolve(repoId: string) {
             const row = authDb

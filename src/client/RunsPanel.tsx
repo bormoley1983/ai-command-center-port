@@ -153,8 +153,22 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // refreshed confirmation for a different pause invalidates an older
   // consent, so a stale checkmark can never authorize a new revision.
   const draftRef = useRef(initialDraft);
+  const userEditedRef = useRef(false);
+  // Hydrate untouched inputs when a delayed server draft arrives via
+  // initialDraft after first mount; local edits always win.
+  useEffect(() => {
+    if (userEditedRef.current || initialDraft === undefined) {
+      return;
+    }
+    if (initialDraft.newGoal !== '' && initialDraft.newGoal !== newGoal) {
+      setNewGoal(initialDraft.newGoal);
+      draftRef.current = initialDraft;
+    }
+  }, [initialDraft]);
+
   const reportDraft = useCallback(
     (goal: string, answerKey: string | null, answer: string): void => {
+      userEditedRef.current = true;
       const next = {
         newGoal: goal,
         answers: {

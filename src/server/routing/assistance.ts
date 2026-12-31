@@ -244,6 +244,7 @@ export class AssistanceService {
   constructor(
     private readonly path: string,
     private readonly config: AssistanceConfig,
+    private readonly drainBlocked?: () => boolean,
   ) {}
   /** Strict request validation, before any state write. */
   validateRequest(req: unknown): HandoffRequest {
@@ -417,6 +418,11 @@ export class AssistanceService {
   ):
     | { status: 'leased'; leaseId: string; isRetry: boolean }
     | { status: 'in-flight' | 'ambiguous' | 'not-due' | 'fallback-required' } {
+    if (this.drainBlocked?.() === true) {
+      // A drain blocks new assistance claims: no lease, no owner change,
+      // no external call while shutdown is in progress.
+      return { status: 'not-due' };
+    }
     return withLock(this.path, () => {
       const s = load(this.path);
       const existing = s.dispatchLeases[id];

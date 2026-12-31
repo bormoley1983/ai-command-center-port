@@ -9,6 +9,7 @@ import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js'
 import {
   collectActiveWork,
   confirmShutdown,
+  releaseDrainGate,
   createDrainRequest,
   getLastSafeScreen,
   isDraining,
@@ -137,6 +138,18 @@ export async function lifecycleRoutes(
     csrf(request);
     requireLocalOperator(request);
     const drain = confirmShutdown(db, Number((request.params as { id: string }).id), now());
+    if (!drain) {
+      const err = new Error('Drain request not found.');
+      (err as Error & { statusCode?: number }).statusCode = 404;
+      throw err;
+    }
+    return { drain };
+  });
+
+  server.post('/api/v1/host/drain/:id/release-gate', { preHandler: guard }, async (request) => {
+    csrf(request);
+    requireLocalOperator(request);
+    const drain = releaseDrainGate(db, Number((request.params as { id: string }).id), now());
     if (!drain) {
       const err = new Error('Drain request not found.');
       (err as Error & { statusCode?: number }).statusCode = 404;

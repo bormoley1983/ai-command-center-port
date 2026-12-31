@@ -924,6 +924,7 @@ describe('SessionActionsPanel remaining branches', () => {
     });
     await act(async () => {
       (container.querySelector('[data-testid="stop-and-exit"]') as HTMLElement).click();
+      await new Promise((res) => setTimeout(res, 0));
     });
     expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
       /Shutdown uncertain/,
@@ -1103,6 +1104,294 @@ describe('draftHasUnsavedText', () => {
     expect(draftHasUnsavedText({ newGoal: '  ', answers: { q: ' ' } })).toBe(false);
     expect(draftHasUnsavedText({ newGoal: 'goal', answers: {} })).toBe(true);
     expect(draftHasUnsavedText({ newGoal: '', answers: { q: 'answer' } })).toBe(true);
+  });
+});
+
+describe('SessionActionsPanel drain poll drives reconcile and confirm', () => {
+  it('reconciles when work settles, confirms, and keeps the gate closed', async () => {
+    const idleWork = {
+      ...work,
+      activeWork: { ...work.activeWork, activeRuns: 0, activeLeases: 0 },
+    };
+    let drainReads = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('/active-work')) {
+          return new Response(JSON.stringify(idleWork), { status: 200 });
+        }
+        if (url.includes('/drain') && init?.method === 'POST' && !url.includes('/drain/')) {
+          return new Response(JSON.stringify({ drain: { ...drain, status: 'draining' } }), {
+            status: 201,
+          });
+        }
+        if (url.includes('/drain/') && init?.method !== 'POST') {
+          drainReads += 1;
+          return new Response(
+            JSON.stringify({
+              drain: { ...drain, status: drainReads === 1 ? 'draining' : 'reconciled' },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/reconcile')) {
+          return new Response(JSON.stringify({ drain: { ...drain, status: 'reconciled' } }), {
+            status: 200,
+          });
+        }
+        if (url.includes('/confirm-shutdown')) {
+          return new Response(JSON.stringify({ drain: { ...drain, status: 'confirmed' } }), {
+            status: 200,
+          });
+        }
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLElement).click();
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
+      /Shutdown confirmed \(drain 7\)\. Claim gate remains closed/,
+    );
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('SessionActionsPanel drain poll branches', () => {
+  const renderPanel = async (): Promise<void> => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+  };
+  const stopExit = async (): Promise<void> => {
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLElement).click();
+      await new Promise((res) => setTimeout(res, 0));
+    });
+  };
+  const message = (): string | null =>
+    container.querySelector('[data-testid="session-action-message"]')?.textContent ?? null;
+
+  it('shows a reconciled latest drain as recovery on the initial preview', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ ...work, latestDrain: { ...drain, status: 'reconciled' } }),
+            { status: 200 },
+          ),
+      ) as unknown as typeof fetch,
+    );
+    await renderPanel();
+    expect(container.querySelector('[data-testid="drain-recovery"]')?.textContent).toMatch(
+      /A host drain is reconciled \(drain 7\)/,
+    );
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+
+  it('reports drain request failures after a successful preview', async () => {
+    // Preview succeeds but the drain request itself fails.
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.includes('/active-work')
+          ? new Response(JSON.stringify(work), { status: 200 })
+          : new Response('{}', { status: 500 }),
+      ) as unknown as typeof fetch,
+    );
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    await stopExit();
+    expect(message()).toMatch(/Request failed \(500\)/);
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+
+  it('confirmed first poll reports confirmation; busy work skips reconcile', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('/active-work')) {
+          return new Response(JSON.stringify(work), { status: 200 });
+        }
+        if (url.includes('/drain') && init?.method === 'POST' && !url.includes('/drain/')) {
+          return new Response(JSON.stringify({ drain }), { status: 201 });
+        }
+        if (url.includes('/drain/') && init?.method !== 'POST') {
+          return new Response(JSON.stringify({ drain: { ...drain, status: 'confirmed' } }), {
+            status: 200,
+          });
+        }
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    await renderPanel();
+    await stopExit();
+    expect(message()).toMatch(/Shutdown confirmed \(drain 7\)/);
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+    // Busy work: no reconcile call is issued.
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/active-work')) {
+        return new Response(JSON.stringify(work), { status: 200 });
+      }
+      if (url.includes('/drain') && init?.method === 'POST' && !url.includes('/drain/')) {
+        return new Response(JSON.stringify({ drain }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ drain }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    await stopExit();
+    expect(message()).toMatch(/Drain requested/);
+    expect(fetchMock.mock.calls.some((args) => String(args[0]).includes('/reconcile'))).toBe(false);
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+
+  it('does not confirm when reconcile leaves the drain draining', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/active-work')) {
+        return new Response(
+          JSON.stringify({
+            ...work,
+            activeWork: { ...work.activeWork, activeRuns: 0, activeLeases: 0 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/drain') && init?.method === 'POST' && !url.includes('/drain/')) {
+        return new Response(JSON.stringify({ drain }), { status: 201 });
+      }
+      if (url.includes('/reconcile')) {
+        return new Response(JSON.stringify({ drain }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ drain }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+    await renderPanel();
+    await stopExit();
+    expect(fetchMock.mock.calls.some((args) => String(args[0]).includes('/confirm-shutdown'))).toBe(
+      false,
+    );
+    expect(message()).toMatch(/Drain requested/);
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+
+  it('ignores a superseded preview failure when a newer dialog fetch is in flight', async () => {
+    const deferred: Array<{
+      resolve: (v: Response) => void;
+      reject: (e: Error) => void;
+    }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve, reject) => {
+            deferred.push({ resolve, reject });
+          }),
+      ) as unknown as typeof fetch,
+    );
+    await renderPanel();
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    expect(deferred).toHaveLength(2);
+    await act(async () => {
+      deferred[0]?.reject(new Error('stale down'));
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    // The newer fetch still decides the preview; resolve it and Stop
+    // and exit becomes available.
+    await act(async () => {
+      deferred[1]?.resolve(new Response(JSON.stringify(work), { status: 200 }));
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
   });
 });
 

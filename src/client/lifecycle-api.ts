@@ -15,7 +15,7 @@ export interface DrainRequest {
   id: number;
   requestedBy: string;
   reason: string;
-  status: 'draining' | 'uncertain' | 'reconciled' | 'confirmed';
+  status: 'draining' | 'uncertain' | 'reconciled' | 'confirmed' | 'released';
   proofDeadline: string;
   activeWork: ActiveWork;
   recoveryInstructions: string;
@@ -78,6 +78,26 @@ export async function getDrain(id: number): Promise<DrainRequest> {
 
 export async function reconcileDrain(id: number): Promise<DrainRequest> {
   const payload = (await requestJson(`/api/v1/host/drain/${String(id)}/reconcile`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: mutationHeaders(),
+    body: JSON.stringify({}),
+  })) as { drain: DrainRequest };
+  return payload.drain;
+}
+
+export async function confirmShutdown(id: number): Promise<DrainRequest> {
+  const payload = (await requestJson(`/api/v1/host/drain/${String(id)}/confirm-shutdown`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: mutationHeaders(),
+    body: JSON.stringify({}),
+  })) as { drain: DrainRequest };
+  return payload.drain;
+}
+
+export async function releaseDrainGate(id: number): Promise<DrainRequest> {
+  const payload = (await requestJson(`/api/v1/host/drain/${String(id)}/release-gate`, {
     method: 'POST',
     credentials: 'same-origin',
     headers: mutationHeaders(),

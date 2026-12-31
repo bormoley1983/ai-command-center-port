@@ -1,3 +1,5 @@
+import { TERMINAL_RUN_STATES } from '../runs/lifecycle.js';
+import { withWriteTransaction } from '../db/transaction.js';
 import type { AppDatabase } from '../db/database.js';
 
 export interface ActiveWork {
@@ -14,7 +16,7 @@ export interface DrainRequest {
   id: number;
   requestedBy: string;
   reason: string;
-  status: 'draining' | 'uncertain' | 'reconciled' | 'confirmed';
+  status: 'draining' | 'uncertain' | 'reconciled' | 'confirmed' | 'released';
   proofDeadline: string;
   activeWork: ActiveWork;
   recoveryInstructions: string;
@@ -35,12 +37,9 @@ function count(db: AppDatabase, sql: string): number {
 }
 
 export function collectActiveWork(db: AppDatabase): ActiveWork {
-  // Terminal run states in this codebase: completed, cancelled, failed.
+  const terminal = TERMINAL_RUN_STATES.map((s) => `'${s}'`).join(',');
   return {
-    activeRuns: count(
-      db,
-      "SELECT COUNT(*) AS n FROM runs WHERE state NOT IN ('completed','cancelled','failed')",
-    ),
+    activeRuns: count(db, `SELECT COUNT(*) AS n FROM runs WHERE state NOT IN (${terminal})`),
     activeLeases: count(
       db,
       "SELECT COUNT(*) AS n FROM worker_step_reservations WHERE state = 'reserved'",
@@ -69,7 +68,7 @@ export function collectActiveWork(db: AppDatabase): ActiveWork {
 export function isDraining(db: AppDatabase): boolean {
   const row = db
     .prepare(
-      "SELECT 1 AS x FROM host_drain_requests WHERE status IN ('draining','uncertain','reconciled') LIMIT 1",
+      "SELECT 1 AS x FROM host_drain_requests WHERE status IN ('draining','uncertain','reconciled','confirmed') LIMIT 1",
     )
     .get();
   return row !== undefined;
@@ -135,9 +134,14 @@ export function refreshDrainProof(
   now = new Date(),
 ): DrainRequest | null {
   const drain = getDrainRequest(db, id);
-  if (drain?.status === 'draining' && now.toISOString() > drain.proofDeadline) {
+  if (
+    (drain?.status === 'draining' || drain?.status === 'reconciled') &&
+    now.toISOString() > drain.proofDeadline
+  ) {
+    // A reconciled drain that never receives shutdown proof also expires
+    // into the visible uncertain state instead of silently succeeding.
     db.prepare(
-      "UPDATE host_drain_requests SET status='uncertain' WHERE id=? AND status='draining'",
+      "UPDATE host_drain_requests SET status='uncertain' WHERE id=? AND status IN ('draining','reconciled')",
     ).run(id);
     return getDrainRequest(db, id);
   }
@@ -187,27 +191,63 @@ export function confirmShutdown(
       `Cannot confirm shutdown for drain ${String(id)} in status '${drain.status}': reconcile active work first.`,
     );
   }
-  // Re-check ownership atomically with the confirmation (the store is
-  // synchronous, so no new claim can interleave between check and
-  // update): work that started between reconcile and confirm blocks it.
-  const work = collectActiveWork(db);
-  if (work.activeRuns > 0 || work.activeLeases > 0) {
+  // Re-check ownership atomically with the confirmation inside one
+  // write transaction: work that started between reconcile and confirm
+  // blocks it, and no claim can interleave between check and update.
+  // The claim gate stays closed through 'confirmed' (isDraining) until
+  // the operator releases it explicitly after a safe restart.
+  return withWriteTransaction(db, () => {
+    const work = collectActiveWork(db);
+    if (work.activeRuns > 0 || work.activeLeases > 0) {
+      throw drainBlockedError(
+        `Cannot confirm shutdown for drain ${String(id)}: ${String(work.activeRuns)} active runs and ${String(work.activeLeases)} live leases remain.`,
+      );
+    }
+    db.prepare("UPDATE host_drain_requests SET status='confirmed', resolved_at=? WHERE id=?").run(
+      now.toISOString(),
+      id,
+    );
+    return getDrainRequest(db, id);
+  });
+}
+
+/** Release the claim gate after a confirmed shutdown and safe restart.
+ *  Only a 'confirmed' drain can be released, and only when no active
+ *  runs or live leases have appeared since confirmation. */
+export function releaseDrainGate(
+  db: AppDatabase,
+  id: number,
+  now = new Date(),
+): DrainRequest | null {
+  const drain = getDrainRequest(db, id);
+  if (!drain || drain.status === 'released') {
+    return drain;
+  }
+  if (drain.status !== 'confirmed') {
     throw drainBlockedError(
-      `Cannot confirm shutdown for drain ${String(id)}: ${String(work.activeRuns)} active runs and ${String(work.activeLeases)} live leases remain.`,
+      `Cannot release drain ${String(id)} in status '${drain.status}': only a confirmed shutdown releases the gate.`,
     );
   }
-  db.prepare("UPDATE host_drain_requests SET status='confirmed', resolved_at=? WHERE id=?").run(
-    now.toISOString(),
-    id,
-  );
-  return getDrainRequest(db, id);
+  return withWriteTransaction(db, () => {
+    const work = collectActiveWork(db);
+    if (work.activeRuns > 0 || work.activeLeases > 0) {
+      throw drainBlockedError(
+        `Cannot release drain ${String(id)}: ${String(work.activeRuns)} active runs and ${String(work.activeLeases)} live leases remain.`,
+      );
+    }
+    db.prepare("UPDATE host_drain_requests SET status='released', resolved_at=? WHERE id=?").run(
+      now.toISOString(),
+      id,
+    );
+    return getDrainRequest(db, id);
+  });
 }
 
 /** The newest unresolved drain, with proof expiry refreshed/persisted. */
 export function refreshLatestDrain(db: AppDatabase, now = new Date()): DrainRequest | null {
   const row = db
     .prepare(
-      "SELECT id FROM host_drain_requests WHERE status IN ('draining','uncertain','reconciled') ORDER BY id DESC LIMIT 1",
+      "SELECT id FROM host_drain_requests WHERE status IN ('draining','uncertain','reconciled','confirmed') ORDER BY id DESC LIMIT 1",
     )
     .get() as { id?: number } | undefined;
   if (row?.id === undefined) {

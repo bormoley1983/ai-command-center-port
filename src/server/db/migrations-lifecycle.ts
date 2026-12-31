@@ -30,3 +30,28 @@ export const lifecycleMigration: Migration = {
     `UPDATE app_meta SET value = '103' WHERE key = 'schema_version'`,
   ],
 };
+
+/** D6c drain gate release (version 104): allow the 'released' status
+ *  recorded by releaseDrainGate after a confirmed shutdown. Rebuilds
+ *  the table so the CHECK constraint accepts the new status. */
+export const drainReleaseMigration: Migration = {
+  version: 104,
+  name: 'host_drain_released_status',
+  sql: [
+    `CREATE TABLE host_drain_requests_new (
+       id INTEGER PRIMARY KEY,
+       requested_by TEXT NOT NULL,
+       reason TEXT NOT NULL,
+       status TEXT NOT NULL CHECK (status IN ('draining','uncertain','reconciled','confirmed','released')),
+       proof_deadline TEXT NOT NULL,
+       active_work_json TEXT NOT NULL,
+       recovery_instructions TEXT NOT NULL,
+       created_at TEXT NOT NULL,
+       resolved_at TEXT
+     )`,
+    `INSERT INTO host_drain_requests_new SELECT id, requested_by, reason, status, proof_deadline, active_work_json, recovery_instructions, created_at, resolved_at FROM host_drain_requests`,
+    `DROP TABLE host_drain_requests`,
+    `ALTER TABLE host_drain_requests_new RENAME TO host_drain_requests`,
+    `UPDATE app_meta SET value = '104' WHERE key = 'schema_version'`,
+  ],
+};

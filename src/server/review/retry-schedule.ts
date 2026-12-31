@@ -26,6 +26,7 @@
  * (state + events together) and is fake-clock testable (the caller owns
  * `nextAttemptAt`; the store never reads a wall clock for scheduling).
  */
+import { assertClaimsAllowed } from '../lifecycle/store.js';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
@@ -405,6 +406,7 @@ export function claimRetrySchedule(
 ): RetryScheduleRecord {
   const now = (deps.now?.() ?? new Date()).toISOString();
   return withWriteTransaction(app, () => {
+    assertClaimsAllowed(app);
     const row = app.statement<RetryScheduleRow>(`${RETRY_SCHEDULE_SELECT} WHERE id = ?`).get(id);
     if (row === undefined) {
       throw retryScheduleError(`retry schedule ${String(id)} not found`);
