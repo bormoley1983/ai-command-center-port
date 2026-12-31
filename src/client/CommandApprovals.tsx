@@ -34,7 +34,7 @@
  *   idempotency key + the board's error strip) — this component only
  *   renders and delegates.
  */
-import { type JSX } from 'react';
+import { useId, type JSX } from 'react';
 import type { CommandApprovalRecord } from './runs-api.js';
 
 export interface CommandApprovalsProps {
@@ -50,11 +50,17 @@ export interface CommandApprovalsProps {
 
 export function CommandApprovals(props: CommandApprovalsProps): JSX.Element {
   const { pendingCommand, busy, onApprove, onDeny } = props;
+  const headingId = useId();
   const display = pendingCommand.display;
   const containment = display.containmentStatus;
   return (
-    <div className="command-approvals" data-testid="command-approvals">
-      <h5 data-testid="command-approval-heading">
+    <div
+      role="group"
+      aria-labelledby={headingId}
+      className="command-approvals"
+      data-testid="command-approvals"
+    >
+      <h5 id={headingId} data-testid="command-approval-heading">
         Command approval — <span data-testid="command-id">{display.commandId}</span>
       </h5>
 

@@ -721,6 +721,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
           <p>
             <span
               className={`badge run-state run-state-${run.state}`}
+              role="status"
               data-testid="run-detail-state"
             >
               {stateLabel(run.state)}

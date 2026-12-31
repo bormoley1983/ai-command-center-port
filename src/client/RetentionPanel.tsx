@@ -19,7 +19,7 @@
  *   PARTIAL cleanup (pending/failed cleanup intents listed with their
  *   attempts + last error — incomplete cleanup is never hidden).
  */
-import { useEffect, useRef, useState, type JSX } from 'react';
+import { useEffect, useId, useRef, useState, type JSX } from 'react';
 import {
   BoardApiError,
   deleteRetentionHistory,
@@ -181,6 +181,19 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
       });
   };
 
+  const scopeId = useId();
+  const deleteButton = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const returnAfterCancel = useRef(false);
+  useEffect(() => {
+    if (confirming) {
+      cancelButton.current?.focus();
+    } else if (returnAfterCancel.current) {
+      returnAfterCancel.current = false;
+      deleteButton.current?.focus();
+    }
+  }, [confirming]);
+
   const onDelete = (): void => {
     if (preview === null || deleting) {
       return;
@@ -192,6 +205,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   };
 
   const onCancel = (): void => {
+    returnAfterCancel.current = true;
     // Cancellation issues NO request — the preview stays for re-confirmation.
     setConfirming(false);
     setOutcome(null);
@@ -330,7 +344,12 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
 
           {!confirming && (
             <div className="retention-actions">
-              <button type="button" onClick={onDelete} data-testid="retention-delete-button">
+              <button
+                ref={deleteButton}
+                type="button"
+                onClick={onDelete}
+                data-testid="retention-delete-button"
+              >
                 Delete previewed history…
               </button>
             </div>
@@ -338,7 +357,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
 
           {confirming && (
             <div data-testid="retention-confirm" role="group" aria-label="Confirm deletion">
-              <p data-testid="confirm-scope">
+              <p id={scopeId} data-testid="confirm-scope">
                 This permanently deletes the previewed history — {scopeLine}. The protected run rows
                 and required evidence SURVIVE, but eligible child records (events, settled
                 invocations, and similar) of protected runs ARE REMOVED with this deletion.
@@ -349,6 +368,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
                 <button
                   type="button"
                   disabled={deleting}
+                  aria-describedby={scopeId}
                   onClick={onConfirm}
                   data-testid="retention-confirm-yes"
                 >
@@ -357,6 +377,8 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
                 <button
                   type="button"
                   disabled={deleting}
+                  ref={cancelButton}
+                  aria-describedby={scopeId}
                   onClick={onCancel}
                   data-testid="retention-confirm-no"
                 >

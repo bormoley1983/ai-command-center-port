@@ -7,8 +7,8 @@ import type { RunDetail } from '../../src/client/runs-api.js';
 const timestamp = '2026-06-01T12:00:00.000Z';
 const project = {
   id: 1,
-  alias: 'Northstar',
-  rootPath: '/workspace/northstar',
+  alias: 'Northstar-' + 'demo'.repeat(24),
+  rootPath: '/workspace/northstar/' + 'long-directory/'.repeat(12),
   gitDetected: true,
   registeredAt: timestamp,
   revision: 1,
@@ -56,7 +56,7 @@ const command: NonNullable<RunDetail['pendingCommand']> = {
     commandId: 'check-release',
     executable: '/workspace/northstar/tools/check',
     plannedExecutable: 'tools/check',
-    arguments: ['--release'],
+    arguments: ['--release', '--report=' + 'sample'.repeat(32)],
     workingDirectory: project.rootPath,
     plannedWorkingDirectory: '.',
     purpose: 'Validate the release build',
@@ -116,6 +116,7 @@ const compareScreenshots = process.env.UI_COMPARE_SCREENSHOTS === '1';
 
 for (const width of [1440, 768, 390, 320]) {
   test(`current UI at ${width} CSS px`, async ({ page, baseURL }, info) => {
+    test.setTimeout(90000);
     let session = 'no_account';
     let sessionUnavailable = false;
     let releaseSession = (): void => {};
@@ -195,6 +196,41 @@ for (const width of [1440, 768, 390, 320]) {
         '/api/v1/events': { events: [], nextCursor: 0 },
         '/api/v1/runs': { runs: [detail.run] },
         '/api/v1/runs/21': detail,
+        '/api/v1/runs/21/review': {
+          runId: 21,
+          stateVersion: detail.run.stateVersion,
+          latestProposal: null,
+          proposals: [],
+          reviewerAvailable: false,
+          receipts: { decisions: [], checks: [] },
+          eligibleActions: [],
+          readLink: '/runs/21/review',
+        },
+        '/api/v1/runs/application-support': {
+          available: false,
+          backendId: null,
+          reason: 'Fixture',
+        },
+        '/api/v1/runs/21/cycle-cap': {
+          available: true,
+          runId: 21,
+          runStateVersion: 6,
+          consumed: 4,
+          effectiveBudget: 4,
+          proposal: {
+            id: 'fixture',
+            status: 'changes_requested',
+            proposalDigest: 'abcdef01'.repeat(8),
+          },
+          review: {
+            id: 4,
+            verified: true,
+            outcome: 'changes_requested',
+            findings: [{ severity: 'high', message: 'Check ' + 'longpathsegment'.repeat(12) }],
+            limitations: 'Local checks only',
+            suggestedCorrections: null,
+          },
+        },
         '/api/v1/projects/1/retention/preview': {
           preview: {
             projectId: 1,
@@ -215,7 +251,22 @@ for (const width of [1440, 768, 390, 320]) {
         },
         '/api/v1/retention/cleanup-intents': { intents: [] },
         '/api/v1/metrics/projection': showMetricsRecords ? populatedMetrics : metrics,
-        '/api/v1/metrics/flow-issues': { issues: [] },
+        '/api/v1/metrics/flow-issues': {
+          issues: showMetricsRecords
+            ? [
+                {
+                  runId: '21',
+                  type: 'provider_outage',
+                  issueId: '1',
+                  openedAt: timestamp,
+                  status: 'resolved',
+                  resolvedAt: timestamp,
+                  resolution: 'evidence'.repeat(24),
+                  reason: null,
+                },
+              ]
+            : [],
+        },
         // P02 Start-mode panel fetches mode + settings summary on mount.
         '/api/v1/projects/1/launch-mode': {
           data: { projectId: 1, mode: 'manual', revision: 1 },
@@ -302,6 +353,21 @@ for (const width of [1440, 768, 390, 320]) {
       await page.evaluate(async () => {
         await document.fonts.ready;
       });
+      const clipped = await page
+        .locator('button:visible, select:visible, input:visible, textarea:visible')
+        .evaluateAll((controls) =>
+          controls
+            .filter((control) => {
+              const { left, right } = control.getBoundingClientRect();
+              return (
+                left < 0 ||
+                right > innerWidth ||
+                (control.matches('button') && control.scrollWidth > control.clientWidth + 1)
+              );
+            })
+            .map((control) => control.getAttribute('data-testid') ?? control.tagName),
+        );
+      expect.soft(clipped, name + ' clipped controls').toEqual([]);
       const screenshot = await page.screenshot({
         path: info.outputPath(`${name}.png`),
         animations: 'disabled',
@@ -338,6 +404,7 @@ for (const width of [1440, 768, 390, 320]) {
 
     await page.goto('/');
     try {
+      await expect(page.getByTestId('session-checking')).toHaveAttribute('aria-live', 'polite');
       await capture('session-loading', 'session-checking');
     } finally {
       releaseSession();
@@ -346,6 +413,7 @@ for (const width of [1440, 768, 390, 320]) {
     sessionUnavailable = true;
     await page.reload();
     await capture('session-unavailable', 'session-error');
+    await expect(page.getByRole('alert')).toContainText('Cannot reach');
     sessionUnavailable = false;
     session = 'anonymous';
     await page.getByTestId('retry-button').focus();
@@ -353,9 +421,17 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(page.getByTestId('login-form')).toBeVisible();
     await page.reload();
     await capture('login', 'login-form');
+    await page.keyboard.press('Tab');
+    await expect(page.getByLabel('Username')).toBeFocused();
+    await expect(page.getByLabel('Username')).toHaveCSS('outline-style', 'solid');
+    await page.keyboard.press('Tab');
+    await expect(page.getByLabel('Password')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('button', { name: 'Sign in' })).toBeFocused();
     session = 'authenticated';
     await page.reload();
     await expect(page.getByTestId('api-status')).toContainText('API online');
+    await expect(page.getByTestId('api-status')).toHaveAttribute('aria-live', 'polite');
     await capture('registration', 'registration-panel');
 
     populated = true;
@@ -363,19 +439,36 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(page.getByTestId('api-status')).toContainText('API online');
     await expect(page.getByTestId('retention-mode')).toBeVisible();
     await capture('board-with-retention', 'card-11');
-    await page.getByTestId('retention-preview-button').click();
-    await page.getByTestId('retention-delete-button').click();
+    await page.getByTestId('retention-preview-button').press('Enter');
+    const trigger = page.getByTestId('retention-delete-button');
+    await expect(trigger).toBeVisible();
+    await page.getByTestId('retention-preview-button').focus();
+    await page.keyboard.press('Tab');
+    await expect(trigger).toBeFocused();
+    await page.keyboard.press('Enter');
+    const cancel = page.getByRole('button', { name: 'Cancel', exact: true });
+    await expect(cancel).toBeFocused();
+    await expect(cancel).toHaveAccessibleDescription(/permanently deletes/);
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.getByTestId('retention-confirm-yes')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(cancel).toBeFocused();
     await expect(page.getByTestId('confirm-scope')).toContainText('Protected runs: 1');
     await capture('retention-confirmation', 'retention-confirm');
-    await page.getByTestId('retention-confirm-no').click();
+    await page.keyboard.press('Enter');
+    await expect(trigger).toBeFocused();
     await expect(page.getByTestId('retention-confirm')).toHaveCount(0);
-    await page.getByTestId('card-11').click();
+    await page.getByTestId('card-11').press('Enter');
     try {
+      await expect(page.getByTestId('back-to-board')).toBeFocused();
       await capture('card', 'run-21');
     } finally {
       releaseRunDetail();
     }
     await capture('run', 'run-detail');
+    await expect(page.getByTestId('run-detail-state')).toHaveRole('status');
+    await page.getByTestId('back-to-board').press('Enter');
+    await expect(page.getByTestId('card-11')).toBeFocused();
 
     // Load each authoritative snapshot independently. No grant or execution is submitted.
     detail = {
@@ -393,6 +486,11 @@ for (const width of [1440, 768, 390, 320]) {
       const style = getComputedStyle(el);
       return { color: style.color, weight: style.fontWeight };
     });
+    await expect(page.getByTestId('command-approvals')).toHaveAccessibleName(/Command approval/);
+    await approve.focus();
+    await page.keyboard.press('Tab');
+    await expect(deny).toBeFocused();
+    await expect(deny).toHaveCSS('outline-style', 'solid');
     await expect(deny).not.toHaveCSS('color', normal.color);
     await expect(deny).not.toHaveCSS('font-weight', normal.weight);
 
@@ -404,16 +502,53 @@ for (const width of [1440, 768, 390, 320]) {
     await page.reload();
     await page.getByTestId('card-11').click();
     await capture('pending-execution', 'pending-execution');
+    await expect(page.getByTestId('pending-execution')).toHaveAccessibleName(/Granted/);
     await expect(page.getByTestId('execute-command-check-release')).toBeEnabled();
     await expect(page.getByTestId('command-approvals')).toHaveCount(0);
-    await page.getByTestId('view-metrics').click();
+    await page.getByTestId('view-metrics').press('Enter');
+    await expect(page.getByTestId('view-metrics')).toBeFocused();
+    await expect(page.getByTestId('board-view')).toBeHidden();
     await capture('metrics', 'metrics-empty');
+    await expect(page.getByTestId('metrics-empty')).toHaveRole('status');
     if (strictAccessibility) {
-      await page.getByTestId('view-board').click();
+      await page.getByTestId('view-board').press('Enter');
+      await expect(page.getByTestId('pending-execution')).toBeVisible();
       showMetricsRecords = true;
       await page.getByTestId('view-metrics').click();
       await capture('metrics-populated', 'metrics-task-row');
+      await expect(page.getByTestId('metrics-issue-resolution')).toContainText(
+        'evidence'.repeat(24),
+      );
+      await expect(
+        page.getByTestId('metrics-tasks').getByRole('columnheader').first(),
+      ).toBeAttached();
     }
+    detail = {
+      ...run,
+      run: { ...run.run, state: 'paused', stateVersion: 6 },
+      cycleCapPause: true,
+    };
+    await page.reload();
+    await page.getByTestId('card-11').press('Enter');
+    await capture('cycle-cap', 'cycle-cap-panel');
+    const consent = page.getByRole('checkbox', { name: /explicitly consent/ });
+    const accept = page.getByTestId('cycle-accept-unresolved-button');
+    await expect(accept).toBeDisabled();
+    await page.getByTestId('cycle-reject-button').focus();
+    await page.keyboard.press('Tab');
+    await expect(consent).toBeFocused();
+    await page.keyboard.press('Space');
+    await page.keyboard.press('Tab');
+    await expect(accept).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Space');
+    await expect(accept).toBeDisabled();
+    await expect(page.getByTestId('cycle-cap-panel')).toHaveAccessibleName(
+      'Review cycle cap options',
+    );
+    await expect(page.getByTestId('cycle-cap-findings')).toContainText(
+      'longpathsegment'.repeat(12),
+    );
     await writeFile(info.outputPath('accessibility.json'), JSON.stringify(findings, null, 2));
     await info.attach('accessibility-and-reflow', {
       body: JSON.stringify(findings, null, 2),

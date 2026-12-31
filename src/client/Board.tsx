@@ -1210,6 +1210,7 @@ export function Board(): JSX.Element {
                           // while this one loads.
                           openRunSeqRef.current++;
                           setFocusedRun({ cardId: card.id, runId: null });
+                          pendingFocusRef.current = 'back-to-board';
                           setView({ name: 'card', cardId: card.id });
                         }}
                         data-testid={`card-${card.id}`}
@@ -1296,6 +1297,7 @@ export function Board(): JSX.Element {
                   openRunSeqRef.current++;
                   setFocusedRun(null);
                   setCardDetail(null);
+                  pendingFocusRef.current = `card-${String(view.cardId)}`;
                   setView({ name: 'board' });
                 }}
                 data-testid="back-to-board"
