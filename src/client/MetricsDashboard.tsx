@@ -355,7 +355,9 @@ export function MetricsDashboard(): JSX.Element {
       <section className="metrics-dashboard" data-testid="metrics-dashboard">
         <h2>Metrics</h2>
         {filterForm}
-        <p data-testid="metrics-loading">Loading metrics…</p>
+        <p role="status" data-testid="metrics-loading">
+          Loading metrics…
+        </p>
       </section>
     );
   }
@@ -368,12 +370,12 @@ export function MetricsDashboard(): JSX.Element {
       <h2>Metrics</h2>
       {filterForm}
       {empty && anyFilterApplied && (
-        <p data-testid="metrics-filtered-empty">
+        <p role="status" data-testid="metrics-filtered-empty">
           No runs match the current filters — this is an empty RESULT, not an empty workspace.
         </p>
       )}
       {empty && !anyFilterApplied && (
-        <p data-testid="metrics-empty">
+        <p role="status" data-testid="metrics-empty">
           No runs recorded yet — metrics appear once runs exist. (No value here is zero-as-fact;
           absent evidence reads UNKNOWN.)
         </p>

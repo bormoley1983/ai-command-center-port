@@ -31,7 +31,7 @@
  *   idempotency key + the board's error strip) — this component only
  *   renders and delegates.
  */
-import { type JSX } from 'react';
+import { useId, type JSX } from 'react';
 import type { CommandApprovalRecord } from './runs-api.js';
 
 export interface PendingExecutionProps {
@@ -45,9 +45,17 @@ export interface PendingExecutionProps {
 
 export function PendingExecution(props: PendingExecutionProps): JSX.Element {
   const { commands, busy, onExecute } = props;
+  const headingId = useId();
   return (
-    <div className="pending-execution" data-testid="pending-execution">
-      <h5 data-testid="pending-execution-heading">Granted — ready to execute</h5>
+    <div
+      role="group"
+      aria-labelledby={headingId}
+      className="pending-execution"
+      data-testid="pending-execution"
+    >
+      <h5 id={headingId} data-testid="pending-execution-heading">
+        Granted — ready to execute
+      </h5>
       <ul className="pending-execution-list" data-testid="pending-execution-list">
         {commands.map((approval) => {
           const display = approval.display;
