@@ -44,7 +44,7 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
   // no deterministic runner setting in Playwright 1.65 to enable full
   // keyboard access for WebKit, and Ctrl+F7 is a macOS system
   // shortcut that page-level keyboard input does not reach. That gap
-  // is recorded, not masked (see docs/f6-6-closeout-followups.md).
+  // is recorded, not masked (see docs/test-results/f6/f6-6-closeout-followups.md).
   // Keyboard-only navigation: Tab from the current starting focus until
   // the refresh control is focused — no programmatic focus(). Each
   // non-body node gets a stable identity id (expando assigned once per

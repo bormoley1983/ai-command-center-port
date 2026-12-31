@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
  * HEAD, cover every case, and reference only evidence that exists.
  */
 const root = join(fileURLToPath(new URL('../..', import.meta.url)));
-const doc = readFileSync(join(root, 'docs/f6-6-m0-01-05-evidence.md'), 'utf8');
+const doc = readFileSync(join(root, 'docs/test-results/f6/f6-6-m0-01-05-evidence.md'), 'utf8');
 
 describe('F6-6 M0-01..M0-05 evidence matrix', () => {
   it('covers every case M0-01 through M0-05 and pins a candidate HEAD', () => {

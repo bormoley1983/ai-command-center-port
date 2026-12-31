@@ -16,7 +16,7 @@
 - **M1-5.3** Rejection preserves originals. Acceptance uses the exact reviewed digest and bytes. An approval on a stale digest does not apply (M1-A08).
 - **M1-5.4** Inject external edits and a mid-apply fault. Verify guarded rollback, blocked uncertain paths, and retained audit and child metrics.
 
-**Handoff.** Include the conflict/recovery matrix and a recorded Windows two-worker review and apply demonstration for M1b. [M0 acceptance contract](../../first-deliverable-pack/technical-specification.md) · [Upstream comparison](../../source-comparison.md)
+**Handoff.** Include the conflict/recovery matrix and a recorded Windows two-worker review and apply demonstration for M1b. [M0 acceptance contract](../../first-deliverable-pack/technical-specification.md) · [Upstream comparison](../../source-analysis/source-comparison.md)
 
 ## Implementation (attempt 1)
 

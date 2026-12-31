@@ -7,7 +7,7 @@
 
 ## 1. Context
 
-The F6-0 baseline (`docs/dev/f6-0-baseline-fault-model.md` §4.1) requires, per
+The durable intent contract requires, per
 guarded application: one `operations` row plus an F6 intent extension carrying
 at minimum the authorized decision id, the accepted proposal digest (exact,
 including canonical `analysisResult`), the reservation id, the three-way

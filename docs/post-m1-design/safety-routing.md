@@ -1,6 +1,6 @@
 # M2 | Effective access, routing and team controls
 
-[Product sections 5-8](../specification.md) / [Source comparison](../source-comparison.md) / [M1 role contract](../second-deliverable-pack/technical-specification.md) / [Task launch](first-task.md#launch)
+[Product sections 5-8](../specification.md) / [Source comparison](../source-analysis/source-comparison.md) / [M1 role contract](../second-deliverable-pack/technical-specification.md) / [Task launch](first-task.md#launch)
 
 This proposal supplies the missing user decisions for S1-S5. It preserves the existing isolation and [team ordering](../second-deliverable-pack/m1-0/decision-records.md) obligations. A mode can remain unavailable on an OS. Show the failed prerequisite and any supported alternative before execution.
 

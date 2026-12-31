@@ -1,8 +1,7 @@
 /**
  * F6-1 authorized intent and preflight — integration tests.
  *
- * Covers (plan F6-1; F6-0 baseline docs/dev/f6-0-baseline-fault-model.md
- * §4.1–§4.5; ADR 0013 durable intent storage; ADR 0015 event vocabulary):
+ * Covers (plan F6-1; ADR 0013 durable intent storage; ADR 0015 event vocabulary):
  * - the apply-intent route service records the acceptance decision AND
  *   the guarded apply intent in ONE transaction (decision + intent +
  *   per-path journal + causation-chained events), bound to the exact

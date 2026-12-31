@@ -1,6 +1,6 @@
 # First deliverable scope
 
-This scope incorporates the [owner Q&A](first-deliverable-qa.md) and applies the [product specification](specification.md) to M0. The [technical specification](first-deliverable-pack/technical-specification.md) defines the implementation contracts. The [development plan](first-deliverable-pack/development-plan.md) defines F0–F6, verification and release gates. The [decision record](decisions/0002-first-deliverable.md) identifies the planned choices and validation still required.
+This scope incorporates the [owner Q&A](first-deliverable-qa.md) and applies the [product specification](../specification.md) to M0. The [technical specification](technical-specification.md) defines the implementation contracts. The [development plan](development-plan.md) defines F0–F6, verification and release gates. The [decision record](../decisions/0002-first-deliverable.md) identifies the planned choices and validation still required.
 
 ## User outcome
 
@@ -15,4 +15,4 @@ Start the service on Windows, provision or reset a local account through a host 
 
 ## Subsequent milestones
 
-CLI adapters, Git clone UI, parallel write teams, cloud-assistance presets, LAN HTTPS and public packages follow M0. Source workspace import, relay, existing PWA interoperability and wider localization stay on the later roadmap. The [backlog](backlog.md) tracks those milestones.
+CLI adapters, Git clone UI, parallel write teams, cloud-assistance presets, LAN HTTPS and public packages follow M0. Source workspace import, relay, existing PWA interoperability and wider localization stay on the later roadmap. The [backlog](../backlog.md) tracks those milestones.

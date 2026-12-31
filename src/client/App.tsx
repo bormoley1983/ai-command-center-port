@@ -15,7 +15,7 @@
  * first-run views do no background work ("do no work on navigation
  * GETs" applies client-side too). The F2 board (projects, default
  * area, cards, card history, event polling) renders inside the
- * signed-in shell (docs/ui-spike-decisions.md).
+ * signed-in shell (docs/ui-design/ui-spike-decisions.md).
  */
 import { useCallback, useEffect, useState, type JSX } from 'react';
 import { fetchSessionStatus } from './auth.js';

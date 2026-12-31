@@ -1,8 +1,7 @@
 /**
  * F6-2 S4 — rollback engine contract tests.
  *
- * Pins (docs/dev/f6-2-guarded-application-rollback.md scope item 5;
- * plan §F6-2; ADR 0015):
+ * Pins (plan §F6-2; ADR 0015):
  * - on any failure mid-operation, reverse-order rollback runs for app-owned
  *   postimages (path rows in 'completed') whose identity AND content are
  *   still verified; divergent state is preserved, never clobbered;
@@ -387,7 +386,7 @@ describe('F6-2 S4 rollback engine', () => {
     // digests only — no absolute paths, contents or credentials).
     // When F6_08_REPORT_OUT is set, the report is also written there
     // (used once to generate the committed
-    // docs/f6-6-m0-08-recovered-path-report.json at a recorded SHA).
+    // docs/test-results/f6/f6-6-m0-08-recovered-path-report.json at a recorded SHA).
     const expected = Buffer.from('created\n');
     const updated = Buffer.from('updated\n');
     storeProposedContent(app, expected, contentOptions());

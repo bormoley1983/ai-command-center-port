@@ -1514,7 +1514,7 @@ describe('processDueRetries — the scheduler core', () => {
     // schedule to its retry invocation. Production ticking is NOT yet enabled
     // (dispatch integration = slice 3, restart/recovery tick = slice 4), so
     // this cannot strand a live review yet; the recovery checkpoint is recorded
-    // as a slice-4 prerequisite in docs/dev/f5-3-outages-retries-fallback.md.
+    // as a prerequisite for slice 4.
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
     expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(scheduleId);
     const eventTypes = readEvents(app, { runId }).events.map((event) => event.type);
@@ -4259,8 +4259,7 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
 });
 
 describe('F5-3 acceptance mapping (slice 5)', () => {
-  // The plan's F5-3 acceptance tests (docs/dev/f5-3-outages-retries-fallback.md
-  // "Acceptance mapping"), driven by the advancable fake clock (F5-0 §7).
+  // F5-3 acceptance tests, driven by the advancable fake clock (F5-0 §7).
   //
   // Covered HERE (end to end): fake-clock scheduling and exhaustion,
   // provider failure distinguished from a finding, no local runtime/usage

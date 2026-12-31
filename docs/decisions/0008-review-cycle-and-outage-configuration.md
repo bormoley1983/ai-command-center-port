@@ -87,7 +87,5 @@ the validated write paths) fails closed as the actionable pause. The
 supported precision is whole seconds — every value times 1000 must be a safe
 integer, and the computed absolute deadline is guarded at the chain entry —
 so no configured window can produce an unusable epoch-millisecond deadline.
-The defaults and the eligibility rules are unchanged, as required. See
-[docs/dev/done/f5-3-outages-retries-fallback.md](../dev/done/f5-3-outages-retries-fallback.md)
-decision D1 (resolution) and the operator surface in
+The defaults and the eligibility rules are unchanged, as required. See the operator settings in
 [docs/running.md](../running.md#configure-litellm).

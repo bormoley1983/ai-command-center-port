@@ -3,8 +3,7 @@
  *
  * Spec: docs/first-deliverable-pack/f6-development-plan.md §F6-2
  * ("persist each target's expected preimage/postimage and operation
- * order"); ADR 0014 §2; task record docs/dev/f6-2-guarded-application-
- * rollback.md §S2.
+ * order"); ADR 0014 §2.
  *
  * Migration 35 extends `operation_paths` with:
  *   - the apply plan: operation_type, order_index, expected_postimage_

@@ -1,6 +1,6 @@
 # Compatibility and verification
 
-Use the [M0 acceptance matrix](first-deliverable-pack/development-plan.md#acceptance-matrix) for the first deliverable. The source workspace, phone-client and relay contracts below apply when those later compatibility features are implemented. Keep tests and fixture provenance in the port repository. Compare with the [pinned source](source-reference.md) and record intentional deviations.
+Use the [M0 acceptance matrix](first-deliverable-pack/development-plan.md#acceptance-matrix) for the first deliverable. The source workspace, phone-client and relay contracts below apply when those later compatibility features are implemented. Keep tests and fixture provenance in the port repository. Compare with the [pinned source](source-analysis/source-reference.md) and record intentional deviations.
 
 ## Data
 

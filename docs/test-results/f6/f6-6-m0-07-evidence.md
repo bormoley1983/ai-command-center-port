@@ -2,7 +2,7 @@
 
 Date: 2026-12-21. Platform: Windows 11, Node 26.15.1, Vitest 5.1.2.
 This evidence is recorded separately from candidate evidence
-(`docs/f6-6-candidate-evidence.md`), which is not sufficient for
+(`docs/test-results/f6/f6-6-candidate-evidence.md`), which is not sufficient for
 M0-07. No provider or credential was involved; local-only.
 
 ## Test

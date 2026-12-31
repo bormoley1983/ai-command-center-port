@@ -325,7 +325,7 @@ export function normalizeSummary(summary, rootDir) {
  * on the target platform. Evidence: Linux (WSL Ubuntu) run at 7b819e63
  * reported identity-probe.ts 97.95% lines / 96.42% branches and
  * posix-apply-backend.ts 100% lines / 95.45% branches; the Windows run
- * reports windows-apply-backend.ts >=90% (see docs/dev/m1-5-coverage-evidence.md).
+ * reports windows-apply-backend.ts >=90% (see docs/test-results/m1-5-coverage-evidence.md).
  */
 const PLATFORM_GATED = new Map([
   ['src/server/workspace/identity-probe.ts', ['linux']],

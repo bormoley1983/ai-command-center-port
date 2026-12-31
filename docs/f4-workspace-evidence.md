@@ -17,7 +17,7 @@ in the backlog until evidence exists"):
   produces the proposals and verifies the application is the agreed follow-on.
 
 This doc maps the F4 exit evidence and the M0-04 / M0-05 acceptance criteria to concrete
-tests and commands, in the same shape as `docs/f3-provider-evidence.md`.
+tests and commands, in the same shape as `docs/test-results/f3-provider-evidence.md`.
 
 ## Scope delivered
 

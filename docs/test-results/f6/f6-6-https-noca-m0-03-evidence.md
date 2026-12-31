@@ -10,7 +10,7 @@ shell-only (`ACC_LITELLM_API_KEY`).
 > removed: at the current HEAD the forwarder always verifies the
 > upstream chain and ignores that variable (pinned by
 > `tests/unit/provider-forwarder.test.ts`). For current,
-> CA-verified instructions see `docs/f6-6-ca-verified-m0-03-evidence.md`.
+> CA-verified instructions see `docs/test-results/f6/f6-6-ca-verified-m0-03-evidence.md`.
 > Do not run the no-CA procedure below against a current build.
 
 ## CA status — read this first

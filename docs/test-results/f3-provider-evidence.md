@@ -9,7 +9,7 @@ endpoint; the deterministic-fake half is complete and documented below. Tracked 
 the backlog until evidence exists").
 
 This doc maps the F3 exit evidence and M0-03 acceptance criteria to concrete tests and
-commands, in the same shape as `docs/dev/done/f2-board-evidence.md`.
+commands.
 
 ## Scope delivered (F3.1–F3.5)
 
@@ -123,7 +123,7 @@ coverage demonstrates that the worker remains gated."_
   Suite status: **11/11 chromium** (local); Firefox/WebKit run in the CI matrix
   (browsers not installed locally — same delegation as F2).
 - **UI spike compliance:** the runs panel follows the recorded decisions
-  (`docs/ui-spike-decisions.md`): K1 (board is the composition), K2 (busy-disable),
+  (`docs/ui-design/ui-spike-decisions.md`): K1 (board is the composition), K2 (busy-disable),
   K3 (generation guards), K4 (caller-owned idempotency keys), K5/K6 (semantic
   controls, keyboard-operable), K8 (errors in the strip, retry with the same key),
   K11 (card screen hosts the run panel), A1 (same-origin), A7 (event-driven refresh —

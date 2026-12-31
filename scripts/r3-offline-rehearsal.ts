@@ -20,7 +20,7 @@
  * Run: `npx tsx scripts/r3-offline-rehearsal.ts [--out <receipt.json>]`
  * Exits 0 only when every check passes; prints a JSON receipt.
  * The operator-attested Windows run (physical network interrupt) is
- * recorded separately in docs/dev/r3-offline-rehearsal.md — this
+ * recorded separately in docs/test-results/r3-offline-rehearsal.md — this
  * fixture proves the software gate, not the physical disconnect.
  */
 import { writeFileSync } from 'node:fs';

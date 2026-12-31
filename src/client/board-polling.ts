@@ -1,6 +1,6 @@
 /**
  * Adaptive event polling (F2 board; upstream patterns K1/A1/A5 from
- * docs/ui-spike-decisions.md).
+ * docs/ui-design/ui-spike-decisions.md).
  *
  * - CURSOR-BASED (A1): polls GET /api/v1/events?after={cursor}, advances
  *   the cursor by `nextCursor`, and keeps it across disconnects — a

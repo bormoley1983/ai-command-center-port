@@ -1,6 +1,6 @@
 # First deliverable — implementation Q&A
 
-Status: historical worksheet for owner answers 1–31. The answer table preserves the original discussion and status notes. Use the [first-deliverable scope](first-deliverable-spec.md), [technical specification](first-deliverable-pack/technical-specification.md) and [development plan](first-deliverable-pack/development-plan.md) for the current implementation baseline and test requirements.
+Status: historical worksheet for owner answers 1–31. The answer table preserves the original discussion and status notes. Use the [first-deliverable scope](first-deliverable-spec.md), [technical specification](technical-specification.md) and [development plan](development-plan.md) for the current implementation baseline and test requirements.
 
 ## Agreed outcome
 

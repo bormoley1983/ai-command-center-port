@@ -12,14 +12,14 @@ Reviewed 26 December 2026 against [develop at de8f29a](https://github.com/bormol
 
 Checked rows mean the named implementation landed on develop. Backlog checkboxes track acceptance, including evidence and independent review. Branch-only work can still change or be lost during integration.
 
-- [x] F0 / V1, V1b — service, browser, storage, migrations, tooling and CI. Verify the [bootstrap checklist](../f0-acceptance-checklist.md) independently before closing V1.
+- [x] F0 / V1, V1b — service, browser, storage, migrations, tooling and CI. Verify the [bootstrap checklist](../acceptance/f0-acceptance-checklist.md) independently before closing V1.
 - [x] F1–F2 / V2 — local account and reset, project registration, default board, cards, lifecycle and history.
-- [x] F3–F4 / V3–V4 — LiteLLM configuration, planning, approval, single-worker execution, reservations, bounded tools and proposals. [Real Windows plan approval](../f6-6-ca-verified-m0-03-evidence.md) supersedes the old V3 demo reminder.
+- [x] F3–F4 / V3–V4 — LiteLLM configuration, planning, approval, single-worker execution, reservations, bounded tools and proposals. [Real Windows plan approval](../test-results/f6/f6-6-ca-verified-m0-03-evidence.md) supersedes the old V3 demo reminder.
 - [x] F5 / V5 — reviewer, correction limits, fallback, metrics, retention and progress log. Reconcile the four [V5 follow-ups](../backlog.md#m0--first-usable-vertical-slice) covering provider lifecycle, browser triggering, usage across roles and keyboard consent.
 - [x] F6 / V6 — intent, preflight, guarded apply and rollback implementation, conflict proposals, reconciliation, recovery UI and evidence. [#25](https://github.com/bormoley1983/ai-command-center-port/pull/25) and [#31](https://github.com/bormoley1983/ai-command-center-port/pull/31) merged. Production apply and recovery acceptance remain open.
 - [x] M1-0 contracts and handoff ([#32](https://github.com/bormoley1983/ai-command-center-port/pull/32)), M1-1a shared provider contract and M1-1b Codex adapter code on develop. The [Codex task](../second-deliverable-pack/tasks/m1-1b-codex.md) still records the M1-1b.3 workspace-read limitation.
 - [x] U1 F0 test triage, U2 UI spike, UI baseline and restyling of existing screens ([#29](https://github.com/bormoley1983/ai-command-center-port/pull/29), [#30](https://github.com/bormoley1983/ai-command-center-port/pull/30)). Verify remaining state fixtures, responsive keyboard flows and [UI-5 review](../ui-design/delivery.md) for UI1.
-- [x] Optional Compose build, loopback and database persistence smoke on Windows with Linux containers. [Interactive reset, real provider and review](../container-acceptance.md) remain open.
+- [x] Optional Compose build, loopback and database persistence smoke on Windows with Linux containers. [Interactive reset, real provider and review](../acceptance/container-acceptance.md) remain open.
 
 ## Second pack and PR #33
 
@@ -42,14 +42,14 @@ Local clone and board hashes identify inspected worktrees. Publish those revisio
 
 ## Remaining first-pack acceptance
 
-Use the [M0 matrix](../first-deliverable-pack/development-plan.md#acceptance-matrix), [candidate record](../f6-6-candidate-evidence.md) and [later evidence](../f6-6-closeout-followups.md) together. PR #31 merged after that record.
+Use the [M0 matrix](../first-deliverable-pack/development-plan.md#acceptance-matrix), [candidate record](../test-results/f6/f6-6-candidate-evidence.md) and [later evidence](../test-results/f6/f6-6-closeout-followups.md) together. PR #31 merged after that record.
 
 | Cases | What remains to show or decide |
 | --- | --- |
 | M0-01–05 | Preserve bootstrap/reset, Git and plain-folder, real planning, command consent and path-identity results. Pin the fresh install and OS-specific capability cases to the release candidate, including explicit pauses for unavailable modes. |
-| M0-06–08 | Finish live correction through acceptance. Compare browser-approved bytes on Git and plain folders using the production backend. Retain the [rollback report](../f6-6-m0-08-recovered-path-report.json) and show seeded per-path recovery in the browser. |
+| M0-06–08 | Finish live correction through acceptance. Compare browser-approved bytes on Git and plain folders using the production backend. Retain the [rollback report](../test-results/f6/f6-6-m0-08-recovered-path-report.json) and show seeded per-path recovery in the browser. |
 | M0-09–10 | Crash classification and journal reopen are recorded. Real crash continuation remains unproven. Dashboard and file-level restore/deletion evidence exists. Record the disposition of product restore and usage across roles under [ADR 0020](../decisions/0020-f6-5-acceptance-scope-decision.md) and the agreed scope. |
-| M0-11 | Run the [offline Windows checklist](../f6-6-m0-11-checklist.md) with internet disconnected and a genuinely local model, including restart, acceptance and deferred keyboard checks. Operator attestation is outstanding. |
+| M0-11 | Run the [offline Windows checklist](../test-results/f6/f6-6-m0-11-checklist.md) with internet disconnected and a genuinely local model, including restart, acceptance and deferred keyboard checks. Operator attestation is outstanding. |
 
 ## Remaining MVP after the two packs
 
@@ -67,7 +67,7 @@ The [specification](../specification.md) and [pack roadmap](../second-deliverabl
 | R3 Offline | Local routing and deterministic fixtures | Verify local operation without internet, visible network-dependent failures and zero silent fallback. Reuse M0-11, then repeat across M1. |
 | R4 Release | Build, CI, container smoke and backup interchange | **Unstarted** public packages and launcher. Validate install, upgrade, recovery, interoperability and published limitations across supported platforms. |
 
-Keep U3–U5 and P1–P6 with their feature owners. Check protocol fixtures, Git composition scenarios and attribution against [upstream triage](../upstream-test-triage.md) and the [reuse plan](../source-reuse.md). Browser coverage instrumentation and Vitest 5 are present. Verify the tooling upgrade against the CI matrix. Downgrades remain a separate decision.
+Keep U3–U5 and P1–P6 with their feature owners. Check protocol fixtures, Git composition scenarios and attribution against [upstream triage](../source-analysis/upstream-test-triage.md) and the [reuse plan](../source-analysis/source-reuse.md). Browser coverage instrumentation and Vitest 5 are present. Verify the tooling upgrade against the CI matrix. Downgrades remain a separate decision.
 
 [Later scope](../backlog.md#later) includes import, phone PWA/relay, headless deployment, plugins, credential management UI, richer routing, configurable progress-log tracking, notifications, languages and possible direct model integration. These are outside the MVP release gates.
 

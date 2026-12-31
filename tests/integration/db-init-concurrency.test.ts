@@ -5,9 +5,9 @@
  * used to fail with "database is locked" at `PRAGMA journal_mode = WAL`:
  * the mode switch can return SQLITE_BUSY without invoking the busy handler,
  * so busy_timeout alone does not cover it. Reproduced 17/60 synchronized
- * runs on Windows before the bounded retry in openDatabase (evidence in
- * docs/f0-bootstrap-progress.md); the same signature killed four CI Test
- * jobs at f10cfaa (children exited before STARTED / TABLE_READY).
+ * runs on Windows before the bounded retry in openDatabase;
+ * the same signature killed four CI Test jobs
+ * at f10cfaa (children exited before STARTED / TABLE_READY).
  *
  * These tests pin the fixed behavior through the REAL production
  * openDatabase, in real child processes released from a shared barrier:

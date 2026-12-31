@@ -18,7 +18,7 @@ specification those PRs build against.
 - **Provenance:** cases adapted from upstream cite the revision
   (`91cad1c8f82579df35cc81f33a08ed49f6217dbd`, Apache-2.0) and the
   modifications (sanitization, normalization). Behavioral adaptation only —
-  no upstream code copied ([source-reuse policy](../../source-reuse.md)).
+  no upstream code copied ([source-reuse policy](../../source-analysis/source-reuse.md)).
 - **Sanitized environment:** Git fixtures run under `sanitizedGitEnv()`
   (verified containment: conflicting inherited `GIT_*` variables cannot
   escape the sandbox — `tests/integration/fixture-harness.test.ts`).

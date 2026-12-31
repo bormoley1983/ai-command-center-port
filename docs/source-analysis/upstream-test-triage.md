@@ -17,7 +17,7 @@ acceptance test each owning milestone must add.
 - License: Apache-2.0 (upstream `LICENSE`).
 
 **Attribution policy:** this port reuses no upstream source or test
-code (docs/source-reuse.md: behavioral adaptation only). The upstream
+code (docs/source-analysis/source-reuse.md: behavioral adaptation only). The upstream
 scenarios are recorded here as BEHAVIORAL requirements — the port's
 tests are written natively against the port contract and never copied.
 Scenario names below are upstream identifiers, quoted for traceability.
@@ -113,5 +113,5 @@ sanitized-fixture discipline above.
 - Backlog U1 (docs/backlog.md) — this triage.
 - Fixture harness: tests/fixtures/harness.ts; tests:
   tests/integration/fixture-harness.test.ts.
-- Attribution policy: docs/source-reuse.md; UI pattern decisions:
-  docs/ui-spike-decisions.md.
+- Attribution policy: docs/source-analysis/source-reuse.md; UI pattern decisions:
+  docs/ui-design/ui-spike-decisions.md.

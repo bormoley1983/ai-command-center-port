@@ -34,7 +34,7 @@ The adjacent Swift checkout was located at `D:/DEV/ai-command-center` (the path
 in the request appears truncated), revision `378fd7dad4a053d84dc1ab444d39d24011a690a6`.
 Its `Sources/Style.swift` was inspected for the general idea of semantic themes;
 no source, palette or layout was copied. The separately pinned historical source
-and license are recorded in [source reference](../source-reference.md). The
+and license are recorded in [source reference](../source-analysis/source-reference.md). The
 checkout revision differs from that historical pin; no compatibility is claimed.
 The existing port components and [product specification](../specification.md)
 are the source for the screens and controls described here. New functionality

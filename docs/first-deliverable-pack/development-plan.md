@@ -1,6 +1,6 @@
 # First deliverable development and validation plan
 
-Implement in the order below. This table defines the F0–F6 sequence for the [first deliverable scope](../first-deliverable-spec.md). V, P and U references point to the [backlog](../backlog.md). Each patch should leave the existing flow runnable and include its design changes, red/green test evidence, measured coverage, source attribution where applicable and independent review. Track unfinished criteria in the backlog until evidence exists.
+Implement in the order below. This table defines the F0–F6 sequence for the [first deliverable scope](first-deliverable-spec.md). V, P and U references point to the [backlog](../backlog.md). Each patch should leave the existing flow runnable and include its design changes, red/green test evidence, measured coverage, source attribution where applicable and independent review. Track unfinished criteria in the backlog until evidence exists.
 
 The [F5 development plan](f5-development-plan.md) decomposes review and reporting into independently verifiable deliverables, subject to reconciling the final merged F4 interfaces.
 

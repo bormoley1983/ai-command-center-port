@@ -3,7 +3,7 @@
  *
  * Extends `operation_paths` (rebuilt by migration 34) with the durable
  * per-target plan and checkpoint columns the guarded-apply / rollback
- * engine needs (ADR 0014 §2; docs/dev/f6-2-guarded-application-rollback.md):
+ * engine needs (ADR 0014 §2):
  *
  *   - apply plan: `operation_type` ('create' | 'edit' | 'delete' | 'move'),
  *     `order_index` (application order), `expected_postimage_digest`

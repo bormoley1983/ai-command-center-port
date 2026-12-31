@@ -2,7 +2,7 @@
 
 The [source comparison](source-comparison.md) identifies useful behavior. This plan specifies **how to reuse it** in the Node/browser port, at the reviewed [source revision](source-reference.md). Reuse is a means to deliver the owner's MVP; it does not add mobile, relay, remote MCP tools or import to the MVP. No source code has yet been imported or tested in the port.
 
-The [first deliverable review](first-deliverable-pack/review.md) records the M0 source findings. Follow the [development plan](first-deliverable-pack/development-plan.md) for implementation order and acceptance evidence.
+The [first deliverable review](../first-deliverable-pack/review.md) records the M0 source findings. Follow the [development plan](../first-deliverable-pack/development-plan.md) for implementation order and acceptance evidence.
 
 ## Selection rule
 

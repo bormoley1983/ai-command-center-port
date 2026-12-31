@@ -1,7 +1,7 @@
 # Product and technical specification — cross-platform AI Command Center
 
 Status: agreed MVP direction, ready for implementation planning. Date: 2026-12-05.
-This document records the owner's answers. Where detail is not decided, requirements below describe a proposed implementation or an explicit decision still needed, not existing behavior. The [source reference](source-reference.md) identifies the independent upstream application and its reviewed revision. The upstream macOS app remains independently maintained.
+This document records the owner's answers. Where detail is not decided, requirements below describe a proposed implementation or an explicit decision still needed, not existing behavior. The [source reference](source-analysis/source-reference.md) identifies the independent upstream application and its reviewed revision. The upstream macOS app remains independently maintained.
 
 ## 1. Goal and success
 
@@ -104,7 +104,7 @@ Choose Node version, web/server frameworks, database and migration mechanism; id
 
 ## 13. Source-informed implementation requirements
 
-A targeted comparison is recorded in [source comparison](source-comparison.md), with source links and verification cases. It strengthens the agreed design without changing the owner's choices:
+A targeted comparison is recorded in [source comparison](source-analysis/source-comparison.md), with source links and verification cases. It strengthens the agreed design without changing the owner's choices:
 
 - For planned writes, produce and validate a structured read-only plan of operations, canonical paths, dependencies and verification resources; reserve conflicting paths and shared resources and revalidate before integration. Start with conservative project-wide reservation if necessary; do not enable parallel writes without tested coordination.
 - Track base/current/proposed versions and conflicts. Validate path, link and file-type behavior on each platform; preflight changes, detect concurrent mutation, and report incomplete rollback. Worktrees and staging are not sandboxes.
@@ -115,7 +115,7 @@ A targeted comparison is recorded in [source comparison](source-comparison.md), 
 
 ## 14. Source implementation reuse
 
-Follow the [source reuse plan](source-reuse.md): use Git worktrees and Git's merge implementation; adapt relevant upstream write-plan contracts, agent protocol cases, review templates and test scenarios; evaluate selective reuse of the upstream browser UI through a measured spike. Translate the source's Swift orchestration and safety algorithms into the chosen cross-platform core rather than requiring a macOS-only Swift build. Preserve source provenance and applicable notices. Source PWA/relay compatibility and workspace import remain later goals. Every candidate must pass platform, security and behavior tests before adoption.
+Follow the [source reuse plan](source-analysis/source-reuse.md): use Git worktrees and Git's merge implementation; adapt relevant upstream write-plan contracts, agent protocol cases, review templates and test scenarios; evaluate selective reuse of the upstream browser UI through a measured spike. Translate the source's Swift orchestration and safety algorithms into the chosen cross-platform core rather than requiring a macOS-only Swift build. Preserve source provenance and applicable notices. Source PWA/relay compatibility and workspace import remain later goals. Every candidate must pass platform, security and behavior tests before adoption.
 ## 15. First-deliverable decisions
 
-The [first-deliverable scope](first-deliverable-spec.md) records how the owner Q&A applies to M0. The [first deliverable pack](first-deliverable-pack/README.md) supplies the technical contracts and acceptance matrix. Follow the [M0 decision record](decisions/0002-first-deliverable.md) for design choices and the evidence required before enabling capabilities. Broader MVP scope remains governed by this specification.
+The [first-deliverable scope](first-deliverable-pack/first-deliverable-spec.md) records how the owner Q&A applies to M0. The [first deliverable pack](first-deliverable-pack/README.md) supplies the technical contracts and acceptance matrix. Follow the [M0 decision record](decisions/0002-first-deliverable.md) for design choices and the evidence required before enabling capabilities. Broader MVP scope remains governed by this specification.

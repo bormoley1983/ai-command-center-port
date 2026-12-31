@@ -16,7 +16,7 @@ is not a claim that the corresponding M0 acceptance gate has passed
 | Reviewed `develop` SHA    | `27c88be5a8099c2ad085502ee8981dcd16b7749a` — merge of PR #31 (feat/f6-6-closeout)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | F0–F6 merged status       | **All merged.** F0–F5 via earlier PRs; F6 closeout via PR #31. Acceptance and release status are authoritative only in [readiness.md](readiness.md); this matrix records merged seams and technical limitations only.                                                                                                                                                                                                                                                                                                                                                                         |
 | Verification this refresh | `npm ci`; `npm test` subset of 10 seam suites: 345 passed, 1 environment failure (missing `node_modules/tsx`) before `npm ci`; after `npm ci`, `tests/integration/f6-4-startup-reconciliation.test.ts` re-run: **78 passed**; `npm run typecheck` and `npm run lint` clean. Whole-PR release review passed at `aacdd72ec7efb7c44bde3b3383f571c7ee18f8c5`. Rows marked **run this refresh** were executed in that subset; other cited checks are present in the tree and covered historically (PR #31 release review) but were **not executed in this refresh** — see the Verification column. |
-| Upstream reference        | `91cad1c8f82579df35cc81f33a08ed49f6217dbd` (nvlab-pro mirror), Apache-2.0; behavioral adaptation only — no upstream code copied ([source-reuse policy](../../source-reuse.md))                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Upstream reference        | `91cad1c8f82579df35cc81f33a08ed49f6217dbd` (nvlab-pro mirror), Apache-2.0; behavioral adaptation only — no upstream code copied ([source-reuse policy](../../source-analysis/source-reuse.md))                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 State vocabulary:
 
@@ -63,12 +63,12 @@ State vocabulary:
 - Real-crash exactly-once continuation: crash-boundary _classification_
   is verified, but executing a supported continuation exactly once
   after a real crash is unsupported/out of scope (ADR 0020,
-  investigation-only). See `docs/f6-6-m0-09-record-only-evidence.md`.
+  investigation-only). See `docs/test-results/f6/f6-6-m0-09-record-only-evidence.md`.
 - M0-11 offline operator attestation: no evidence yet; operator-gated.
 - Live M0-06 acceptance leg against a real provider (plan/approval/
   review legs demonstrated; acceptance leg stopped at a correction
   refusal). M0-07 browser/production-apply leg and M0-10 product
-  restore remain open per `docs/f6-6-closeout-followups.md`.
+  restore remain open per `docs/test-results/f6/f6-6-closeout-followups.md`.
 
 ## Per-consumer seam map (M1-0.1)
 

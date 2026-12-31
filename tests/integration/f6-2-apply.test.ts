@@ -1,7 +1,7 @@
 /**
  * F6-2 S3 — guarded apply engine contract tests.
  *
- * Pins (docs/dev/f6-2-integration-recovery.md S3; ADR 0014):
+ * Pins (F6-2 guarded application; ADR 0014):
  * - journal-driven application: plan rows (migration-35 columns) drive
  *   mutation; every path transitions pending → completed/unchanged/uncertain
  *   with preimage/applied facts journaled around the mutation;

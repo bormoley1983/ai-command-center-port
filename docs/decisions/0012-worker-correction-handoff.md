@@ -114,8 +114,7 @@ correction handoff (`src/server/worker/correction-handoff.ts`, migration v31,
 
 The independent full-scope Tech Lead review returned REVIEW_FAILED with 2×P1,
 2×P2 + follow-ups. This amendment records the contract changes implemented in
-the remediation (task record `docs/dev/done/f5-remediation.md`, slice-2 round-1
-section):
+the remediation (slice 2, round 1):
 
 1. **P1-1 — corrected intents travel through the proposal machinery.** The
    correction response contract is now schema version 2: an optional
@@ -187,8 +186,7 @@ restart disposition (P2-3) and the retention/usage coverage (P2-4 + follow-up).
 The independent re-review confirmed P1-2 (plan/execution-epoch pins), P2-3
 (restart no-fabrication) and the P2-4 core retention SQL, and verified the
 patch-to-patch route + separate review — but returned five findings
-(2×P1, 3×P2), all addressed in this amendment (task record
-`docs/dev/done/f5-remediation.md`, slice-2 round-2 section):
+(2×P1, 3×P2), all addressed in this amendment (slice 2, round 2):
 
 1. **P1-A — the corrected-operation authorization was path-only and could
    widen the approved operation.** The old scope check accepted any allowed
@@ -260,8 +258,7 @@ explicit `operationIds`), P2-C (the `contentStore` marker), P2-D (the
 scoped-history retention exclusion) and P2-E (usage at response time), and
 confirmed P1-A's operation-kind + current-plan path check — but returned two
 new P1 findings, both about the base-evidence / guard path. Both are
-addressed in this amendment (task record `docs/dev/done/f5-remediation.md`,
-slice-2 round-3 section):
+addressed in this amendment (slice 2, round 3):
 
 1. **P1 — the existing-file fallback produced edit/delete revisions the
    verified reviewer could not review.** The round-2 fallback recorded only
@@ -327,8 +324,7 @@ integrated HTTP test demonstrates a fresh edit on an existing unbound path
   finding PARTIAL (the guard runs for bound + unbound targets + handles
   missing edit/delete + occupied create separately; folded lookup exists — but
   guard success alone does not guarantee a regular file). It returned ONE new
-  P1, addressed in this amendment (task record `docs/dev/done/f5-remediation.md`,
-  slice-2 round-4 section):
+  P1, addressed in this amendment (slice 2, round 4):
 
 * **A directory replacement at a bound edit/delete target passed the new
   validation.** `path-guard.ts` returns `ok:true` for directories; the

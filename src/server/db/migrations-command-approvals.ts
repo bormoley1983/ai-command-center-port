@@ -2,8 +2,7 @@
  * Command-approvals migration (version 12) — F4.7a (Gap 2), the pending
  * command display the governed command surface must show.
  *
- * Schema contract (per docs/dev/f4-worker-command-flow.md, "Gap 2
- * implementation detail"):
+ * Schema contract for command approvals:
  *
  * - `command_approvals`: the run record of WHICH command is awaiting
  *   approval and WHAT the operator must see to decide it. `display_json`

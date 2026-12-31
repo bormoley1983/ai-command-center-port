@@ -196,7 +196,7 @@ mutation-backend.ts` now gates the writers: `requireMutationBackend()`
     fails BEFORE ANY filesystem traversal/mutation with a typed
     `mutation-backend-unavailable` error. The projection and the Git-exclude
     operation are therefore DISABLED on the current runtime (limitation
-    recorded here and in the task record); the staged mechanism in
+    recorded here); the staged mechanism in
     safe-write.ts is retained as the backend a verified platform would
     drive, and the capability is the single source of truth for enablement
     (slice-4 platform evidence may unblock a platform only when a verified
@@ -257,7 +257,7 @@ projection there and record the limitation"):
 
 The gating rule is part of the contract, not a TODO. Slice 4 records the
 platform evidence (SHA, command, platform, outcomes, skipped fixtures) in
-the task record.
+the platform verification results.
 
 ## 8. Material choices
 
@@ -296,8 +296,7 @@ the task record.
 - "Define the concise project-root log fields and sanitization rules" →
   §3 (location/format/fields) + §4 (sanitization).
 - "Record material decisions" → §8 (this ADR).
-- "Create docs/dev/f5-6-progress-log.md with acceptance mapping" → the
-  task record.
+- Map progress log behavior to the acceptance criteria.
 - "Block any platform whose containment behavior is unproven" → §7:
   enablement gated on platform-specific F5-6 MUTATION evidence; the
   Windows F4 resolver evidence is recorded as prerequisite evidence; all
