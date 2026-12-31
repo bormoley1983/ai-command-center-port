@@ -1446,20 +1446,36 @@ export function closeCapacityInterval(
                 `interval '${invocationId}' has an unresolved unverified gap and requires an explicit accounting decision to close`,
               );
             }
-            const aliveFn = deps.isProcessAlive ?? isProcessAlive;
-            if (fresh.owner_pid !== null && aliveFn(fresh.owner_pid)) {
-              throw new CapacityError(
-                `interval '${invocationId}' ownership is unproven and cannot be closed`,
-              );
+            if (unresolvedClaims && deps.acceptUnverifiedGap) {
+              // Explicit durable accounting decision: record it against the
+              // episode and release the global hold exactly here, BEFORE
+              // the liveness check — a recycled low PID (e.g. 99) that
+              // happens to be alive on Linux/macOS must not veto a close
+              // the operator has explicitly decided on. The frozen
+              // pending boundary already charges only verified progress.
+              app
+                .statement(
+                  'UPDATE capacity_unverified_gap_claims SET resolved_at_ms = ? WHERE invocation_id = ? AND resolved_at_ms IS NULL',
+                )
+                .run(performance.now(), invocationId);
+              app
+                .statement(
+                  'UPDATE capacity_elapsed_clock SET unverified_gap_ms = 0, perf_ms = ? WHERE id = 1',
+                )
+                .run(productionElapsedMs());
+            } else {
+              const aliveFn = deps.isProcessAlive ?? isProcessAlive;
+              if (fresh.owner_pid !== null && aliveFn(fresh.owner_pid)) {
+                throw new CapacityError(
+                  `interval '${invocationId}' ownership is unproven and cannot be closed`,
+                );
+              }
             }
           } else if (unresolvedClaims && !deps.acceptUnverifiedGap) {
             throw new CapacityError(
               `interval '${invocationId}' has an unresolved unverified gap and cannot be closed`,
             );
-          }
-          if (unresolvedClaims && deps.acceptUnverifiedGap) {
-            // Explicit durable accounting decision: record it against the
-            // episode and release the global hold exactly here.
+          } else if (unresolvedClaims && deps.acceptUnverifiedGap) {
             app
               .statement(
                 'UPDATE capacity_unverified_gap_claims SET resolved_at_ms = ? WHERE invocation_id = ? AND resolved_at_ms IS NULL',
@@ -1520,11 +1536,16 @@ export function closeCapacityInterval(
             `interval '${invocationId}' has an unresolved unverified gap and requires an explicit accounting decision to close`,
           );
         }
-        const aliveFn = deps.isProcessAlive ?? isProcessAlive;
-        if (row.owner_pid !== null && aliveFn(row.owner_pid)) {
-          throw new CapacityError(
-            `interval '${invocationId}' ownership is unproven and cannot be closed`,
-          );
+        // An explicit accounting decision supersedes the raw-PID
+        // liveness gate here too (recycled low PIDs are alive on
+        // Linux/macOS but dead on Windows).
+        if (!deps.acceptUnverifiedGap) {
+          const aliveFn = deps.isProcessAlive ?? isProcessAlive;
+          if (row.owner_pid !== null && aliveFn(row.owner_pid)) {
+            throw new CapacityError(
+              `interval '${invocationId}' ownership is unproven and cannot be closed`,
+            );
+          }
         }
       }
       const end = floorMs(ms, row.checkpoint_at_ms);
