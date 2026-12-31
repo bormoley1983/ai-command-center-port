@@ -87,6 +87,24 @@ import { workspaceMigration } from './migrations-workspace.js';
 import { attachmentsMigration } from './migrations-attachments.js';
 import { preferencesMigration } from './migrations-preferences.js';
 import { retentionSurfacesMigration } from './migrations-retention-surfaces.js';
+import {
+  capacityElapsedMigration,
+  capacityElapsedTimelineMigration,
+  capacityElapsedCoordinateRepairMigration,
+  capacityElapsedClockStampMigration,
+  capacityElapsedEndRepairCorrectionMigration,
+  capacityElapsedOpenOnlyRebaseMigration,
+  capacitySegmentBaseMigration,
+  capacityClockUnverifiedGapMigration,
+  capacityUnverifiedGapClaimsMigration,
+  capacityUnverifiedGapEpisodesMigration,
+  capacityPendingBoundaryMigration,
+  capacityPendingKindMigration,
+  capacityElapsedOpenRebaseMigration,
+  capacityElapsedSegmentNormalizeMigration,
+  capacityMigration,
+  capacitySegmentsMigration,
+} from './migrations-capacity.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -181,4 +199,20 @@ export const allMigrations: readonly Migration[] = [
   attachmentsMigration,
   preferencesMigration,
   retentionSurfacesMigration,
+  capacityMigration,
+  capacitySegmentsMigration,
+  capacityElapsedMigration,
+  capacityElapsedTimelineMigration,
+  capacityElapsedCoordinateRepairMigration,
+  capacityElapsedClockStampMigration,
+  capacityElapsedEndRepairCorrectionMigration,
+  capacityElapsedSegmentNormalizeMigration,
+  capacityElapsedOpenRebaseMigration,
+  capacityElapsedOpenOnlyRebaseMigration,
+  capacitySegmentBaseMigration,
+  capacityClockUnverifiedGapMigration,
+  capacityUnverifiedGapClaimsMigration,
+  capacityUnverifiedGapEpisodesMigration,
+  capacityPendingBoundaryMigration,
+  capacityPendingKindMigration,
 ];

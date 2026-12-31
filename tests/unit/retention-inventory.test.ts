@@ -26,6 +26,15 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 const EXPECTED_TABLES = [
   'accounts',
   'app_meta',
+  'capacity_elapsed_clock',
+  'capacity_extensions',
+  'capacity_intervals',
+  'capacity_pauses',
+  'capacity_platform_evidence',
+  'capacity_policies',
+  'capacity_segments',
+  'capacity_unverified_gap_claims',
+  'capacity_waits',
   'attempts',
   'cards',
   'command_approvals',
@@ -134,15 +143,15 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 83 inventoried tables — no more, no less', () => {
+  it('creates exactly the 92 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 85 (the verified head)', () => {
+  it('tracks the schema marker at version 101 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('85');
+    expect(meta.value).toBe('101');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {
