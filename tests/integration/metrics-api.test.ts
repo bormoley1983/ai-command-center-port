@@ -338,12 +338,15 @@ describe('metrics API — filters', () => {
     expect(body.global.runCount).toBe(2);
   });
 
-  it('the time window filters by creation time (inclusive)', async () => {
-    const res = await get(`/api/v1/metrics/projection?from=${T1}&to=${T1}`);
+  it('the time window filters by creation time (half-open [from, to))', async () => {
+    const res = await get(`/api/v1/metrics/projection?from=2026-12-14T00:00:00.000Z&to=${T2}`);
     expect(res.statusCode).toBe(200);
     const body = res.json();
     // runA created T1, runB T1 (createRun clock), runC T2 -> two tasks.
-    expect(body.tasks).toHaveLength(2); // runA + runB (T1); runC (T2) excluded
+    expect(body.tasks).toHaveLength(2); // runA + runB (T1); runC (T2) excluded by exclusive `to`
+    expect(body.dimensions).toBeDefined();
+    expect(body.dimensions.timeZone).toBe('UTC');
+    expect(body.dimensions.days).toHaveLength(1);
   });
 
   it('outcome matches terminal-state evidence only', async () => {

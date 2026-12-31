@@ -78,6 +78,10 @@ export interface ProjectedUsage extends CostRecord {
   promptTokens: number | null;
   completionTokens: number | null;
   totalTokens: number | null;
+  /** D6b: cache tokens INCLUDED in promptTokens (read hits) when reported. */
+  cacheReadTokens?: number | null;
+  /** D6b: additional cache writes when reported. */
+  cacheWriteTokens?: number | null;
 }
 
 /** One projected invocation (the durable invocation identity + its usage). */
@@ -92,6 +96,14 @@ export interface ProjectedInvocation {
    * and the filters module narrows invocations by it.
    */
   model?: string | null;
+  /** D6b: agent/role that produced the invocation (e.g. worker, reviewer). */
+  agent?: string | null;
+  /** D6b: service instance that executed the invocation. */
+  service?: string | null;
+  /** D6b: invocation start (UTC ISO) when recorded. */
+  startedAt?: string | null;
+  /** D6b: invocation terminal time (UTC ISO), null while open. */
+  endedAt?: string | null;
 }
 
 /**
@@ -161,6 +173,8 @@ export interface TokenTotals {
 export interface TaskMetrics {
   runId: string;
   projectId: string;
+  /** D6b: run creation instant (UTC ISO) for day/hour bucketing. */
+  createdAt: string;
   time: RunTimeMetrics;
   counts: DeduplicatedEventCounts;
   costs: CostAggregation;
@@ -528,6 +542,7 @@ function projectTask(run: ProjectedRunInput, now: string): TaskMetrics {
   return {
     runId: run.runId,
     projectId: run.projectId,
+    createdAt: run.createdAt,
     time: {
       elapsedMs: lifecycleMetrics.elapsedMs,
       activeMs: splitMetrics.activeMs,

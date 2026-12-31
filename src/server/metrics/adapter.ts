@@ -241,8 +241,18 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
   }
 
   const invocations = app
-    .prepare('SELECT run_id, id, route_model FROM reviewer_invocations ORDER BY id')
-    .all() as Array<{ run_id: number; id: string; route_model: string }>;
+    .prepare(
+      'SELECT run_id, id, route_model, role, service_instance, dispatched_at, terminal_at FROM reviewer_invocations ORDER BY id',
+    )
+    .all() as Array<{
+    run_id: number;
+    id: string;
+    route_model: string;
+    role: string;
+    service_instance: string;
+    dispatched_at: string;
+    terminal_at: string | null;
+  }>;
   // The validated per-invocation usage (version 27+); the absence of a
   // row is the legacy `missing` verdict (unknown, never zero-as-fact).
   const usageRows = new Map<string, UsageRow>(
@@ -262,6 +272,73 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
       invocationId: row.id,
       usage: usageFromRow(usageRows.get(row.id)),
       model: row.route_model,
+      agent: row.role,
+      service: row.service_instance,
+      startedAt: row.dispatched_at,
+      endedAt: row.terminal_at,
+    });
+  }
+
+  // D6b worker-inclusive projection: worker handoff invocations are
+  // first-class evidence (hidden results / recovered invocations still
+  // count; usage from worker_handoff_usage, missing when no row).
+  const handoffs = app
+    .prepare(
+      `SELECT h.id, h.run_id, h.route_model, h.role, h.service_instance,
+              h.dispatched_at, h.terminal_at, u.status AS usage_status,
+              u.prompt_tokens, u.completion_tokens, u.total_tokens, u.cost, u.currency
+         FROM worker_handoffs h
+         LEFT JOIN worker_handoff_usage u ON u.handoff_id = h.id
+         ORDER BY h.rowid`,
+    )
+    .all() as Array<{
+    id: string;
+    run_id: number;
+    route_model: string;
+    role: string;
+    service_instance: string;
+    dispatched_at: string;
+    terminal_at: string | null;
+    usage_status: string | null;
+    prompt_tokens: number | null;
+    completion_tokens: number | null;
+    total_tokens: number | null;
+    cost: number | null;
+    currency: string | null;
+  }>;
+  for (const row of handoffs) {
+    const run = byRun.get(String(row.run_id));
+    if (run === undefined) {
+      continue;
+    }
+    const usage: ProjectedUsage =
+      row.usage_status === 'recorded'
+        ? {
+            status: 'reported',
+            cost: row.cost,
+            currency: row.currency,
+            promptTokens: row.prompt_tokens,
+            completionTokens: row.completion_tokens,
+            totalTokens: row.total_tokens,
+          }
+        : row.usage_status === 'invalid'
+          ? {
+              status: 'invalid-cost',
+              cost: null,
+              currency: null,
+              promptTokens: null,
+              completionTokens: null,
+              totalTokens: null,
+            }
+          : MISSING_USAGE;
+    run.invocations.push({
+      invocationId: row.id,
+      usage,
+      model: row.route_model,
+      agent: row.role,
+      service: row.service_instance,
+      startedAt: row.dispatched_at,
+      endedAt: row.terminal_at,
     });
   }
 

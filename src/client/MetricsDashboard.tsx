@@ -24,6 +24,9 @@ import {
   type CostAggregation,
   type FlowIssueFilters,
   type FlowIssueRow,
+  type DayBucket,
+  type DimensionGroup,
+  type Dimensions,
   type MetricsProjection,
   type ProjectionFilters,
   type TimeView,
@@ -167,9 +170,67 @@ interface FilterState {
   to: string;
   model: string;
   outcome: string;
+  agent: string;
+  service: string;
+  runId: string;
+  timeZone: string;
 }
 
-const EMPTY_FILTERS: FilterState = { projectId: '', from: '', to: '', model: '', outcome: '' };
+const EMPTY_FILTERS: FilterState = {
+  projectId: '',
+  from: '',
+  to: '',
+  model: '',
+  outcome: '',
+  agent: '',
+  service: '',
+  runId: '',
+  timeZone: '',
+};
+
+/** D6b: restore applied filters from the URL so a History deep link
+ * survives navigation and return. */
+function filtersFromUrl(): FilterState {
+  if (typeof window === 'undefined') {
+    return EMPTY_FILTERS;
+  }
+  const params = new URLSearchParams(window.location.search);
+  // Only a History deep link (runId) restores filters on mount; a bare
+  // refresh starts clean so stale filter state never hijacks the view.
+  if (params.get('runId') === null) {
+    return EMPTY_FILTERS;
+  }
+  const pick = (key: string): string => params.get(key) ?? '';
+  return {
+    projectId: pick('projectId'),
+    from: pick('from'),
+    to: pick('to'),
+    model: pick('model'),
+    outcome: pick('outcome'),
+    agent: pick('agent'),
+    service: pick('service'),
+    runId: pick('runId'),
+    timeZone: pick('timeZone'),
+  };
+}
+
+function syncUrl(filters: FilterState): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  const params = new URLSearchParams();
+  (Object.entries(filters) as [keyof FilterState, string][]).forEach(([k, v]) => {
+    if (v !== '') {
+      params.set(k, v);
+    }
+  });
+  const qs = params.toString();
+  window.history.replaceState(
+    {},
+    '',
+    qs === '' ? window.location.pathname : `${window.location.pathname}?${qs}`,
+  );
+}
 
 function definedFilters(filters: FilterState): {
   projection: ProjectionFilters;
@@ -197,15 +258,160 @@ function definedFilters(filters: FilterState): {
   if (filters.outcome !== '') {
     projection.outcome = filters.outcome;
   }
+  if (filters.agent !== '') {
+    projection.agent = filters.agent;
+  }
+  if (filters.service !== '') {
+    projection.service = filters.service;
+  }
+  if (filters.runId !== '') {
+    projection.runId = filters.runId;
+  }
+  if (filters.timeZone !== '') {
+    projection.timeZone = filters.timeZone;
+  }
   return { projection, flow };
+}
+
+function GroupTable({ testId, groups }: { testId: string; groups: DimensionGroup[] }): JSX.Element {
+  if (groups.length === 0) {
+    return <p data-testid={`${testId}-empty`}>No invocation evidence for this dimension yet.</p>;
+  }
+  return (
+    <div className="table-scroll" role="region" aria-label={testId} tabIndex={0}>
+      <table role="table" data-testid={testId}>
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader">key</th>
+            <th role="columnheader">invocations</th>
+            <th role="columnheader">runs</th>
+            <th role="columnheader">reported tokens</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          {groups.map((g) => (
+            <tr role="row" key={g.key} data-testid={`${testId}-row`}>
+              <td role="cell">{g.key}</td>
+              <td role="cell">{g.invocationCount}</td>
+              <td role="cell">{g.runCount}</td>
+              <td role="cell">
+                {g.tokenTotal ?? <span data-testid="metrics-unknown">{UNKNOWN}</span>} (
+                {g.knownTokenCount} known / {g.unknownTokenCount} unknown)
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function DimensionsSections({
+  dimensions,
+  topBy,
+  onTopByChange,
+  onDrillDay,
+  historyHref,
+}: {
+  dimensions: Dimensions;
+  topBy: 'elapsed' | 'tokens';
+  onTopByChange: (by: 'elapsed' | 'tokens') => void;
+  onDrillDay: (day: DayBucket) => void;
+  historyHref: (runId: string) => string;
+}): JSX.Element {
+  const top = topBy === 'elapsed' ? dimensions.topByElapsed : dimensions.topByTokens;
+  const hasCache = dimensions.byModel.some((m) => m.cache !== null);
+  return (
+    <>
+      <h3 data-testid="metrics-work-time-heading">Work time</h3>
+      <div data-testid="metrics-work-time">
+        <p>
+          elapsed {formatMs(dimensions.workTime.elapsedMs)} / active{' '}
+          {formatMs(dimensions.workTime.activeMs)} / aggregate worker{' '}
+          {formatMs(dimensions.workTime.aggregateWorkerMs)} ({dimensions.workTime.invocationCount}{' '}
+          invocations, {dimensions.workTime.unknownDurationCount} without duration evidence)
+        </p>
+        <p data-testid="metrics-time-zone">
+          Time zone: {dimensions.timeZone} (UTC instants, half-open range)
+        </p>
+      </div>
+      <h3 data-testid="metrics-agent-heading">By agent</h3>
+      <GroupTable testId="metrics-by-agent" groups={dimensions.byAgent} />
+      <h3 data-testid="metrics-service-heading">By service</h3>
+      <GroupTable testId="metrics-by-service" groups={dimensions.byService} />
+      <h3 data-testid="metrics-top-tasks-heading">Top tasks</h3>
+      <div data-testid="metrics-top-tasks">
+        <button
+          type="button"
+          data-testid="metrics-top-elapsed"
+          onClick={() => onTopByChange('elapsed')}
+        >
+          By duration
+        </button>{' '}
+        <button
+          type="button"
+          data-testid="metrics-top-tokens"
+          onClick={() => onTopByChange('tokens')}
+        >
+          By reported tokens
+        </button>
+        <ul>
+          {top.map((task) => (
+            <li key={task.runId} data-testid="metrics-top-task">
+              {task.runId}:{' '}
+              {topBy === 'elapsed'
+                ? formatMs(task.time.elapsedMs)
+                : (task.tokens.total.total ?? UNKNOWN)}{' '}
+              tokens{' '}
+              <a data-testid="metrics-history-link" href={historyHref(task.runId)}>
+                History
+              </a>
+            </li>
+          ))}
+        </ul>
+        {top.length === 0 && <p data-testid="metrics-top-empty">No tasks in this range.</p>}
+      </div>
+      <h3 data-testid="metrics-days-heading">By day</h3>
+      <ul data-testid="metrics-days">
+        {dimensions.days.map((day) => (
+          <li key={`${day.date}@${day.offset}`} data-testid="metrics-day">
+            <button type="button" data-testid="metrics-day-drill" onClick={() => onDrillDay(day)}>
+              {day.date} ({day.offset}) � {day.runCount} runs, elapsed {formatMs(day.elapsedMs)}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {dimensions.days.length === 0 && (
+        <p data-testid="metrics-days-empty">No days in this range.</p>
+      )}
+      <h3 data-testid="metrics-models-heading">Tokens by model</h3>
+      {dimensions.byModel.length === 0 && (
+        <p data-testid="metrics-models-empty">No model evidence yet.</p>
+      )}
+      {dimensions.byModel.map((m) => (
+        <div key={m.model} data-testid="metrics-model-row">
+          <strong>{m.model}</strong>: <TokenCell tokens={m.tokens} />
+          {hasCache && m.cache !== null && (
+            <span data-testid="metrics-cache">
+              {' '}
+              cache read {m.cache.readTokens} / write {m.cache.writeTokens} ({m.cache.knownCount}{' '}
+              known / {m.cache.unknownCount} unknown)
+            </span>
+          )}
+        </div>
+      ))}
+    </>
+  );
 }
 
 export function MetricsDashboard(): JSX.Element {
   const [projection, setProjection] = useState<MetricsProjection | null>(null);
   const [issues, setIssues] = useState<FlowIssueRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
-  const [applied, setApplied] = useState<FilterState>(EMPTY_FILTERS);
+  const [initial] = useState<FilterState>(() => filtersFromUrl());
+  const [filters, setFilters] = useState<FilterState>(initial);
+  const [applied, setApplied] = useState<FilterState>(initial);
+  const [topBy, setTopBy] = useState<'elapsed' | 'tokens'>('elapsed');
   // Round-3 P3: the results are tied to the query that produced them —
   // `loading` is set SYNCHRONOUSLY with every query change (the handler
   // below), so the previous response (and its empty-state labels) never
@@ -221,15 +427,11 @@ export function MetricsDashboard(): JSX.Element {
     // never re-runs, and the dashboard would load forever. A repeated
     // query WITH an outstanding error still retries (the fresh object
     // reference re-runs the effect).
-    const sameQuery =
-      next.projectId === applied.projectId &&
-      next.from === applied.from &&
-      next.to === applied.to &&
-      next.model === applied.model &&
-      next.outcome === applied.outcome;
+    const sameQuery = JSON.stringify(next) === JSON.stringify(applied);
     if (sameQuery && error === null) {
       return; // the displayed results already correspond to this query
     }
+    syncUrl(next);
     setApplied(next);
     setLoading(true);
     setNonce((n) => n + 1);
@@ -264,12 +466,7 @@ export function MetricsDashboard(): JSX.Element {
     };
   }, [applied, nonce]);
 
-  const anyFilterApplied =
-    applied.projectId !== '' ||
-    applied.from !== '' ||
-    applied.to !== '' ||
-    applied.model !== '' ||
-    applied.outcome !== '';
+  const anyFilterApplied = Object.values(applied).some((v) => v !== '');
 
   const filterForm = (
     <form
@@ -318,6 +515,38 @@ export function MetricsDashboard(): JSX.Element {
           data-testid="metrics-filter-outcome"
           value={filters.outcome}
           onChange={(e) => setFilters({ ...filters, outcome: e.target.value })}
+        />
+      </label>{' '}
+      <label>
+        agent{' '}
+        <input
+          data-testid="metrics-filter-agent"
+          value={filters.agent}
+          onChange={(e) => setFilters({ ...filters, agent: e.target.value })}
+        />
+      </label>{' '}
+      <label>
+        service{' '}
+        <input
+          data-testid="metrics-filter-service"
+          value={filters.service}
+          onChange={(e) => setFilters({ ...filters, service: e.target.value })}
+        />
+      </label>{' '}
+      <label>
+        time zone{' '}
+        <input
+          data-testid="metrics-filter-time-zone"
+          value={filters.timeZone}
+          onChange={(e) => setFilters({ ...filters, timeZone: e.target.value })}
+        />
+      </label>{' '}
+      <label>
+        run (History link){' '}
+        <input
+          data-testid="metrics-filter-run-id"
+          value={filters.runId}
+          onChange={(e) => setFilters({ ...filters, runId: e.target.value })}
         />
       </label>{' '}
       <button type="submit" data-testid="metrics-filters-apply">
@@ -481,7 +710,13 @@ export function MetricsDashboard(): JSX.Element {
               >
                 <td role="cell" data-testid="metrics-task-runid">
                   <span className="metrics-cell-label" aria-hidden="true" data-label="run" />
-                  {task.runId}
+                  {task.runId}{' '}
+                  <a
+                    data-testid="metrics-history-link"
+                    href={`?runId=${encodeURIComponent(task.runId)}`}
+                  >
+                    History
+                  </a>
                 </td>
                 <td role="cell">
                   <span className="metrics-cell-label" aria-hidden="true" data-label="project" />
@@ -508,6 +743,29 @@ export function MetricsDashboard(): JSX.Element {
           </tbody>
         </table>
       </div>
+
+      {projection.dimensions && (
+        <DimensionsSections
+          dimensions={projection.dimensions}
+          topBy={topBy}
+          onTopByChange={setTopBy}
+          onDrillDay={(day: DayBucket) => {
+            const next = { ...filters, from: day.startUtc, to: day.endUtc };
+            setFilters(next);
+            applyQuery(next);
+          }}
+          historyHref={(runId: string) => {
+            const params = new URLSearchParams();
+            (Object.entries(applied) as [keyof FilterState, string][]).forEach(([k, v]) => {
+              if (v !== '') {
+                params.set(k, v);
+              }
+            });
+            params.set('runId', runId);
+            return `?${params.toString()}`;
+          }}
+        />
+      )}
 
       <h3 data-testid="metrics-flow-issues-heading">Flow issues</h3>
       <div className="table-scroll" role="region" aria-label="Flow issues" tabIndex={0}>

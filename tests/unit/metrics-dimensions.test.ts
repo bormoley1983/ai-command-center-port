@@ -1,0 +1,320 @@
+import { describe, expect, it } from 'vitest';
+import {
+  bucketByDay,
+  bucketByHour,
+  buildDimensions,
+  localParts,
+  topTasks,
+  tokensByModel,
+  validateTimeZone,
+  workTime,
+} from '../../src/server/metrics/dimensions.js';
+import type { ProjectedRunInput, TaskMetrics } from '../../src/server/metrics/projection.js';
+
+const NOW = '2026-03-09T12:00:00.000Z';
+
+function task(overrides: Partial<TaskMetrics> = {}): TaskMetrics {
+  return {
+    runId: '1',
+    projectId: 'p1',
+    createdAt: '2026-03-08T15:00:00.000Z', // 10:00 EST (UTC-5)
+    time: { elapsedMs: 3600000, activeMs: 1800000, partial: false },
+    counts: { reviewCycles: 0, workerHandoffs: 0, retries: 0 },
+    costs: { currencies: [], knownCount: 0, unknownCount: 0 },
+    tokens: {
+      prompt: { total: 100, knownCount: 1, unknownCount: 0 },
+      completion: { total: 20, knownCount: 1, unknownCount: 0 },
+      total: { total: 120, knownCount: 1, unknownCount: 0 },
+    },
+    ...overrides,
+  } as TaskMetrics;
+}
+
+function run(overrides: Partial<ProjectedRunInput> = {}): ProjectedRunInput {
+  return {
+    runId: '1',
+    projectId: 'p1',
+    createdAt: '2026-03-08T15:00:00.000Z',
+    transitions: [],
+    events: [],
+    invocations: [
+      {
+        invocationId: 'inv-1',
+        model: 'model-a',
+        agent: 'worker',
+        service: 'svc-1',
+        startedAt: '2026-03-08T15:00:00.000Z',
+        endedAt: '2026-03-08T15:30:00.000Z',
+        usage: {
+          status: 'reported',
+          cost: null,
+          currency: null,
+          promptTokens: 100,
+          completionTokens: 20,
+          totalTokens: 120,
+          cacheReadTokens: 30,
+          cacheWriteTokens: 5,
+        },
+      },
+      {
+        invocationId: 'inv-2',
+        model: 'model-b',
+        agent: 'reviewer',
+        service: 'svc-1',
+        startedAt: '2026-03-08T15:00:00.000Z',
+        endedAt: '2026-03-08T15:20:00.000Z',
+        usage: {
+          status: 'reported',
+          cost: null,
+          currency: null,
+          promptTokens: 50,
+          completionTokens: null,
+          totalTokens: null,
+        },
+      },
+      // replay of inv-1 must not double-count
+      {
+        invocationId: 'inv-1',
+        model: 'model-a',
+        agent: 'worker',
+        service: 'svc-1',
+        startedAt: '2026-03-08T15:00:00.000Z',
+        endedAt: '2026-03-08T15:30:00.000Z',
+        usage: {
+          status: 'reported',
+          cost: null,
+          currency: null,
+          promptTokens: 100,
+          completionTokens: 20,
+          totalTokens: 120,
+          cacheReadTokens: 30,
+          cacheWriteTokens: 5,
+        },
+      },
+    ],
+    ...overrides,
+  } as ProjectedRunInput;
+}
+
+describe('dimensions', () => {
+  it('validates time zones', () => {
+    expect(validateTimeZone('America/New_York')).toBe(true);
+    expect(validateTimeZone('UTC')).toBe(true);
+    expect(validateTimeZone('Not/AZone')).toBe(false);
+    expect(validateTimeZone('')).toBe(false);
+  });
+
+  it('separates DST repeated hours by offset', () => {
+    // 2026-11-01 fall-back in America/New_York: 05:30Z is 01:30 EDT (-04:00),
+    // 06:30Z is 01:30 EST (-05:00).
+    expect(localParts(Date.parse('2026-11-01T05:30:00.000Z'), 'America/New_York')).toMatchObject({
+      date: '2026-11-01',
+      hour: 1,
+      offset: '-04:00',
+    });
+    expect(localParts(Date.parse('2026-11-01T06:30:00.000Z'), 'America/New_York')).toMatchObject({
+      date: '2026-11-01',
+      hour: 1,
+      offset: '-05:00',
+    });
+  });
+
+  it('buckets tasks by local day with UTC bounds', () => {
+    const days = bucketByDay([task()], 'America/New_York');
+    expect(days).toHaveLength(1);
+    expect(days[0]).toMatchObject({
+      date: '2026-03-08',
+      offset: '-04:00',
+      runCount: 1,
+      elapsedMs: 3600000,
+    });
+    expect(days[0]!.startUtc).toBe('2026-03-08T05:00:00.000Z'); // midnight was still EST
+    expect(days[0]!.endUtc).toBe('2026-03-09T04:00:00.000Z');
+  });
+
+  it('buckets by hour, keeping DST hours distinct', () => {
+    const hours = bucketByHour(
+      [
+        task({ runId: 'a', createdAt: '2026-11-01T05:30:00.000Z' }),
+        task({ runId: 'b', createdAt: '2026-11-01T06:30:00.000Z' }),
+      ],
+      'America/New_York',
+    );
+    expect(hours.map((h) => [h.date, h.hour, h.offset])).toEqual([
+      ['2026-11-01', 1, '-04:00'],
+      ['2026-11-01', 1, '-05:00'],
+    ]);
+  });
+
+  it('ranks top tasks by elapsed or reported tokens', () => {
+    const tasks = [
+      task({ runId: 'slow', time: { elapsedMs: 5000, activeMs: 1, partial: false } }),
+      task({ runId: 'fast', time: { elapsedMs: 1000, activeMs: 1, partial: false } }),
+      task({
+        runId: 'chatty',
+        time: { elapsedMs: 2000, activeMs: 1, partial: false },
+        tokens: {
+          prompt: { total: null, knownCount: 0, unknownCount: 1 },
+          completion: { total: null, knownCount: 0, unknownCount: 1 },
+          total: { total: 999, knownCount: 1, unknownCount: 0 },
+        },
+      }),
+    ];
+    expect(topTasks(tasks, 'elapsed').map((t) => t.runId)).toEqual(['slow', 'chatty', 'fast']);
+    expect(topTasks(tasks, 'tokens').map((t) => t.runId)).toEqual(['chatty', 'fast', 'slow']); // 120-token tie broken by runId
+  });
+
+  it('separates elapsed, active and aggregate worker time', () => {
+    const wt = workTime([run()], NOW);
+    expect(wt.elapsedMs).toBeNull(); // workTime from runs has no elapsed evidence; tasks carry it
+    expect(wt.aggregateWorkerMs).toBe(1800000 + 1200000); // distinct invocations only
+    expect(wt.invocationCount).toBe(2);
+  });
+
+  it('shows cache statistics only when recorded, per model', () => {
+    const byModel = tokensByModel([run()]);
+    const a = byModel.find((m) => m.model === 'model-a')!;
+    const b = byModel.find((m) => m.model === 'model-b')!;
+    expect(a.cache).toEqual({ readTokens: 30, writeTokens: 5, knownCount: 1, unknownCount: 0 });
+    expect(b.cache).toBeNull();
+    expect(b.tokens.total).toMatchObject({ total: null, knownCount: 0, unknownCount: 1 });
+  });
+
+  it('builds agent/service dimensions with unattributed bucket', () => {
+    const dims = buildDimensions(
+      [
+        run(),
+        run({
+          runId: '2',
+          invocations: [
+            {
+              invocationId: 'x',
+              usage: {
+                status: 'missing',
+                cost: null,
+                currency: null,
+                promptTokens: null,
+                completionTokens: null,
+                totalTokens: null,
+              },
+            } as never,
+          ],
+        }),
+      ],
+      [task(), task({ runId: '2' })],
+      'America/New_York',
+      NOW,
+    );
+    expect(dims.byAgent.find((d) => d.key === 'worker')).toMatchObject({ invocationCount: 1 });
+    expect(dims.byAgent.find((d) => d.key === 'unknown')).toMatchObject({ invocationCount: 1 });
+    expect(dims.byService.find((d) => d.key === 'svc-1')).toMatchObject({ invocationCount: 2 });
+    expect(dims.timeZone).toBe('America/New_York');
+    expect(dims.days).toHaveLength(1);
+  });
+});
+
+describe('dimensions — edge branches', () => {
+  it('skips unparseable creation instants and validates empty zone', () => {
+    expect(validateTimeZone('')).toBe(false);
+    const bad = task({ createdAt: 'not-a-date' });
+    expect(bucketByDay([bad], 'UTC')).toEqual([]);
+    expect(bucketByHour([bad], 'UTC')).toEqual([]);
+  });
+  it('cache shown from write-only evidence; empty-string agent is unattributed', () => {
+    const runs = [
+      run({
+        invocations: [
+          {
+            invocationId: 'w',
+            model: 'm',
+            agent: '',
+            usage: {
+              status: 'reported',
+              cost: null,
+              currency: null,
+              promptTokens: 10,
+              completionTokens: 1,
+              totalTokens: 11,
+              cacheWriteTokens: 4,
+            },
+          } as never,
+        ],
+      }),
+    ];
+    expect(tokensByModel(runs)[0]!.cache).toMatchObject({
+      readTokens: 0,
+      writeTokens: 4,
+      knownCount: 1,
+    });
+    expect(buildDimensions(runs, [], 'UTC', NOW).byAgent[0]!.key).toBe('unknown');
+  });
+  it('workTime counts open invocations as unknown duration', () => {
+    expect(
+      workTime(
+        [
+          run({
+            invocations: [
+              {
+                invocationId: 'open',
+                usage: {
+                  status: 'missing',
+                  cost: null,
+                  currency: null,
+                  promptTokens: null,
+                  completionTokens: null,
+                  totalTokens: null,
+                },
+                startedAt: '2026-12-14T00:00:00.000Z',
+                endedAt: null,
+              } as never,
+            ],
+          }),
+        ],
+        NOW,
+      ),
+    ).toMatchObject({ aggregateWorkerMs: 0, unknownDurationCount: 1 });
+  });
+});
+
+describe('dimensions — remaining branches', () => {
+  it('cache from read-only evidence; reversed invocation interval is unknown', () => {
+    const runs = [
+      run({
+        invocations: [
+          {
+            invocationId: 'r',
+            usage: {
+              status: 'reported',
+              cost: null,
+              currency: null,
+              promptTokens: 5,
+              completionTokens: 1,
+              totalTokens: 6,
+              cacheReadTokens: 2,
+            },
+          } as never,
+          {
+            invocationId: 'rev',
+            startedAt: '2026-12-14T02:00:00.000Z',
+            endedAt: '2026-12-14T01:00:00.000Z',
+            usage: {
+              status: 'missing',
+              cost: null,
+              currency: null,
+              promptTokens: null,
+              completionTokens: null,
+              totalTokens: null,
+            },
+          } as never,
+        ],
+      }),
+    ];
+    expect(tokensByModel(runs)[0]!.cache).toMatchObject({
+      readTokens: 2,
+      writeTokens: 0,
+      knownCount: 1,
+      unknownCount: 1,
+    });
+    expect(workTime(runs, NOW).unknownDurationCount).toBe(2); // both lack a valid start/end pair
+  });
+});

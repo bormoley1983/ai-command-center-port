@@ -37,6 +37,7 @@ import { requireSession } from './auth.js';
 import type { SessionDeps } from '../auth/sessions.js';
 import { readFlowIssueSnapshot, readMetricsInputs } from '../metrics/adapter.js';
 import { projectMetrics } from '../metrics/projection.js';
+import { buildDimensions } from '../metrics/dimensions.js';
 import { buildFlowIssueView } from '../metrics/flow-issues.js';
 import {
   applyMetricsFilters,
@@ -62,7 +63,13 @@ export async function metricsRoutes(
   server.get('/api/v1/metrics/projection', { preHandler: guard }, async (request) => {
     const filters = parseMetricsFilters(request.query);
     const inputs = applyMetricsFilters(readMetricsInputs(options.db), filters);
-    return projectMetrics(inputs, nowIso());
+    const projection = projectMetrics(inputs, nowIso());
+    // D6b: dimensions over the FILTERED inputs (no-data = empty arrays /
+    // zero counts, never fabricated values).
+    return {
+      ...projection,
+      dimensions: buildDimensions(inputs, projection.tasks, filters.timeZone ?? 'UTC', nowIso()),
+    };
   });
 
   server.get('/api/v1/metrics/flow-issues', { preHandler: guard }, async (request) => {

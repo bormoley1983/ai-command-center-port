@@ -568,3 +568,120 @@ describe('MetricsDashboard — states', () => {
     expect(countOf('metrics-empty')).toBe(1);
   });
 });
+
+describe('MetricsDashboard — D6b dimensions', () => {
+  it('renders dimensions, drill-down, cache, and History links; no-data dimensions are explicit', async () => {
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        dimensions: {
+          timeZone: 'America/New_York',
+          days: [
+            {
+              date: '2026-03-08',
+              offset: '-04:00',
+              runIds: ['7'],
+              runCount: 1,
+              elapsedMs: 3600000,
+              activeMs: 1800000,
+              startUtc: '2026-03-08T05:00:00.000Z',
+              endUtc: '2026-03-09T04:00:00.000Z',
+            },
+          ],
+          hours: [],
+          byAgent: [
+            {
+              key: 'worker',
+              invocationCount: 1,
+              runCount: 1,
+              tokenTotal: 120,
+              knownTokenCount: 1,
+              unknownTokenCount: 0,
+            },
+          ],
+          byService: [],
+          byModel: [
+            {
+              model: 'm',
+              tokens: {
+                prompt: TOKEN_FIELD_KNOWN,
+                completion: TOKEN_FIELD_KNOWN,
+                total: TOKEN_FIELD_KNOWN,
+              },
+              cache: { readTokens: 30, writeTokens: 0, knownCount: 1, unknownCount: 0 },
+            },
+          ],
+          workTime: {
+            elapsedMs: 3600000,
+            activeMs: 1800000,
+            aggregateWorkerMs: 1000,
+            invocationCount: 1,
+            unknownDurationCount: 0,
+            partialRunCount: 1,
+          },
+          topByElapsed: [taskFixture()],
+          topByTokens: [taskFixture()],
+        },
+      }) as never,
+    );
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-work-time')).toBe(1);
+    expect(countOf('metrics-by-agent')).toBe(1);
+    expect(countOf('metrics-cache')).toBe(1);
+    expect(countOf('metrics-day-drill')).toBe(1);
+    expect(countOf('metrics-history-link')).toBeGreaterThanOrEqual(1);
+    act(() => {
+      container
+        .querySelector('[data-testid="metrics-top-tokens"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(countOf('metrics-top-tasks')).toBe(1);
+  });
+});
+
+describe('MetricsDashboard — D6b dimensions empty states', () => {
+  it('renders explicit no-data dimension states', async () => {
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    mockedProjection.mockResolvedValue(projectionFixture({
+      dimensions: { timeZone: 'UTC', days: [], hours: [], byAgent: [], byService: [], byModel: [], workTime: { elapsedMs: 0, activeMs: 0, aggregateWorkerMs: 0, invocationCount: 0, unknownDurationCount: 0, partialRunCount: 0 }, topByElapsed: [], topByTokens: [] },
+    }) as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-by-agent-empty')).toBe(1);
+    expect(countOf('metrics-by-service-empty')).toBe(1);
+    expect(countOf('metrics-days-empty')).toBe(1);
+    expect(countOf('metrics-models-empty')).toBe(1);
+    expect(countOf('metrics-top-empty')).toBe(1);
+  });
+});
+
+describe('MetricsDashboard — D6b drill-down and new filters', () => {
+  function fill(testId: string, value: string): void {
+    const input = container.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  it('day drill-down re-queries with the bucket UTC bounds; new filters reach the API', async () => {
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    mockedProjection.mockResolvedValue(projectionFixture({
+      dimensions: { timeZone: 'America/New_York', days: [{ date: '2026-03-08', offset: '-04:00', runIds: ['7'], runCount: 1, elapsedMs: 1, activeMs: 1, startUtc: '2026-03-08T05:00:00.000Z', endUtc: '2026-03-09T04:00:00.000Z' }], hours: [], byAgent: [], byService: [], byModel: [], workTime: { elapsedMs: 0, activeMs: 0, aggregateWorkerMs: 0, invocationCount: 0, unknownDurationCount: 0, partialRunCount: 0 }, topByElapsed: [], topByTokens: [] },
+    }) as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    act(() => { container.querySelector('[data-testid="metrics-day-drill"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await flush();
+    const lastArgs = vi.mocked(fetchMetricsProjection).mock.calls.at(-1)?.[0] as Record<string, string>;
+    expect(lastArgs.from).toBe('2026-03-08T05:00:00.000Z');
+    expect(lastArgs.to).toBe('2026-03-09T04:00:00.000Z');
+    fill('metrics-filter-agent', 'worker');
+    fill('metrics-filter-service', 'svc-9');
+    fill('metrics-filter-time-zone', 'America/New_York');
+    fill('metrics-filter-run-id', '7');
+    act(() => { container.querySelector('[data-testid="metrics-filters-apply"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await flush();
+    expect(vi.mocked(fetchMetricsProjection).mock.calls.at(-1)?.[0]).toMatchObject({ agent: 'worker', service: 'svc-9', timeZone: 'America/New_York', runId: '7' });
+  });
+});
