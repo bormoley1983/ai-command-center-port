@@ -243,6 +243,7 @@ test('cross-project attention journey: open B from A, answer, second tab resolve
   // Answer B's question.
   await expect(page.getByTestId('run-answer')).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('run-answer').fill('B answer from tab one');
+  await expect(page.getByTestId('run-answer')).toHaveValue('B answer from tab one');
   await page.getByTestId('answer-question').click();
   await expect(page.getByTestId('run-detail-state')).toHaveText('Executing', { timeout: 15_000 });
 
@@ -257,6 +258,7 @@ test('cross-project attention journey: open B from A, answer, second tab resolve
     .click();
   await expect(page2.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
   await page2.getByTestId('run-answer').fill('A answer from tab two');
+  await expect(page2.getByTestId('run-answer')).toHaveValue('A answer from tab two');
   await page2.getByTestId('answer-question').click();
   await expect(page2.getByTestId('run-detail-state')).toBeVisible({ timeout: 15_000 });
 

@@ -31,7 +31,7 @@
  * inline under the failed run ("Report provider failure separately from
  * a worker or reviewer finding").
  */
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react';
 import { CommandApprovals } from './CommandApprovals.js';
 import { ReviewSurface } from './ReviewSurface.js';
 import { PendingExecution } from './PendingExecution.js';
@@ -615,7 +615,9 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
         : (detail.questions.find((question) => question.state === 'open') ?? null)
       : null;
   const activeAnswerKey = openQuestion !== null ? `${run!.id}:${openQuestion.id}` : null;
-  useEffect(() => {
+  // Restore before the input is interactive. A passive effect can overwrite
+  // the first edit when a question arrives during keyboard navigation.
+  useLayoutEffect(() => {
     if (activeAnswerKey === null) {
       return;
     }
