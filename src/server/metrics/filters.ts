@@ -29,7 +29,7 @@
  * values and unparseable date bounds — each with the typed 400
  * {@link MetricsFilterError} the F0 error contract maps.
  */
-import type { ProjectedRunInput } from './projection.js';
+import type { ProjectedRunInput, TaskMetrics } from './projection.js';
 import type { FlowIssueViewRow } from './flow-issues.js';
 import { validateTimeZone } from './dimensions.js';
 
@@ -270,4 +270,24 @@ export function filterFlowIssueRows(
     });
   }
   return selected;
+}
+
+export function taskOverlapsWindow(task: TaskMetrics, from?: string, to?: string): boolean {
+  if (from === undefined && to === undefined) {
+    return true;
+  }
+  const iv = task.time.elapsedInterval;
+  const start = iv ? Date.parse(iv.startedAt) : Date.parse(task.createdAt);
+  const end = iv ? Date.parse(iv.endedAt) : start + task.time.elapsedMs;
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    return false;
+  }
+  // Half-open overlap of [start, end) with [from, to).
+  if (from !== undefined && end <= Date.parse(from)) {
+    return false;
+  }
+  if (to !== undefined && start >= Date.parse(to)) {
+    return false;
+  }
+  return true;
 }

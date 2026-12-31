@@ -107,6 +107,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  window.history.replaceState({}, '', '/');
 });
 
 async function flush(): Promise<void> {
@@ -632,6 +633,9 @@ describe('MetricsDashboard — D6b dimensions', () => {
     expect(countOf('metrics-work-time')).toBe(1);
     expect(countOf('metrics-by-agent')).toBe(1);
     expect(countOf('metrics-cache')).toBe(1);
+    expect(container.querySelector('[data-testid="metrics-cache"]')?.textContent).toMatch(
+      /cache read 30 .* unknown.* write UNKNOWN/,
+    );
     expect(countOf('metrics-day-drill')).toBe(1);
     expect(countOf('metrics-history-link')).toBeGreaterThanOrEqual(1);
     act(() => {
@@ -673,6 +677,7 @@ describe('MetricsDashboard — D6b dimensions empty states', () => {
     expect(countOf('metrics-by-agent-empty')).toBe(1);
     expect(countOf('metrics-by-service-empty')).toBe(1);
     expect(countOf('metrics-days-empty')).toBe(1);
+    expect(countOf('metrics-hours-empty')).toBe(1);
     expect(countOf('metrics-models-empty')).toBe(1);
     expect(countOf('metrics-top-empty')).toBe(1);
   });
@@ -689,6 +694,61 @@ describe('MetricsDashboard — D6b drill-down and new filters', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
   }
+  it('day drill-down uses applied filters, not pending edits', async () => {
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        dimensions: {
+          timeZone: 'UTC',
+          days: [
+            {
+              date: '2026-03-08',
+              offset: '+00:00',
+              runIds: ['1'],
+              runCount: 1,
+              elapsedMs: 3600000,
+              activeMs: 0,
+              startUtc: '2026-03-08T00:00:00.000Z',
+              endUtc: '2026-03-09T00:00:00.000Z',
+            },
+          ],
+          hours: [],
+          byAgent: [],
+          byService: [],
+          byModel: [],
+          workTime: {
+            elapsedMs: 0,
+            activeMs: 0,
+            aggregateWorkerMs: 0,
+            invocationCount: 0,
+            unknownDurationCount: 0,
+            partialRunCount: 0,
+          },
+          topByElapsed: [],
+          topByTokens: [],
+        },
+      }) as never,
+    );
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    fill('metrics-filter-agent', 'worker');
+    fill('metrics-filter-service', 'svc-9');
+    fill('metrics-filter-time-zone', 'Asia/Kolkata');
+    fill('metrics-filter-run-id', 'run-pending');
+    act(() => {
+      container
+        .querySelector('[data-testid="metrics-day-drill"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const lastCall = mockedProjection.mock.calls.at(-1)![0] as Record<string, string>;
+    expect(lastCall.from).toBe('2026-03-08T00:00:00.000Z');
+    expect(lastCall.to).toBe('2026-03-09T00:00:00.000Z');
+    expect(lastCall.agent).toBeUndefined();
+    expect(lastCall.service).toBeUndefined();
+    expect(lastCall.runId).toBeUndefined();
+    expect(lastCall.timeZone).toBeUndefined(); // applied zone was empty; pending Kolkata must not leak
+  });
+
   it('day drill-down re-queries with the bucket UTC bounds; new filters reach the API', async () => {
     mockedIssues.mockResolvedValue({ issues: [] } as never);
     mockedProjection.mockResolvedValue(

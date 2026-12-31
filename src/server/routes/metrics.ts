@@ -44,6 +44,7 @@ import {
   filterFlowIssueRows,
   parseFlowIssueFilters,
   parseMetricsFilters,
+  taskOverlapsWindow,
 } from '../metrics/filters.js';
 
 export interface MetricsRoutesOptions {
@@ -62,13 +63,27 @@ export async function metricsRoutes(
 
   server.get('/api/v1/metrics/projection', { preHandler: guard }, async (request) => {
     const filters = parseMetricsFilters(request.query);
-    const inputs = applyMetricsFilters(readMetricsInputs(options.db), filters);
-    const projection = projectMetrics(inputs, nowIso());
-    // D6b: dimensions over the FILTERED inputs (no-data = empty arrays /
-    // zero counts, never fabricated values).
+    // Window selection happens on projected INTERVALS (a run crossing
+    // midnight is selected by both adjacent days), not on creation time.
+    const { from, to, ...rest } = filters;
+    const inputs = applyMetricsFilters(readMetricsInputs(options.db), rest);
+    const first = projectMetrics(inputs, nowIso());
+    const selectedTasks =
+      from === undefined && to === undefined
+        ? first.tasks
+        : first.tasks.filter((task) => taskOverlapsWindow(task, from, to));
+    const selectedIds = new Set(selectedTasks.map((task) => task.runId));
+    const selectedInputs = inputs.filter((input) => selectedIds.has(input.runId));
+    // Re-project the selected subset so tasks/projects/global reconcile.
+    const projection = projectMetrics(selectedInputs, nowIso());
     return {
       ...projection,
-      dimensions: buildDimensions(inputs, projection.tasks, filters.timeZone ?? 'UTC', nowIso()),
+      dimensions: buildDimensions(
+        selectedInputs,
+        projection.tasks,
+        filters.timeZone ?? 'UTC',
+        nowIso(),
+      ),
     };
   });
 

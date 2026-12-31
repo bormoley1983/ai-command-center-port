@@ -717,7 +717,11 @@ describe('readMetricsInputs — worker-inclusive D6b projection', () => {
     const input = readMetricsInputs(app).find((r) => r.runId === String(runId))!;
     const byId = new Map(input.invocations.map((i) => [i.invocationId, i]));
     expect(byId.get('h-recorded')!.usage).toMatchObject({ status: 'reported', totalTokens: 120 });
-    expect(byId.get('h-recorded')).toMatchObject({ agent: 'worker', service: 'svc-9', endedAt: '2026-12-14T02:00:00.000Z' });
+    expect(byId.get('h-recorded')).toMatchObject({
+      agent: 'worker',
+      service: 'svc-9',
+      endedAt: '2026-12-14T02:00:00.000Z',
+    });
     expect(byId.get('h-missing')!.usage.status).toBe('missing');
     expect(byId.get('h-invalid')!.usage.status).toBe('invalid-cost');
     expect(byId.has('h-unknown-run')).toBe(false);

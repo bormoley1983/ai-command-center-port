@@ -438,3 +438,39 @@ describe('dimensions — branch coverage', () => {
     ).toEqual(['a-model', 'z-model']);
   });
 });
+
+describe('dimensions — local hour boundaries and UTC+14', () => {
+  it('splits on local hour boundaries in Asia/Kolkata (half-hour zone)', () => {
+    const hours = bucketByHour(
+      [
+        task({
+          createdAt: '2026-03-08T04:20:00.000Z',
+          time: { elapsedMs: 1200000, activeMs: 0, partial: false },
+        }),
+      ],
+      'Asia/Kolkata',
+    );
+    expect(hours.map((h) => [h.hour, h.elapsedMs])).toEqual([
+      [9, 600000],
+      [10, 600000],
+    ]);
+  });
+  it('produces a complete day in Pacific/Kiritimati (UTC+14)', () => {
+    const days = bucketByDay(
+      [
+        task({
+          createdAt: '2026-01-01T10:00:00.000Z',
+          time: { elapsedMs: 3600000, activeMs: 0, partial: false },
+        }),
+      ],
+      'Pacific/Kiritimati',
+    );
+    expect(days[0]).toMatchObject({
+      date: '2026-01-02',
+      offset: '+14:00',
+      startUtc: '2026-01-01T10:00:00.000Z',
+      endUtc: '2026-01-02T10:00:00.000Z',
+      elapsedMs: 3600000,
+    });
+  });
+});

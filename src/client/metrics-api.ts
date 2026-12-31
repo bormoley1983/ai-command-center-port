@@ -87,12 +87,7 @@ export interface DimensionGroup {
 export interface ModelTokens {
   model: string;
   tokens: TokenTotals;
-  cache: {
-    readTokens: number;
-    writeTokens: number;
-    knownCount: number;
-    unknownCount: number;
-  } | null;
+  cache: { read: TokenFieldTotals; write: TokenFieldTotals } | null;
 }
 
 export interface DayBucket {

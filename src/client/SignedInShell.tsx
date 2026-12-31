@@ -46,7 +46,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   // the board and dropping the selection.
   const [view, setView] = useState<'board' | 'metrics' | 'provider' | 'operations' | 'preferences'>(
     () =>
-      typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('runId')
+      typeof window !== 'undefined' &&
+      ['projectId', 'from', 'to', 'model', 'outcome', 'agent', 'service', 'runId', 'timeZone'].some(
+        (k) => new URLSearchParams(window.location.search).has(k),
+      )
         ? 'metrics'
         : 'board',
   );

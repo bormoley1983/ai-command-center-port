@@ -195,9 +195,20 @@ function filtersFromUrl(): FilterState {
     return EMPTY_FILTERS;
   }
   const params = new URLSearchParams(window.location.search);
-  // Only a History deep link (runId) restores filters on mount; a bare
-  // refresh starts clean so stale filter state never hijacks the view.
-  if (params.get('runId') === null) {
+  // Restore when the URL carries any applied filter (History deep link
+  // or Back from a filtered view); a bare URL starts clean.
+  const FILTER_KEYS = [
+    'projectId',
+    'from',
+    'to',
+    'model',
+    'outcome',
+    'agent',
+    'service',
+    'runId',
+    'timeZone',
+  ];
+  if (!FILTER_KEYS.some((k) => params.get(k) !== null)) {
     return EMPTY_FILTERS;
   }
   const pick = (key: string): string => params.get(key) ?? '';
@@ -384,6 +395,18 @@ function DimensionsSections({
       {dimensions.days.length === 0 && (
         <p data-testid="metrics-days-empty">No days in this range.</p>
       )}
+      <h3 data-testid="metrics-hours-heading">By hour</h3>
+      <ul data-testid="metrics-hours">
+        {dimensions.hours.map((h) => (
+          <li key={`${h.date}T${h.hour}@${h.offset}`} data-testid="metrics-hour">
+            {h.date} {String(h.hour).padStart(2, '0')}:00 ({h.offset}) � {h.runCount} runs, elapsed{' '}
+            {formatMs(h.elapsedMs)}, active {formatMs(h.activeMs)}
+          </li>
+        ))}
+      </ul>
+      {dimensions.hours.length === 0 && (
+        <p data-testid="metrics-hours-empty">No hours in this range.</p>
+      )}
       <h3 data-testid="metrics-models-heading">Tokens by model</h3>
       {dimensions.byModel.length === 0 && (
         <p data-testid="metrics-models-empty">No model evidence yet.</p>
@@ -394,8 +417,9 @@ function DimensionsSections({
           {hasCache && m.cache !== null && (
             <span data-testid="metrics-cache">
               {' '}
-              cache read {m.cache.readTokens} / write {m.cache.writeTokens} ({m.cache.knownCount}{' '}
-              known / {m.cache.unknownCount} unknown)
+              cache read {m.cache.read.total ?? UNKNOWN} ({m.cache.read.knownCount} known /{' '}
+              {m.cache.read.unknownCount} unknown) / write {m.cache.write.total ?? UNKNOWN} (
+              {m.cache.write.knownCount} known / {m.cache.write.unknownCount} unknown)
             </span>
           )}
         </div>
@@ -593,6 +617,17 @@ export function MetricsDashboard(): JSX.Element {
 
   const { tasks, projects, global } = projection;
   const empty = tasks.length === 0 && projects.length === 0 && global.runCount === 0;
+  // One link builder for every History link: applied filters + runId.
+  const historyHrefFor = (runId: string): string => {
+    const params = new URLSearchParams();
+    (Object.entries(applied) as [keyof FilterState, string][]).forEach(([k, v]) => {
+      if (v !== '') {
+        params.set(k, v);
+      }
+    });
+    params.set('runId', runId);
+    return `?${params.toString()}`;
+  };
 
   return (
     <section className="metrics-dashboard" data-testid="metrics-dashboard">
@@ -711,10 +746,7 @@ export function MetricsDashboard(): JSX.Element {
                 <td role="cell" data-testid="metrics-task-runid">
                   <span className="metrics-cell-label" aria-hidden="true" data-label="run" />
                   {task.runId}{' '}
-                  <a
-                    data-testid="metrics-history-link"
-                    href={`?runId=${encodeURIComponent(task.runId)}`}
-                  >
+                  <a data-testid="metrics-history-link" href={historyHrefFor(task.runId)}>
                     History
                   </a>
                 </td>
@@ -756,16 +788,7 @@ export function MetricsDashboard(): JSX.Element {
             setFilters(next);
             applyQuery(next);
           }}
-          historyHref={(runId: string) => {
-            const params = new URLSearchParams();
-            (Object.entries(applied) as [keyof FilterState, string][]).forEach(([k, v]) => {
-              if (v !== '') {
-                params.set(k, v);
-              }
-            });
-            params.set('runId', runId);
-            return `?${params.toString()}`;
-          }}
+          historyHref={historyHrefFor}
         />
       )}
 

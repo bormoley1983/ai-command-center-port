@@ -92,8 +92,8 @@ export function localParts(ms: number, timeZone: string): LocalParts {
 /** UTC instant of local midnight for `date` in `timeZone` (binary search). */
 function localMidnightUtcMs(date: string, timeZone: string): number {
   const [y, m, d] = date.split('-').map(Number) as [number, number, number];
-  let lo = Date.UTC(y, m - 1, d - 1, 12);
-  let hi = Date.UTC(y, m - 1, d + 1, 12);
+  let lo = Date.UTC(y, m - 1, d - 1, 0);
+  let hi = Date.UTC(y, m - 1, d + 2, 0);
   // Find instant whose local date == `date`: bisect on localParts date.
   for (let i = 0; i < 40; i++) {
     const mid = Math.floor((lo + hi) / 2);
@@ -238,18 +238,24 @@ export function bucketByDay(tasks: readonly TaskMetrics[], timeZone: string): Da
         bucket.elapsedMs += clipped;
       }
     }
-    for (const [a, b] of w.active) {bucket.activeMs += overlapMs(a, b, start, end);}
+    for (const [a, b] of w.active) {
+      bucket.activeMs += overlapMs(a, b, start, end);
+    }
   };
   for (const task of tasks) {
     const w = windowsOf(task);
-    if (!w.elapsed) {continue;}
+    if (!w.elapsed) {
+      continue;
+    }
     // Walk local calendar days from the elapsed start's local date while
     // the day's UTC start is before the elapsed end; resolve each day's
     // boundaries independently (calendar-day advance, never +24h).
     let date = localParts(w.elapsed[0], timeZone).date;
     for (;;) {
       const start = localMidnightUtcMs(date, timeZone);
-      if (start >= w.elapsed[1]) {break;}
+      if (start >= w.elapsed[1]) {
+        break;
+      }
       const end = localMidnightUtcMs(nextDateStr(date), timeZone);
       add(date, start, end, task, w);
       date = nextDateStr(date);
@@ -258,17 +264,51 @@ export function bucketByDay(tasks: readonly TaskMetrics[], timeZone: string): Da
   return [...byKey.values()].sort((a, b) => (a.startUtc < b.startUtc ? -1 : 1));
 }
 
+const hourBoundaryFormatters = new Map<string, Intl.DateTimeFormat>();
+function isHourBoundary(ms: number, timeZone: string): boolean {
+  let fmt = hourBoundaryFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    hourBoundaryFormatters.set(timeZone, fmt);
+  }
+  const parts = Object.fromEntries(
+    fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]),
+  ) as Record<string, string>;
+  return parts.minute === '00' && parts.second === '00';
+}
+
+/** Next local hour boundary at or after `ms` (5-minute scan; zone
+ * offsets are multiples of 15 minutes). */
+function nextLocalHourBoundary(ms: number, timeZone: string): number {
+  let candidate = Math.ceil(ms / 60000) * 60000; // whole minutes, or second checks misfire
+  while (!isHourBoundary(candidate, timeZone)) {
+    candidate += 60000;
+  }
+  return candidate;
+}
+
 export function bucketByHour(tasks: readonly TaskMetrics[], timeZone: string): HourBucket[] {
   const byKey = new Map<string, HourBucket>();
   for (const task of tasks) {
     const w = windowsOf(task);
-    if (!w.elapsed) {continue;}
-    // Step UTC hour by hour from the elapsed start (floored to the UTC
-    // hour); the local key includes the offset, so repeated DST hours
-    // land in distinct buckets and intervals are clipped to each hour.
-    let hourStart = Math.floor(w.elapsed[0] / 3600000) * 3600000;
+    if (!w.elapsed) {
+      continue;
+    }
+    // Step on LOCAL hour boundaries (not UTC hours), so half-hour
+    // zones split correctly; the key includes the offset, so repeated
+    // DST hours land in distinct buckets.
+    let hourStart = Math.floor(w.elapsed[0] / 60000) * 60000;
+    while (!isHourBoundary(hourStart, timeZone)) {
+      hourStart -= 60000;
+    } // floor to previous local hour
     while (hourStart < w.elapsed[1]) {
-      const hourEnd = hourStart + 3600000;
+      const hourEnd = nextLocalHourBoundary(hourStart + 1, timeZone);
       const parts = localParts(hourStart, timeZone);
       const key = `${parts.date}T${parts.hour}@${parts.offset}`;
       let bucket = byKey.get(key);
@@ -292,7 +332,9 @@ export function bucketByHour(tasks: readonly TaskMetrics[], timeZone: string): H
         }
         bucket.elapsedMs += clipped;
       }
-      for (const [a, b] of w.active) {bucket.activeMs += overlapMs(a, b, hourStart, hourEnd);}
+      for (const [a, b] of w.active) {
+        bucket.activeMs += overlapMs(a, b, hourStart, hourEnd);
+      }
       hourStart = hourEnd;
     }
   }
