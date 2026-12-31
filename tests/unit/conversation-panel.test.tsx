@@ -349,7 +349,7 @@ describe('ConversationPanel saved replies', () => {
     });
     await flush();
     const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
-    const undoBtn = () =>
+    const undoBtn = (): HTMLButtonElement =>
       container.querySelector('[data-testid="composer-undo-insert"]') as HTMLButtonElement;
     expect(undoBtn().disabled).toBe(true);
     await act(async () => {
@@ -447,6 +447,27 @@ describe('ConversationPanel saved replies', () => {
       await new Promise((r) => setTimeout(r, 650));
     });
     expect(vi.mocked(api.saveDraft)).toHaveBeenLastCalledWith(1, 2, 'follow-up', 'firstThanks!', 4);
+  });
+  it('ignores a replies load that resolves after unmount', async () => {
+    let resolveReplies!: (v: unknown) => void;
+    vi.mocked(prefsApi.listSavedReplies).mockReturnValueOnce(
+      new Promise((res) => {
+        resolveReplies = res;
+      }) as never,
+    );
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    await act(async () => {
+      root?.unmount();
+    });
+    await act(async () => {
+      resolveReplies([]);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(container.querySelector('textarea')).toBeNull();
   });
   it('tolerates saved-reply load failure', async () => {
     vi.mocked(prefsApi.listSavedReplies).mockRejectedValueOnce(new Error('down'));
