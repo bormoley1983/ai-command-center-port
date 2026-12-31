@@ -18,6 +18,13 @@ import {
   type ConversationEntry,
   type DraftRecord,
 } from './conversation-api.js';
+import { listSavedReplies, type SavedReply } from './preferences-api.js';
+import {
+  createUndoStack,
+  insertAtCursor,
+  undoInsertion,
+  type DraftUndoStack,
+} from './preferences.js';
 
 export type DraftStatus = 'idle' | 'saving' | 'saved' | 'unsaved' | 'changed-elsewhere';
 export const DRAFT_AUTOSAVE_MS = 500;
@@ -41,6 +48,14 @@ export function ConversationPanel({
   const [queued, setQueued] = useState<QueuedMessage[]>([]);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [confirmationNeeded, setConfirmationNeeded] = useState(false);
+  const [savedReplies, setSavedReplies] = useState<SavedReply[]>([]);
+  const [undoStack, setUndoStack] = useState<DraftUndoStack>(() => createUndoStack());
+  const [insertPreview, setInsertPreview] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const undoStackRef = useRef<DraftUndoStack>(undoStack);
+  useEffect(() => {
+    undoStackRef.current = undoStack;
+  }, [undoStack]);
   const revisionRef = useRef(0);
   const textRef = useRef('');
   // Bumped when a queue submission takes ownership of the composer: any
@@ -111,6 +126,15 @@ export function ConversationPanel({
       await loadHistory();
       await loadQueued();
       await loadAttachments();
+      try {
+        setSavedReplies((await listSavedReplies()) ?? []);
+        const base = createUndoStack(textRef.current, textRef.current.length);
+        setUndoStack(base);
+        undoStackRef.current = base;
+        setInsertPreview(null);
+      } catch {
+        /* saved replies are optional; composer remains usable */
+      }
     })();
     return (): void => {
       cancelled = true;
@@ -147,6 +171,34 @@ export function ConversationPanel({
     };
   }, [text, status, projectId, cardId, purpose]);
 
+  const insertSavedReply = (reply: SavedReply): void => {
+    const cursor = textareaRef.current?.selectionStart ?? textRef.current.length;
+    const inserted = insertAtCursor(textRef.current, cursor, reply.text);
+    const next: DraftUndoStack = {
+      ...inserted,
+      previous: [...undoStackRef.current.previous, { text: textRef.current, cursor }],
+    };
+    // Sync refs before state so autosave/undo see the inserted draft.
+    undoStackRef.current = next;
+    setUndoStack(next);
+    textRef.current = next.text;
+    setText(next.text);
+    setStatus('unsaved');
+    setInsertPreview(
+      `Inserted (not sent): "${reply.text}" into project ${String(projectId)}, card ${String(cardId)} (${purpose}). It does not authorize a command or remote destination.`,
+    );
+    requestAnimationFrame(() => textareaRef.current?.setSelectionRange(next.cursor, next.cursor));
+  };
+  const undoLastInsertion = (): void => {
+    const prev = undoInsertion(undoStackRef.current);
+    undoStackRef.current = prev;
+    setUndoStack(prev);
+    textRef.current = prev.text;
+    setText(prev.text);
+    setStatus('unsaved');
+    setInsertPreview('Insertion undone.');
+    requestAnimationFrame(() => textareaRef.current?.setSelectionRange(prev.cursor, prev.cursor));
+  };
   return (
     <section aria-label="Task conversation">
       <h2>Conversation</h2>
@@ -188,7 +240,31 @@ export function ConversationPanel({
           Attachment-only submission queued: confirm what should be analyzed before it is used.
         </p>
       )}
+      {savedReplies?.length > 0 && (
+        <div>
+          <h3>Saved replies</h3>
+          {savedReplies.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              data-testid={`composer-insert-${String(r.id)}`}
+              onClick={() => insertSavedReply(r)}
+            >
+              {r.buttonLabel ?? r.name}
+            </button>
+          ))}
+          <button type="button" data-testid="composer-undo-insert" onClick={undoLastInsertion}>
+            Undo insertion
+          </button>
+          {insertPreview && (
+            <p role="status" data-testid="composer-insert-preview">
+              {insertPreview}
+            </p>
+          )}
+        </div>
+      )}
       <textarea
+        ref={textareaRef}
         aria-label="Draft"
         onPaste={(ev) => {
           const files = Array.from(ev.clipboardData?.files ?? []);

@@ -8,6 +8,8 @@ import { ConversationPanel } from '../../src/client/ConversationPanel.js';
 import * as api from '../../src/client/conversation-api.js';
 
 import * as attachmentsApi from '../../src/client/attachments-api.js';
+import * as prefsApi from '../../src/client/preferences-api.js';
+vi.mock('../../src/client/preferences-api.js', () => ({ listSavedReplies: vi.fn() }));
 
 vi.mock('../../src/client/attachments-api.js', (): Record<string, unknown> => ({
   fetchAttachments: vi.fn(),
@@ -138,6 +140,7 @@ beforeEach(() => {
     createdAt: '2026-01-01T00:00:00.000Z',
     inlinePreview: true,
   });
+  vi.mocked(prefsApi.listSavedReplies).mockResolvedValue([]);
   vi.mocked(api.saveDraft).mockResolvedValue({
     draft: {
       user: 'owner',
@@ -290,6 +293,55 @@ describe('ConversationPanel', () => {
   });
 });
 
+describe('ConversationPanel saved replies', () => {
+  it('inserts at cursor with destination preview and undoes, without queueing', async () => {
+    vi.mocked(prefsApi.listSavedReplies).mockResolvedValue([
+      {
+        id: 5,
+        name: 'Thanks',
+        buttonLabel: 'Thx',
+        text: 'Thanks!',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      textarea.setSelectionRange(2, 2);
+      container
+        .querySelector('[data-testid="composer-insert-5"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(textarea.value).toBe('saThanks!ved');
+    expect(
+      container.querySelector('[data-testid="composer-insert-preview"]')?.textContent,
+    ).toContain('project 1, card 2');
+    expect(
+      container.querySelector('[data-testid="composer-insert-preview"]')?.textContent,
+    ).toContain('does not authorize');
+    expect(vi.mocked(api.enqueueMessage)).not.toHaveBeenCalled();
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-undo-insert"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(textarea.value).toBe('saved');
+  });
+  it('tolerates saved-reply load failure', async () => {
+    vi.mocked(prefsApi.listSavedReplies).mockRejectedValueOnce(new Error('down'));
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('saved');
+  });
+});
 describe('ConversationPanel queue', () => {
   it('shows pending queue and queues/withdraws via API', async () => {
     await act(async () => {
