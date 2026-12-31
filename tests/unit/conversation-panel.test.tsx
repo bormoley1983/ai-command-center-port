@@ -680,6 +680,7 @@ describe('ConversationPanel saved replies', () => {
       },
     ]);
     let resolveB!: (v: Awaited<ReturnType<typeof api.fetchDraft>>) => void;
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({ draft: { user: 'owner', projectId: 1, cardId: 2, purpose: 'follow-up', body: 'saved', revision: 3, updatedAt: '2026-01-01T00:00:00.000Z' } });
     vi.mocked(api.fetchDraft).mockImplementationOnce(
       () =>
         new Promise((res) => {
