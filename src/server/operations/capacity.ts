@@ -1435,15 +1435,21 @@ export function closeCapacityInterval(
             // Restart or unknown (pre-v100) kind: require termination
             // evidence, and an explicit accounting decision for any
             // unresolved gap episode; dead PID alone settles nothing.
+            // The explicit-accounting-decision guard runs BEFORE the
+            // PID-liveness check: whether a recycled low PID (e.g. 99)
+            // happens to be alive is platform-dependent (process.kill
+            // succeeds on Linux/macOS, ESRCH on Windows), and a retained
+            // budget hold must surface deterministically regardless of
+            // liveness detection.
+            if (unresolvedClaims && !deps.acceptUnverifiedGap) {
+              throw new CapacityError(
+                `interval '${invocationId}' has an unresolved unverified gap and requires an explicit accounting decision to close`,
+              );
+            }
             const aliveFn = deps.isProcessAlive ?? isProcessAlive;
             if (fresh.owner_pid !== null && aliveFn(fresh.owner_pid)) {
               throw new CapacityError(
                 `interval '${invocationId}' ownership is unproven and cannot be closed`,
-              );
-            }
-            if (unresolvedClaims && !deps.acceptUnverifiedGap) {
-              throw new CapacityError(
-                `interval '${invocationId}' has an unresolved unverified gap and requires an explicit accounting decision to close`,
               );
             }
           } else if (unresolvedClaims && !deps.acceptUnverifiedGap) {
@@ -1500,6 +1506,20 @@ export function closeCapacityInterval(
       // evidence (owner dead) and settle only at confirmed values; never
       // charge the shared clock that moved while ownership was unproven.
       if (!deps.elapsedMs) {
+        // Same determinism rule as the pending-boundary branch: an
+        // unresolved unverified gap requires an explicit accounting
+        // decision before PID liveness is consulted.
+        const unresolvedClaims =
+          app
+            .statement<{ n: number }>(
+              'SELECT COUNT(*) AS n FROM capacity_unverified_gap_claims WHERE invocation_id = ? AND resolved_at_ms IS NULL',
+            )
+            .get(invocationId)!.n > 0;
+        if (unresolvedClaims && !deps.acceptUnverifiedGap) {
+          throw new CapacityError(
+            `interval '${invocationId}' has an unresolved unverified gap and requires an explicit accounting decision to close`,
+          );
+        }
         const aliveFn = deps.isProcessAlive ?? isProcessAlive;
         if (row.owner_pid !== null && aliveFn(row.owner_pid)) {
           throw new CapacityError(
