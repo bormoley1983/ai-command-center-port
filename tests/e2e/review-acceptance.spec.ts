@@ -44,7 +44,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { E2E_DB_PATH } from './paths.js';
-import { signIn } from './helpers.js';
+import { readE2eAccount, signIn } from './helpers.js';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import {
   createRun,
@@ -59,7 +59,12 @@ import {
   recordOperationIntent,
   recordOperationPaths,
 } from '../../src/server/workspace/operations.js';
-import { listProposals, recordReview } from '../../src/server/proposals/store.js';
+import { appendEvent } from '../../src/server/board/events.js';
+import {
+  listProposals,
+  recordReview,
+  transitionProposal,
+} from '../../src/server/proposals/store.js';
 import {
   claimReviewerInvocation,
   completeReviewerInvocation,
@@ -91,10 +96,12 @@ function basePlan(): PlanRevisionInput {
 }
 
 interface SeededRun {
+  projectId: number;
+  cardId: number;
   runId: number;
   proposalId: string;
   proposalDigest: string;
-  /** The run's state version in awaiting_acceptance (decision binding). */
+  /** The seeded state version for decision binding. */
   stateVersion: number;
   workspaceRoot: string;
   targetFile: string;
@@ -102,22 +109,23 @@ interface SeededRun {
 }
 
 /**
- * Seed a run in `awaiting_acceptance` with ONE analysis-only proposal,
+ * Seed a review candidate, normally in `awaiting_acceptance`,
  * optionally carrying a verified review of the given outcome. The verified
  * review is produced by the PRODUCTION review/invocations store code
  * (claim -> complete -> recordVerifiedReview). The project root is a real
  * temp workspace holding a target file so the "patch stays unapplied"
  * assertions have a concrete file to inspect.
  *
+ * `changes_requested` pauses at the review cap for the keyboard consent flow.
  * `withReview: false` leaves the proposal WITHOUT any verified review (the
  * fail-closed case). `withReview: 'legacy'` records an UNVERIFIED review
  * (also refused — it is not verified). `toAwaiting: false` leaves the run
  * in `reviewing` (the INVALID-STATE fixture — review round 1 P1: an
  * ordinary accept outside `awaiting_acceptance` must fail closed).
  */
-function seedAwaitingAcceptance(
+function seedReviewRun(
   suffix: string,
-  withReview: 'approved' | 'legacy' | false,
+  withReview: 'approved' | 'changes_requested' | 'legacy' | false,
   carryPatch = false,
   toAwaiting = true,
 ): SeededRun {
@@ -183,7 +191,7 @@ function seedAwaitingAcceptance(
       DEPS,
     ).proposal;
 
-    if (withReview === 'approved') {
+    if (withReview === 'approved' || withReview === 'changes_requested') {
       const stored = listProposals(app, { runId: run.id }).find((row) => row.id === proposal.id)!;
       const invocation = claimReviewerInvocation(
         app,
@@ -205,7 +213,7 @@ function seedAwaitingAcceptance(
       completeReviewerInvocation(
         app,
         invocation.id,
-        { result: JSON.stringify({ outcome: 'approved' }) },
+        { result: JSON.stringify({ outcome: withReview }) },
         DEPS,
       );
       recordVerifiedReview(
@@ -213,8 +221,11 @@ function seedAwaitingAcceptance(
         {
           proposalId: proposal.id,
           invocationId: invocation.id,
-          outcome: 'approved',
-          findings: [],
+          outcome: withReview,
+          findings:
+            withReview === 'approved'
+              ? []
+              : [{ severity: 'warning', message: 'Release notes are incomplete' }],
           observedCheckIds: [],
         },
         DEPS,
@@ -235,27 +246,58 @@ function seedAwaitingAcceptance(
       );
     }
 
-    // reviewing -> awaiting_acceptance (the F4 approved edge) — unless
-    // the fixture stops at `reviewing` (the invalid-state case).
     const current = getRun(app, run.id)!;
-    const awaiting = toAwaiting
-      ? transitionRun(
-          app,
-          run.id,
-          {
-            to: 'awaiting_acceptance',
-            expectedStateVersion: current.stateVersion,
-            reason: 'review approved',
-          },
-          DEPS,
-        )
-      : current;
+    let finalRun = current;
+    if (withReview === 'changes_requested') {
+      // Match the cap marker and version binding in command-routes.test.ts.
+      const { id: proposalId } = proposal;
+      const runId = run.id;
+      transitionProposal(app, proposalId, { to: 'under_review' }, DEPS);
+      app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposalId);
+      finalRun = transitionRun(
+        app,
+        runId,
+        {
+          to: 'paused',
+          expectedStateVersion: current.stateVersion,
+          reason: 'Review cycle budget exhausted',
+          resumeState: 'awaiting_plan_approval',
+        },
+        DEPS,
+      );
+      appendEvent(app, {
+        type: 'review.cycle.cap_reached',
+        actor: 'owner',
+        runId,
+        payload: {
+          runId,
+          proposalId,
+          consumed: 4,
+          baseBudget: 4,
+          effectiveBudget: 4,
+          pausedAtVersion: finalRun.stateVersion,
+        },
+      });
+    } else if (toAwaiting) {
+      finalRun = transitionRun(
+        app,
+        run.id,
+        {
+          to: 'awaiting_acceptance',
+          expectedStateVersion: current.stateVersion,
+          reason: 'review approved',
+        },
+        DEPS,
+      );
+    }
 
     return {
+      projectId,
+      cardId,
       runId: run.id,
       proposalId: proposal.id,
       proposalDigest: proposal.proposalDigest,
-      stateVersion: awaiting.stateVersion,
+      stateVersion: finalRun.stateVersion,
       workspaceRoot,
       targetFile,
       targetOriginal,
@@ -350,12 +392,81 @@ test.afterEach(() => {
 
 test.describe.configure({ mode: 'serial' });
 
+test('cycle cap requires explicit keyboard consent for the displayed proposal', async ({
+  page,
+}) => {
+  const suffix = randomUUID().slice(0, 8);
+  const seed = seedReviewRun(suffix, 'changes_requested');
+  cleanups.push(() =>
+    rmSync(seed.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+  );
+
+  async function tabTo(hook: string): Promise<void> {
+    const target = page.getByTestId(hook);
+    await expect(target).toBeVisible();
+    for (let step = 0; step < 100; step++) {
+      if (await target.evaluate((el) => el === document.activeElement)) {
+        return;
+      }
+      await page.keyboard.press('Tab');
+    }
+    await expect(target).toBeFocused();
+  }
+
+  const account = readE2eAccount();
+  await page.goto('/');
+  await tabTo('login-username');
+  await page.keyboard.type(account.username);
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId('login-password')).toBeFocused();
+  await page.keyboard.type(account.phrase);
+  await page.keyboard.press('Enter');
+  await tabTo('project-select');
+  await page.keyboard.type('e2e-accept-' + suffix);
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('project-select')).toHaveValue(String(seed.projectId));
+  await tabTo('card-' + String(seed.cardId));
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('cycle-cap-digest')).toContainText(seed.proposalDigest);
+  await expect(page.getByTestId('cycle-cap-findings')).toContainText(
+    'Release notes are incomplete',
+  );
+
+  const consent = page.getByTestId('cycle-consent-checkbox');
+  const accept = page.getByTestId('cycle-accept-unresolved-button');
+  await expect(consent).toHaveAccessibleName(/explicitly consent/);
+  await expect(consent).not.toBeChecked();
+  await expect(accept).toBeDisabled();
+  await tabTo('cycle-consent-checkbox');
+  await page.keyboard.press('Space');
+  await expect(accept).toBeEnabled();
+  await page.keyboard.press('Space');
+  await expect(accept).toBeDisabled();
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Tab');
+  await expect(accept).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('run-detail-state')).toHaveText('Accepted');
+  await expect(page.getByTestId('cycle-cap-panel')).toHaveCount(0);
+
+  const detail = await getRunDetail(page, seed.runId);
+  expect(detail.status).toBe(200);
+  expect(detail.body.decisions).toEqual([
+    expect.objectContaining({
+      kind: 'cycle',
+      decision: 'accept-unresolved',
+      targetDigest: seed.proposalDigest,
+      reason: expect.stringContaining('Explicit consent'),
+    }),
+  ]);
+});
+
 test('analysis-only proposal: acceptance succeeds and the decision reads back', async ({
   page,
 }) => {
   await signIn(page);
   const suffix = randomUUID().slice(0, 8);
-  const seeded = seedAwaitingAcceptance(suffix, 'approved');
+  const seeded = seedReviewRun(suffix, 'approved');
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
   );
@@ -385,7 +496,7 @@ test('patch-carrying proposal: acceptance refuses the patch operation and the pa
   // A VERIFIED APPROVED proposal that CARRIES a real file operation targeting
   // the fixture file. The F5 acceptance boundary (acceptRunProposal) fails
   // closed on nonempty patch operations, so this must be REFUSED, not accepted.
-  const seeded = seedAwaitingAcceptance(suffix, 'approved', true);
+  const seeded = seedReviewRun(suffix, 'approved', true);
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
   );
@@ -429,7 +540,7 @@ test('analysis-only proposal without a verified approval: acceptance is refused 
   const suffix = randomUUID().slice(0, 8);
   // Fixture: an ANALYSIS-ONLY proposal (no patch operations) WITHOUT any
   // verified review — the verified-review gate refuses it (typed 409).
-  const seeded = seedAwaitingAcceptance(suffix, false);
+  const seeded = seedReviewRun(suffix, false);
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
   );
@@ -465,7 +576,7 @@ test('generic decision endpoint: a patch-bearing acceptance is refused by the SA
   // endpoint — a patch-bearing acceptance decision is refused with the
   // typed 400 BEFORE persistence or state advancement (the F6
   // authorization contract does not exist yet).
-  const seeded = seedAwaitingAcceptance(suffix, 'approved', true);
+  const seeded = seedReviewRun(suffix, 'approved', true);
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
   );
@@ -512,7 +623,7 @@ test('generic decision endpoint: an analysis-only acceptance lands on the SAME t
 }) => {
   await signIn(page);
   const suffix = randomUUID().slice(0, 8);
-  const seeded = seedAwaitingAcceptance(suffix, 'approved');
+  const seeded = seedReviewRun(suffix, 'approved');
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
   );
@@ -567,7 +678,7 @@ test('accept outside the acceptance state fails closed on BOTH endpoints (review
   // fail closed BEFORE persistence — the SAME state precondition as
   // the dedicated route — so a patch-bearing accept can never be
   // recorded outside the acceptance state.
-  const seeded = seedAwaitingAcceptance(suffix, 'approved', true, false);
+  const seeded = seedReviewRun(suffix, 'approved', true, false);
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
   );
@@ -625,7 +736,7 @@ test('an ANALYSIS-ONLY accept outside the acceptance state also fails closed (re
   // run still in `reviewing`): the state precondition precedes the
   // policy — even a fully verified proposal is not acceptable outside
   // the acceptance state.
-  const seeded = seedAwaitingAcceptance(suffix, 'approved', false, false);
+  const seeded = seedReviewRun(suffix, 'approved', false, false);
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
   );

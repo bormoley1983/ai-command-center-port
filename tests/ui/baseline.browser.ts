@@ -45,6 +45,27 @@ const run: RunDetail = {
   failureReason: null,
   cycleCapPause: false,
 };
+const command: NonNullable<RunDetail['pendingCommand']> = {
+  id: 1,
+  runId: run.run.id,
+  commandId: 'check-release',
+  status: 'pending',
+  requestedAt: timestamp,
+  resolvedAt: null,
+  display: {
+    commandId: 'check-release',
+    executable: '/workspace/northstar/tools/check',
+    plannedExecutable: 'tools/check',
+    arguments: ['--release'],
+    workingDirectory: project.rootPath,
+    plannedWorkingDirectory: '.',
+    purpose: 'Validate the release build',
+    containment: 'contained',
+    accessEffects: ['Writes inside the run workspace'],
+    containmentStatus: { mode: 'contained', available: true, reason: null, capabilities: [] },
+  },
+};
+
 const unknown = { total: null, knownCount: 0, unknownCount: 1 };
 const metrics: MetricsProjection = {
   tasks: [],
@@ -105,6 +126,7 @@ for (const width of [1440, 768, 390, 320]) {
     const runDetailReady = new Promise<void>((resolve) => {
       releaseRunDetail = resolve;
     });
+    let detail = run;
     let populated = false;
     let showMetricsRecords = false;
     const unexpected: string[] = [];
@@ -171,8 +193,23 @@ for (const width of [1440, 768, 390, 320]) {
         // P08 D3c: attachment list loads on mount for the visible card.
         '/api/v1/cards/11/attachments': { attachments: [] },
         '/api/v1/events': { events: [], nextCursor: 0 },
-        '/api/v1/runs': { runs: [run.run] },
-        '/api/v1/runs/21': run,
+        '/api/v1/runs': { runs: [detail.run] },
+        '/api/v1/runs/21': detail,
+        '/api/v1/projects/1/retention/preview': {
+          preview: {
+            projectId: 1,
+            generatedAt: timestamp,
+            token: 'fixture-preview',
+            eligibleRuns: [19],
+            protectedRuns: [20],
+            inProgressRuns: [21],
+            affected: { runs: 1, events: 3 },
+            excluded: [
+              { category: 'protected_runs', count: 1, reason: 'Required evidence' },
+              { category: 'in_progress_runs', count: 1, reason: 'Still active' },
+            ],
+          },
+        },
         '/api/v1/projects/1/retention': {
           retention: { projectId: 1, retentionMode: 'retain', revision: 1 },
         },
@@ -326,6 +363,12 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(page.getByTestId('api-status')).toContainText('API online');
     await expect(page.getByTestId('retention-mode')).toBeVisible();
     await capture('board-with-retention', 'card-11');
+    await page.getByTestId('retention-preview-button').click();
+    await page.getByTestId('retention-delete-button').click();
+    await expect(page.getByTestId('confirm-scope')).toContainText('Protected runs: 1');
+    await capture('retention-confirmation', 'retention-confirm');
+    await page.getByTestId('retention-confirm-no').click();
+    await expect(page.getByTestId('retention-confirm')).toHaveCount(0);
     await page.getByTestId('card-11').click();
     try {
       await capture('card', 'run-21');
@@ -333,6 +376,36 @@ for (const width of [1440, 768, 390, 320]) {
       releaseRunDetail();
     }
     await capture('run', 'run-detail');
+
+    // Load each authoritative snapshot independently. No grant or execution is submitted.
+    detail = {
+      ...run,
+      run: { ...run.run, state: 'awaiting_command_approval', stateVersion: 4 },
+      pendingCommand: command,
+    };
+    await page.reload();
+    await page.getByTestId('card-11').click();
+    await capture('command-approval', 'command-approvals');
+    await expect(page.getByTestId('pending-execution')).toHaveCount(0);
+    const approve = page.getByRole('button', { name: 'Approve', exact: true });
+    const deny = page.getByRole('button', { name: 'Deny', exact: true });
+    const normal = await approve.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return { color: style.color, weight: style.fontWeight };
+    });
+    await expect(deny).not.toHaveCSS('color', normal.color);
+    await expect(deny).not.toHaveCSS('font-weight', normal.weight);
+
+    detail = {
+      ...run,
+      run: { ...run.run, state: 'executing', stateVersion: 5 },
+      pendingExecution: [{ ...command, status: 'granted', resolvedAt: timestamp }],
+    };
+    await page.reload();
+    await page.getByTestId('card-11').click();
+    await capture('pending-execution', 'pending-execution');
+    await expect(page.getByTestId('execute-command-check-release')).toBeEnabled();
+    await expect(page.getByTestId('command-approvals')).toHaveCount(0);
     await page.getByTestId('view-metrics').click();
     await capture('metrics', 'metrics-empty');
     if (strictAccessibility) {

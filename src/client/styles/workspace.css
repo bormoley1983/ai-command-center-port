@@ -10,6 +10,7 @@
 .registration-actions,
 .finish-buttons,
 .retention-actions,
+.command-controls,
 .cycle-cap-controls {
   display: flex;
   flex-wrap: wrap;
@@ -85,8 +86,13 @@
 }
 
 .retention-panel [role='group'] button:first-of-type,
-.board .decision-controls button:last-child {
+.board .decision-controls button:last-child,
+.board .command-controls button:last-child {
   color: var(--color-danger);
+}
+
+.board .command-controls button:last-child {
+  font-weight: 700;
 }
 
 .metrics-dashboard {
