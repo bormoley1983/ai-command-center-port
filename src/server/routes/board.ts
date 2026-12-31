@@ -51,6 +51,7 @@ import {
 import { readEvents } from '../board/events.js';
 import {
   archiveCard,
+  runAutoArchive,
   getArchiveSettings,
   previewAutoArchive,
   restoreCard,
@@ -397,6 +398,25 @@ export async function boardRoutes(
         { now: opts.now },
       );
       return reply.code(200).send({ restored: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+  server.post<{ Params: { id: string } }>(
+    '/api/v1/projects/:id/archive-auto-run',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const id = parseIdParam(request.params.id);
+      const outcome = runIdempotent(
+        db,
+        {
+          key: idempotencyKeyHeader(request) ?? '',
+          resourceType: 'project.archive-auto-run',
+          intent: { projectId: id },
+          apply: () => runAutoArchive(db, id, { actor: actorFor(request), now: opts.now }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ autoArchive: outcome.result, duplicate: outcome.duplicate });
     },
   );
   server.get<{ Querystring: { projectId?: string; q?: string; limit?: string; cursor?: string } }>(

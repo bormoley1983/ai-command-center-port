@@ -437,6 +437,48 @@ export function searchArchive(
   }
   return request(`/api/v1/archive/search?${params.toString()}`, { method: 'GET' });
 }
+export interface ArchiveSettingsRecord {
+  projectId: number;
+  autoArchiveEnabled: boolean;
+  autoAfterDays: number | null;
+  revision: number;
+}
+export function getArchiveSettings(
+  projectId: ProjectId,
+): Promise<{ settings: ArchiveSettingsRecord }> {
+  return request(`/api/v1/projects/${String(projectId)}/archive-settings`, { method: 'GET' });
+}
+export function updateArchiveSettings(
+  key: string,
+  projectId: ProjectId,
+  input: { autoArchiveEnabled?: boolean; autoAfterDays?: number | null; expectedRevision: number },
+): Promise<{ settings: ArchiveSettingsRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/projects/${String(projectId)}/archive-settings`, 'PUT', key, input);
+}
+export function previewArchive(
+  projectId: ProjectId,
+  days?: number,
+): Promise<{
+  preview: {
+    projectId: number;
+    days: number;
+    items: { cardId: number; title: string; updatedAt: string; reason: string }[];
+  };
+}> {
+  const params = days === undefined ? '' : `?days=${String(days)}`;
+  return request(`/api/v1/projects/${String(projectId)}/archive-preview${params}`, {
+    method: 'GET',
+  });
+}
+export function runAutoArchive(
+  key: string,
+  projectId: ProjectId,
+): Promise<{
+  autoArchive: { projectId: number; archived: number; skipped: number; eligible: number };
+  duplicate: boolean;
+}> {
+  return mutate(`/api/v1/projects/${String(projectId)}/archive-auto-run`, 'POST', key, {});
+}
 export function archiveCard(
   key: string,
   cardId: CardId,

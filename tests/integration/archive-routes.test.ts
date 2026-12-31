@@ -148,7 +148,7 @@ describe('D6a archive routes', () => {
       payload: { expectedRevision: 3 },
     });
     expect(arch.statusCode).toBe(200);
-    expect(arch.json().archived.archiveRevision).toBe(3);
+    expect(arch.json().archived.archiveRevision).toBe(4);
     const search = await server.inject({
       method: 'GET',
       url: `/api/v1/archive/search?q=quixotic&projectId=${pid}`,
@@ -160,7 +160,7 @@ describe('D6a archive routes', () => {
       method: 'POST',
       url: `/api/v1/cards/${id}/restore`,
       headers: mut(jar, 'k2'),
-      payload: { expectedRevision: 3, archiveRevision: 3, proposedArea: 'reopened' },
+      payload: { expectedRevision: 4, archiveRevision: 4, proposedArea: 'reopened' },
     });
     expect(restored.statusCode).toBe(200);
     expect(restored.json().restored.status).toBe('open');
@@ -294,6 +294,74 @@ describe('D6a archive route optional branches', () => {
         })
       ).statusCode,
     ).toBe(200);
+    await server.close();
+  });
+});
+
+describe('D6a archive route validation branches', () => {
+  it('rejects malformed inputs and exercises auto-run', async () => {
+    const server = await build(app);
+    const pid = register();
+    const jar = await signIn(server);
+    const hdrs = { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') };
+    expect(
+      (
+        await server.inject({
+          method: 'GET',
+          url: `/api/v1/projects/${pid}/archive-preview?days=0`,
+          headers: hdrs,
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await server.inject({
+          method: 'GET',
+          url: `/api/v1/projects/${pid}/archive-preview?days=abc`,
+          headers: hdrs,
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await server.inject({
+          method: 'PUT',
+          url: `/api/v1/projects/${pid}/archive-settings`,
+          headers: mut(jar, 'v1'),
+          payload: { autoAfterDays: 10 },
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/api/v1/projects/${pid}/archive-auto-run`,
+          headers: mut(jar, 'v2'),
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(400);
+    const id = doneCard(pid);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/api/v1/cards/${id}/archive`,
+          headers: mut(jar, 'v3'),
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await server.inject({
+          method: 'GET',
+          url: '/api/v1/archive/search?q=x&limit=abc',
+          headers: hdrs,
+        })
+      ).statusCode,
+    ).toBe(400);
     await server.close();
   });
 });

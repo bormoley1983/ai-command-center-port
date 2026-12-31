@@ -80,11 +80,6 @@ function addDays(iso: string, days: number): string {
 }
 function hasActiveHold(app: AppDatabase, projectId: number): boolean {
   return (
-    app
-      .statement<{ c: number }>(
-        'SELECT COUNT(*) AS c FROM retention_holds WHERE project_id=? AND released_at IS NULL',
-      )
-      .get(projectId)?.c === 1 ||
     (app
       .statement<{ c: number }>(
         'SELECT COUNT(*) AS c FROM retention_holds WHERE project_id=? AND released_at IS NULL',
@@ -92,22 +87,23 @@ function hasActiveHold(app: AppDatabase, projectId: number): boolean {
       .get(projectId)?.c ?? 0) > 0
   );
 }
+export function isArchived(app: AppDatabase, cardId: number): boolean {
+  return (
+    app
+      .statement<{ c: number }>(
+        'SELECT COUNT(*) AS c FROM archived_cards WHERE card_id=? AND restored_at IS NULL',
+      )
+      .get(cardId)?.c === 1
+  );
+}
 function lastActor(app: AppDatabase, cardId: number): string | null {
-  const rows = app
-    .statement<{ actor: string; payload: string }>(
-      'SELECT actor, payload FROM events ORDER BY seq DESC LIMIT 200',
-    )
-    .all();
-  for (const r of rows) {
-    try {
-      if ((JSON.parse(r.payload) as Record<string, unknown>).cardId === cardId) {
-        return r.actor;
-      }
-    } catch {
-      /* skip */
-    }
-  }
-  return null;
+  return (
+    app
+      .statement<{ actor: string }>(
+        'SELECT actor FROM events WHERE payload LIKE ? ORDER BY seq DESC LIMIT 1',
+      )
+      .get(`%"cardId":${String(cardId)}%`)?.actor ?? null
+  );
 }
 interface CardRow {
   id: number;
@@ -123,7 +119,7 @@ interface CardRow {
 function getCardRow(app: AppDatabase, cardId: number): CardRow | undefined {
   return app.statement<CardRow>('SELECT * FROM cards WHERE id=?').get(cardId);
 }
-function requireEligible(app: AppDatabase, card: CardRow, now: string): void {
+export function assertArchiveEligible(app: AppDatabase, card: CardRow, now: string): void {
   if (card.status !== 'done') {
     throw conflict(
       `Card ${card.id} is not done (status: ${card.status}); only done work can be archived.`,
@@ -135,15 +131,44 @@ function requireEligible(app: AppDatabase, card: CardRow, now: string): void {
   if (hasActiveHold(app, card.project_id)) {
     throw conflict(`Project ${card.project_id} has an active retention hold; archive is blocked.`);
   }
+  if (isArchived(app, card.id)) {
+    throw conflict(`Card ${card.id} is already archived.`);
+  }
+  if (
+    app
+      .statement<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM attempts WHERE card_id=? AND status='running'",
+      )
+      .get(card.id)?.c
+  ) {
+    throw conflict(`Card ${card.id} has a running attempt; archive is blocked.`);
+  }
+  if (
+    app
+      .statement<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM conversation_queued_messages WHERE card_id=? AND status IN ('queued','claimed','uncertain')",
+      )
+      .get(card.id)?.c
+  ) {
+    throw conflict(`Card ${card.id} has pending or uncertain queued input; archive is blocked.`);
+  }
   const sup = app
-    .statement<{ until: string }>(
-      'SELECT rearchive_suppressed_until AS until FROM archived_cards WHERE card_id=? AND restored_at IS NOT NULL ORDER BY archived_at DESC LIMIT 1',
+    .statement<{ until: string; restored_at: string | null }>(
+      'SELECT rearchive_suppressed_until AS until, restored_at FROM archived_cards WHERE card_id=? ORDER BY archived_at DESC LIMIT 1',
     )
     .get(card.id);
-  if (sup && sup.until > now) {
+  if (sup && sup.restored_at !== null && sup.until > now) {
     throw conflict(
       `Card ${card.id} is within its re-archive suppression window until ${sup.until}.`,
     );
+  }
+}
+function isEligible(app: AppDatabase, card: CardRow, now: string): boolean {
+  try {
+    assertArchiveEligible(app, card, now);
+    return true;
+  } catch {
+    return false;
   }
 }
 export function getArchiveSettings(app: AppDatabase, projectId: number): ArchiveSettings {
@@ -196,6 +221,9 @@ export function updateArchiveSettings(
     }
     const enabled = input.autoArchiveEnabled ?? cur.autoArchiveEnabled;
     const days = input.autoAfterDays !== undefined ? input.autoAfterDays : cur.autoAfterDays;
+    if (enabled && days === null) {
+      throw bad('Enabling automatic archive requires a positive autoAfterDays.');
+    }
     app
       .statement(
         'INSERT INTO archive_settings(project_id,auto_archive_enabled,auto_after_days,revision) VALUES(?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET auto_archive_enabled=excluded.auto_archive_enabled, auto_after_days=excluded.auto_after_days, revision=revision+1',
@@ -208,6 +236,7 @@ export function previewAutoArchive(
   app: AppDatabase,
   projectId: number,
   days?: number,
+  deps?: ArchiveDeps,
 ): { projectId: number; days: number; items: ArchivePreviewItem[] } {
   const settings = getArchiveSettings(app, projectId);
   const effective = days ?? settings.autoAfterDays;
@@ -216,21 +245,15 @@ export function previewAutoArchive(
       'Auto-archive preview requires a positive days value (configure autoAfterDays first).',
     );
   }
-  const cutoff = addDays(new Date().toISOString(), -effective);
+  const now = nowIso(deps ?? { actor: '' });
+  const cutoff = addDays(now, -effective);
   const rows = app
     .statement<CardRow>(
       "SELECT * FROM cards WHERE project_id=? AND status='done' AND in_queue=0 AND updated_at<=? ORDER BY updated_at, id",
     )
     .all(projectId, cutoff);
   const items = rows
-    .filter(
-      (c) =>
-        !app
-          .statement<{ card_id: number }>(
-            'SELECT card_id FROM archived_cards WHERE card_id=? AND restored_at IS NULL',
-          )
-          .get(c.id) && !hasActiveHold(app, projectId),
-    )
+    .filter((c) => isEligible(app, c, now))
     .map((c) => ({
       cardId: c.id,
       title: c.title,
@@ -238,6 +261,34 @@ export function previewAutoArchive(
       reason: `done and last edited at least ${effective} days ago`,
     }));
   return { projectId, days: effective, items };
+}
+export const MAX_AUTO_ARCHIVE_BATCH = 50;
+export function runAutoArchive(
+  app: AppDatabase,
+  projectId: number,
+  deps: ArchiveDeps,
+): { projectId: number; archived: number; skipped: number; eligible: number } {
+  const settings = getArchiveSettings(app, projectId);
+  if (!settings.autoArchiveEnabled || settings.autoAfterDays === null) {
+    throw bad('Automatic archive is not enabled for this project.');
+  }
+  const preview = previewAutoArchive(app, projectId, settings.autoAfterDays, deps);
+  let archived = 0;
+  let skipped = 0;
+  for (const item of preview.items.slice(0, MAX_AUTO_ARCHIVE_BATCH)) {
+    try {
+      const card = getCardRow(app, item.cardId);
+      if (!card) {
+        skipped += 1;
+        continue;
+      }
+      archiveCard(app, item.cardId, card.revision, deps);
+      archived += 1;
+    } catch {
+      skipped += 1;
+    }
+  }
+  return { projectId, archived, skipped, eligible: preview.items.length };
 }
 export function archiveCard(
   app: AppDatabase,
@@ -254,29 +305,27 @@ export function archiveCard(
     if (expectedRevision !== card.revision) {
       throw staleRevisionError(expectedRevision, card.revision);
     }
-    requireEligible(app, card, now);
-    if (
-      app
-        .statement<{ card_id: number }>(
-          'SELECT card_id FROM archived_cards WHERE card_id=? AND restored_at IS NULL',
-        )
-        .get(cardId)
-    ) {
-      throw conflict(`Card ${cardId} is already archived.`);
-    }
+    assertArchiveEligible(app, card, now);
     const supDays =
       getArchiveSettings(app, card.project_id).autoAfterDays ?? DEFAULT_REARCHIVE_SUPPRESSION_DAYS;
+    const newRevision = card.revision + 1;
+    const bumped = app
+      .statement('UPDATE cards SET revision=?, updated_at=? WHERE id=? AND revision=?')
+      .run(newRevision, now, cardId, card.revision);
+    if (Number(bumped.changes) !== 1) {
+      throw staleRevisionError(expectedRevision, card.revision);
+    }
     app
       .statement(
-        'INSERT INTO archived_cards(card_id,project_id,archived_at,archive_revision,restored_at,rearchive_suppressed_until) VALUES(?,?,?,?,NULL,?)',
+        'INSERT INTO archived_cards(card_id,project_id,archived_at,archive_revision,restored_at,rearchive_suppressed_until) VALUES(?,?,?,?,NULL,?) ON CONFLICT(card_id) DO UPDATE SET project_id=excluded.project_id, archived_at=excluded.archived_at, archive_revision=excluded.archive_revision, restored_at=NULL, rearchive_suppressed_until=excluded.rearchive_suppressed_until',
       )
-      .run(cardId, card.project_id, now, card.revision, addDays(now, supDays));
+      .run(cardId, card.project_id, now, newRevision, addDays(now, supDays));
     appendEvent(
       app,
       {
         type: 'card.archived',
         actor: deps.actor,
-        payload: { cardId, projectId: card.project_id, archiveRevision: card.revision },
+        payload: { cardId, projectId: card.project_id, archiveRevision: newRevision },
       },
       { now: deps.now },
     );
@@ -287,9 +336,9 @@ export function archiveCard(
       details: card.details,
       area: card.area,
       status: card.status,
-      revision: card.revision,
+      revision: newRevision,
       archivedAt: now,
-      archiveRevision: card.revision,
+      archiveRevision: newRevision,
       attemptCount: listAttempts(app, cardId).length,
       lastActor: lastActor(app, cardId),
     };
@@ -355,102 +404,92 @@ export function searchArchive(
       );
     }
   }
+  const escapeLike = (s: string): string =>
+    s.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+  const termClauses: string[] = [];
+  const params: (string | number)[] = [];
+  for (const term of terms) {
+    const pat = `%${escapeLike(term.toLowerCase())}%`;
+    termClauses.push(
+      "(LOWER(c.title) LIKE ? ESCAPE '\\' OR LOWER(c.details) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM conversation_entries e WHERE e.card_id = a.card_id AND e.kind IN ('user','agent') AND LOWER(e.body) LIKE ? ESCAPE '\\'))",
+    );
+    params.push(pat, pat, pat);
+  }
+  const where = [`a.restored_at IS NULL`, `(${termClauses.join(' OR ')})`];
+  const baseParams: (string | number)[] = [...params];
+  if (input.projectId !== undefined) {
+    where.push('a.project_id = ?');
+    baseParams.push(input.projectId);
+  }
+  if (after) {
+    where.push('(a.archived_at, a.card_id) > (?, ?)');
+    baseParams.push(after.archivedAt, after.cardId);
+  }
+  const whereSql = where.join(' AND ');
   return withReadTransaction(app, () => {
-    const archRows = app
+    const totalRow = app
+      .statement<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM archived_cards a JOIN cards c ON c.id = a.card_id WHERE ${whereSql}`,
+      )
+      .get(...baseParams) as { c: number } | undefined;
+    const candidates = app
       .statement<{
         card_id: number;
         project_id: number;
         archived_at: string;
         archive_revision: number;
-        rearchive_suppressed_until: string;
-      }>('SELECT * FROM archived_cards WHERE restored_at IS NULL ORDER BY archived_at, card_id')
-      .all();
+        title: string;
+        details: string;
+        area: string;
+        status: string;
+        revision: number;
+      }>(
+        `SELECT a.card_id, a.project_id, a.archived_at, a.archive_revision, c.title, c.details, c.area, c.status, c.revision FROM archived_cards a JOIN cards c ON c.id = a.card_id WHERE ${whereSql} ORDER BY a.archived_at, a.card_id LIMIT ?`,
+      )
+      .all(...baseParams, limit + 1);
     const hits: ArchiveSearchHit[] = [];
-    for (const a of archRows) {
-      if (input.projectId !== undefined && a.project_id !== undefined) {
-        /* filtered below */
-      }
-      const row = app
-        .statement<{
-          card_id: number;
-          project_id: number;
-          archived_at: string;
-          archive_revision: number;
-        }>('SELECT * FROM archived_cards WHERE card_id=?')
-        .get(a.card_id);
-      if (!row || (input.projectId !== undefined && row.project_id !== input.projectId)) {
-        continue;
-      }
-      if (
-        after &&
-        (row.archived_at < after.archivedAt ||
-          (row.archived_at === after.archivedAt && row.card_id <= after.cardId))
-      ) {
-        continue;
-      }
-      const card = getCardRow(app, row.card_id);
-      if (!card) {
-        continue;
-      }
+    for (const row of candidates.slice(0, limit)) {
       let matched: ArchiveSearchHit | null = null;
       for (const term of terms) {
-        if (card.title.toLowerCase().includes(term.toLowerCase())) {
+        const base = {
+          cardId: row.card_id,
+          projectId: row.project_id,
+          title: row.title,
+          details: row.details,
+          area: row.area,
+          status: row.status,
+          revision: row.revision,
+          archivedAt: row.archived_at,
+          archiveRevision: row.archive_revision,
+          attemptCount: listAttempts(app, row.card_id).length,
+          lastActor: lastActor(app, row.card_id),
+        };
+        if (row.title.toLowerCase().includes(term.toLowerCase())) {
           matched = {
-            cardId: card.id,
-            projectId: card.project_id,
-            title: card.title,
-            details: card.details,
-            area: card.area,
-            status: card.status,
-            revision: card.revision,
-            archivedAt: row.archived_at,
-            archiveRevision: row.archive_revision,
-            attemptCount: listAttempts(app, card.id).length,
-            lastActor: lastActor(app, card.id),
+            ...base,
             matchedIn: 'title',
-            snippet: snippet(card.title, term),
+            snippet: snippet(row.title, term),
             turnSeq: null,
           };
           break;
         }
-        if (card.details.toLowerCase().includes(term.toLowerCase())) {
+        if (row.details.toLowerCase().includes(term.toLowerCase())) {
           matched = {
-            cardId: card.id,
-            projectId: card.project_id,
-            title: card.title,
-            details: card.details,
-            area: card.area,
-            status: card.status,
-            revision: card.revision,
-            archivedAt: row.archived_at,
-            archiveRevision: row.archive_revision,
-            attemptCount: listAttempts(app, card.id).length,
-            lastActor: lastActor(app, card.id),
+            ...base,
             matchedIn: 'details',
-            snippet: snippet(card.details, term),
+            snippet: snippet(row.details, term),
             turnSeq: null,
           };
           break;
         }
         const entry = app
           .statement<{ seq: number; body: string }>(
-            "SELECT seq, body FROM conversation_entries WHERE card_id=? AND kind IN ('user','agent') ORDER BY seq",
+            "SELECT seq, body FROM conversation_entries WHERE card_id=? AND kind IN ('user','agent') AND LOWER(body) LIKE ? ESCAPE '\\' ORDER BY seq LIMIT 1",
           )
-          .all(card.id)
-          .find((e) => e.body.toLowerCase().includes(term.toLowerCase()));
+          .get(row.card_id, `%${escapeLike(term.toLowerCase())}%`);
         if (entry) {
           matched = {
-            cardId: card.id,
-            projectId: card.project_id,
-            title: card.title,
-            details: card.details,
-            area: card.area,
-            status: card.status,
-            revision: card.revision,
-            archivedAt: row.archived_at,
-            archiveRevision: row.archive_revision,
-            attemptCount: listAttempts(app, card.id).length,
-            lastActor: lastActor(app, card.id),
+            ...base,
             matchedIn: 'conversation',
             snippet: snippet(entry.body, term),
             turnSeq: entry.seq,
@@ -462,18 +501,15 @@ export function searchArchive(
         hits.push(matched);
       }
     }
-    hits.sort((x, y) => x.archivedAt.localeCompare(y.archivedAt) || x.cardId - y.cardId);
-    const total = hits.length;
-    const page = hits.slice(0, limit);
-    const last = page[page.length - 1];
+    const last = hits[hits.length - 1];
     const nextCursor =
-      hits.length > limit && last
+      candidates.length > limit && last
         ? Buffer.from(
             JSON.stringify({ fp: fingerprint, archivedAt: last.archivedAt, cardId: last.cardId }),
             'utf8',
           ).toString('base64url')
         : null;
-    return { hits: page, nextCursor, total };
+    return { hits, nextCursor, total: totalRow?.c ?? 0 };
   });
 }
 export function restoreCard(
@@ -517,9 +553,13 @@ export function restoreCard(
         'UPDATE cards SET status=?, area=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?',
       )
       .run('open', area, now, cardId, card.revision);
+    const supDays =
+      getArchiveSettings(app, card.project_id).autoAfterDays ?? DEFAULT_REARCHIVE_SUPPRESSION_DAYS;
     app
-      .statement('UPDATE archived_cards SET restored_at=? WHERE card_id=? AND restored_at IS NULL')
-      .run(now, cardId);
+      .statement(
+        'UPDATE archived_cards SET restored_at=?, rearchive_suppressed_until=? WHERE card_id=? AND restored_at IS NULL',
+      )
+      .run(now, addDays(now, supDays), cardId);
     appendEvent(
       app,
       {

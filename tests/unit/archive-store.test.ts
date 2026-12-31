@@ -85,9 +85,10 @@ describe('D6a archive', () => {
     );
     expect(() => archiveCard(app, id, 2, DEPS)).toThrow(/modified since it was read/);
     const arch = archiveCard(app, id, 3, DEPS);
-    expect(arch.archiveRevision).toBe(3);
+    expect(arch.archiveRevision).toBe(4);
+    expect(arch.revision).toBe(4);
     expect(arch.attemptCount).toBe(1);
-    expect(() => archiveCard(app, id, 3, DEPS)).toThrow(/already archived/);
+    expect(() => archiveCard(app, id, 4, DEPS)).toThrow(/already archived/);
     const hit = searchArchive(app, { projectId: p, query: 'zebra-42' });
     expect(hit.hits).toHaveLength(1);
     expect(hit.hits[0]).toMatchObject({ matchedIn: 'conversation', turnSeq: 1 });
@@ -95,11 +96,11 @@ describe('D6a archive', () => {
     const restored = restoreCard(
       app,
       id,
-      { expectedRevision: 3, archiveRevision: 3, proposedArea: 'reopened' },
+      { expectedRevision: 4, archiveRevision: 4, proposedArea: 'reopened' },
       DEPS,
     );
     expect(restored).toMatchObject({ restored: true, status: 'open', area: 'reopened' });
-    expect(() => restoreCard(app, id, { expectedRevision: 4, archiveRevision: 3 }, DEPS)).toThrow(
+    expect(() => restoreCard(app, id, { expectedRevision: 4, archiveRevision: 4 }, DEPS)).toThrow(
       /not currently archived/,
     );
     expect(searchArchive(app, { query: 'zebra-42' }).hits).toHaveLength(0);
@@ -142,10 +143,10 @@ describe('D6a archive branches', () => {
     expect(() => archiveCard(app, id, 3, DEPS)).toThrow(/retention hold/);
     app.statement('UPDATE retention_holds SET released_at=?').run('2026-12-15T00:00:00.000Z');
     archiveCard(app, id, 3, DEPS);
-    expect(() => restoreCard(app, id, { expectedRevision: 3, archiveRevision: 99 }, DEPS)).toThrow(
+    expect(() => restoreCard(app, id, { expectedRevision: 4, archiveRevision: 99 }, DEPS)).toThrow(
       /Archive revision mismatch/,
     );
-    expect(() => restoreCard(app, id, { expectedRevision: 99, archiveRevision: 3 }, DEPS)).toThrow(
+    expect(() => restoreCard(app, id, { expectedRevision: 99, archiveRevision: 4 }, DEPS)).toThrow(
       /modified since/,
     );
     expect(() => restoreCard(app, 9999, { expectedRevision: 1, archiveRevision: 1 }, DEPS)).toThrow(
