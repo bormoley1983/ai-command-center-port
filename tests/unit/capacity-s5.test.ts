@@ -679,9 +679,9 @@ describe('M2 S5 capacity', () => {
     });
   });
 
-  it('v99-to-head upgrade classifies pending restart rows and requires termination evidence', () => {
-    // Build a database stopped at v99, then upgrade to head.
-    const v99 = allMigrations.filter((m) => m.version <= 99);
+  it('v100-to-head upgrade classifies pending restart rows and requires termination evidence', () => {
+    // Build a database stopped at v100, then upgrade to head.
+    const v99 = allMigrations.filter((m) => m.version <= 100);
     const upg = openDatabase({
       path: join(mkdtempSync(join(tmpdir(), 'capacity-upg-')), 'app.db'),
     });
@@ -1400,8 +1400,8 @@ describe('M2 S5 capacity', () => {
       /without supported evidence/,
     );
   });
-  it('v87 to head upgrade preserves disjoint, overlapping, active and uncertain claims', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+  it('v88 to head upgrade preserves disjoint, overlapping, active and uncertain claims', () => {
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -1438,7 +1438,7 @@ describe('M2 S5 capacity', () => {
       app
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()!.value,
-    ).toBe('100');
+    ).toBe('102');
     expect(unionRuntimeMs(app, 'project', 'project:up', 20_000)).toEqual({
       unionMs: 3_400,
       aggregateMs: 5_900,
@@ -1446,7 +1446,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('closed-only v87 upgrade anchors first production admission at rebased history end', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -1503,7 +1503,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('mixed legacy active and closed history preserves duration across pause, resume, close and admission', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -1566,7 +1566,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('open-only v87 upgrade anchors production checkpoint and pause at confirmed checkpoint, not wall time', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -1604,8 +1604,8 @@ describe('M2 S5 capacity', () => {
     expect(seg.end_elapsed_ms).toBeLessThan(3_000);
   });
 
-  it('v85 upgrade backfills a segment-less uncertain claim and preserves its confirmed portion', () => {
-    const v85 = allMigrations.filter((m) => m.version <= 85);
+  it('v86 upgrade backfills a segment-less uncertain claim and preserves its confirmed portion', () => {
+    const v85 = allMigrations.filter((m) => m.version <= 86);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v85);
@@ -1662,7 +1662,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('mixed upgrade with default clock does not let a far uncertain checkpoint advance live claims', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -1718,8 +1718,8 @@ describe('M2 S5 capacity', () => {
     expect(mu.aggregateMs).toBeLessThan(6_000);
   });
 
-  it('v85 upgrade backfills disjoint uncertain claims on the historical offset alongside closed history', () => {
-    const v85 = allMigrations.filter((m) => m.version <= 85);
+  it('v86 upgrade backfills disjoint uncertain claims on the historical offset alongside closed history', () => {
+    const v85 = allMigrations.filter((m) => m.version <= 86);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v85);
@@ -1767,8 +1767,8 @@ describe('M2 S5 capacity', () => {
     expect(u.unionMs).toBeGreaterThanOrEqual(100);
   });
 
-  it('v85 upgrade uses one offset for existing and missing segments when no closed history exists', () => {
-    const v85 = allMigrations.filter((m) => m.version <= 85);
+  it('v86 upgrade uses one offset for existing and missing segments when no closed history exists', () => {
+    const v85 = allMigrations.filter((m) => m.version <= 86);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v85);
@@ -1863,7 +1863,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('open-only upgrade: live limit pauses production checkpoint at confirmed duration and blocks new admission', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -1961,7 +1961,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('checkpoint forcing pause on a migrated claim uses the split path', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -2003,7 +2003,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('union skips a zero-duration confirmed span on a migrated claim', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -2055,7 +2055,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('checkpoint split survives restart without merging the idle gap', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
@@ -2295,7 +2295,7 @@ describe('M2 S5 capacity', () => {
   });
 
   it('multi-segment v87-to-head upgrade preserves prior closed durations in elapsed_total_ms', () => {
-    const v87 = allMigrations.filter((m) => m.version <= 87);
+    const v87 = allMigrations.filter((m) => m.version <= 88);
     app.close();
     app = openDatabase({ path: ':memory:' });
     runMigrations(app, v87);
