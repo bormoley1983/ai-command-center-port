@@ -38,6 +38,10 @@ export interface CapacityDeps {
   pid?: number;
   isProcessAlive?: (pid: number) => boolean;
   elapsedMs?: () => number;
+  /** Explicit durable accounting decision: settle an uncertain interval at
+   * its frozen boundary despite unresolved unverified-gap claims. Without
+   * this, dead-owner evidence alone never settles a gap episode. */
+  acceptUnverifiedGap?: boolean;
 }
 export interface PauseRow {
   id: number;
@@ -329,13 +333,6 @@ function reconcileUnverifiedGapInnerFull(
         persistedPerf: productionElapsedMs(),
         gap: 0,
       });
-      if (invocationId) {
-        app
-          .statement(
-            "UPDATE capacity_intervals SET pending_boundary_elapsed_ms = pending_boundary_elapsed_ms + ?, pending_boundary_shared_ms = COALESCE(pending_boundary_shared_ms, pending_boundary_elapsed_ms) + ? WHERE invocation_id = ? AND pending_kind = 'gap' AND pending_boundary_elapsed_ms IS NOT NULL",
-          )
-          .run(Math.max(0, perf - prev.perf), Math.max(0, reconciled - base), invocationId);
-      }
     }
     if ((gap === 0 || (gap > 0 && prev && row && prev.comparable < row.perf_ms)) && invocationId) {
       // The hold was already adopted by the monotonic-evidence advance;
@@ -450,7 +447,7 @@ function splitOpenSegmentAtBoundary(
   mono: number,
   endMs: number,
   keepOpen = false,
-): boolean {
+): number | false {
   const seg = app
     .statement<{
       start_elapsed_ms: number;
@@ -492,7 +489,7 @@ function splitOpenSegmentAtBoundary(
       )
       .run(invocationId, endMs, endMs, continuingEnd, anchor, row!.elapsed_total_ms);
   }
-  return true;
+  return confirmedEnd;
 }
 function elapsedTotal(app: AppDatabase, invocationId: string, monoNow: number | undefined): number {
   const row = app
@@ -1192,7 +1189,7 @@ export function pauseCapacityInterval(
       mono !== undefined && row.elapsed_anchor_mono_ms !== null
         ? row.started_at_ms + (elapsed - row.elapsed_total_ms)
         : effective;
-    const sharedEnd =
+    let sharedEnd =
       row.elapsed_anchor_mono_ms !== null
         ? openSegmentEndElapsed(app, invocationId, mono ?? 0)
         : null;
@@ -1204,6 +1201,12 @@ export function pauseCapacityInterval(
         )
         .get(invocationId)!.n > 0;
     if (unresolved) {
+      // Split confirmed history from continuing work at the freeze so the
+      // upgrade idle span is never charged when the segment is settled.
+      const splitEnd = splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end, true);
+      if (splitEnd !== false) {
+        sharedEnd = splitEnd;
+      }
       // Keep the segment open and record the frozen boundary; settlement
       // finalizes it only at these immutable values once evidence lands.
       app
@@ -1223,7 +1226,7 @@ export function pauseCapacityInterval(
         );
       return;
     }
-    if (!splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end)) {
+    if (splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end) === false) {
       app
         .statement(
           'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
@@ -1410,45 +1413,66 @@ export function closeCapacityInterval(
 ): void {
   const ms = nowMs(deps);
   withWriteTransaction(app, () => {
-    const row = loadInterval(app, invocationId);
+    let row = loadInterval(app, invocationId);
     if (row.state === 'closed') {
       return;
     }
     if (row.state === 'uncertain') {
       if (row.pending_boundary_ms !== null && row.pending_boundary_ms !== undefined) {
-        if (row.pending_kind === 'restart' && !deps.elapsedMs) {
-          const aliveFn = deps.isProcessAlive ?? isProcessAlive;
-          if (row.owner_pid !== null && aliveFn(row.owner_pid)) {
-            throw new CapacityError(
-              `interval '${invocationId}' ownership is unproven and cannot be closed`,
-            );
-          }
-        }
         let adopted = false;
         if (!deps.elapsedMs) {
           adopted = reconcileUnverifiedGapInnerFull(app, invocationId).adopted;
-          if (
+          // Reload: reconciliation may have advanced the clock/claims; never
+          // settle from the pre-reconcile row.
+          const fresh = loadInterval(app, invocationId);
+          const unresolvedClaims =
             app
               .statement<{ n: number }>(
                 'SELECT COUNT(*) AS n FROM capacity_unverified_gap_claims WHERE invocation_id = ? AND resolved_at_ms IS NULL',
               )
-              .get(invocationId)!.n > 0
-          ) {
+              .get(invocationId)!.n > 0;
+          if (fresh.pending_kind !== 'gap') {
+            // Restart or unknown (pre-v100) kind: require termination
+            // evidence, and an explicit accounting decision for any
+            // unresolved gap episode; dead PID alone settles nothing.
+            const aliveFn = deps.isProcessAlive ?? isProcessAlive;
+            if (fresh.owner_pid !== null && aliveFn(fresh.owner_pid)) {
+              throw new CapacityError(
+                `interval '${invocationId}' ownership is unproven and cannot be closed`,
+              );
+            }
+            if (unresolvedClaims && !deps.acceptUnverifiedGap) {
+              throw new CapacityError(
+                `interval '${invocationId}' has an unresolved unverified gap and requires an explicit accounting decision to close`,
+              );
+            }
+          } else if (unresolvedClaims && !deps.acceptUnverifiedGap) {
             throw new CapacityError(
               `interval '${invocationId}' has an unresolved unverified gap and cannot be closed`,
             );
           }
+          if (unresolvedClaims && deps.acceptUnverifiedGap) {
+            // Explicit durable accounting decision: record it against the
+            // episode and release the global hold exactly here.
+            app
+              .statement(
+                'UPDATE capacity_unverified_gap_claims SET resolved_at_ms = ? WHERE invocation_id = ? AND resolved_at_ms IS NULL',
+              )
+              .run(performance.now(), invocationId);
+            app
+              .statement(
+                'UPDATE capacity_elapsed_clock SET unverified_gap_ms = 0, perf_ms = ? WHERE id = 1',
+              )
+              .run(productionElapsedMs());
+          }
+          row = fresh;
         }
-        let pendingElapsed = row.pending_boundary_elapsed_ms ?? row.elapsed_total_ms;
+        const pendingElapsed = row.pending_boundary_elapsed_ms ?? row.elapsed_total_ms;
+        // The frozen boundary already includes verified progress up to the
+        // stop sample; retry delay after the freeze is never charged.
         let pendingShared =
           row.pending_boundary_shared_ms ?? row.elapsed_checkpoint_ms ?? pendingElapsed;
-        if (
-          adopted &&
-          row.pending_anchor_mono_ms !== null &&
-          row.pending_anchor_mono_ms !== undefined
-        ) {
-          const mono = advanceSharedElapsedClock(app, deps);
-          pendingElapsed = pendingElapsed + Math.max(0, mono - row.pending_anchor_mono_ms);
+        if (adopted && row.pending_boundary_shared_ms === null) {
           const seg = app
             .statement<{ start_elapsed_ms: number; base_elapsed_total_ms: number | null }>(
               'SELECT start_elapsed_ms, base_elapsed_total_ms FROM capacity_segments WHERE invocation_id = ? AND end_ms IS NULL ORDER BY id DESC LIMIT 1',
@@ -1459,22 +1483,17 @@ export function closeCapacityInterval(
               seg.start_elapsed_ms + Math.max(0, pendingElapsed - (seg.base_elapsed_total_ms ?? 0));
           }
         }
+        const boundaryMs = row.pending_boundary_ms ?? row.checkpoint_at_ms;
         app
           .statement(
             'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
           )
-          .run(row.pending_boundary_ms, pendingShared, invocationId);
+          .run(boundaryMs, pendingShared, invocationId);
         app
           .statement(
             "UPDATE capacity_intervals SET state = 'closed', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = NULL, pending_boundary_elapsed_ms = NULL, pending_boundary_shared_ms = NULL, pending_kind = NULL, pending_anchor_mono_ms = NULL WHERE invocation_id = ?",
           )
-          .run(
-            row.pending_boundary_ms,
-            row.pending_boundary_ms,
-            pendingElapsed,
-            pendingShared,
-            invocationId,
-          );
+          .run(boundaryMs, boundaryMs, pendingElapsed, pendingShared, invocationId);
         return;
       }
       // Restart-ownership uncertain: no clock snapshot. Require termination
@@ -1523,6 +1542,9 @@ export function closeCapacityInterval(
           ? row.started_at_ms + (elapsedTotal(app, invocationId, mono) - row.elapsed_total_ms)
           : floorMs(ms, row.checkpoint_at_ms);
       const frozenElapsed = elapsedTotal(app, invocationId, mono ?? 0);
+      const splitEnd = splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end, true);
+      const frozenShared =
+        splitEnd === false ? openSegmentEndElapsed(app, invocationId, mono ?? 0) : splitEnd;
       app
         .statement(
           "UPDATE capacity_intervals SET state = 'uncertain', ended_at_ms = ?, checkpoint_at_ms = ?, elapsed_total_ms = ?, elapsed_checkpoint_ms = ?, elapsed_anchor_mono_ms = NULL, pending_boundary_ms = ?, pending_boundary_elapsed_ms = ?, pending_boundary_shared_ms = ?, pending_kind = 'gap', pending_anchor_mono_ms = ? WHERE invocation_id = ?",
@@ -1531,10 +1553,10 @@ export function closeCapacityInterval(
           end,
           end,
           frozenElapsed,
-          openSegmentEndElapsed(app, invocationId, mono ?? 0),
+          frozenShared,
           end,
           frozenElapsed,
-          openSegmentEndElapsed(app, invocationId, mono ?? 0),
+          frozenShared,
           row.elapsed_anchor_mono_ms,
           invocationId,
         );
@@ -1550,7 +1572,10 @@ export function closeCapacityInterval(
       row.state === 'active' && row.elapsed_anchor_mono_ms !== null
         ? openSegmentEndElapsed(app, invocationId, mono ?? 0)
         : null;
-    if (row.state === 'active' && !splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end)) {
+    if (
+      row.state === 'active' &&
+      splitOpenSegmentAtBoundary(app, invocationId, mono ?? 0, end) === false
+    ) {
       app
         .statement(
           'UPDATE capacity_segments SET end_ms = ?, end_elapsed_ms = ? WHERE invocation_id = ? AND end_ms IS NULL',
@@ -1627,8 +1652,11 @@ export function reconcileCapacityOnRestart(
         }
       }
     }
-    // Dead-owner termination evidence settles gap snapshots durably even
-    // when every pre-gap handle is gone: no further work can accrue.
+    // Dead-owner evidence only backfills pending coordinates for
+    // termination-kind rows. Gap episodes are never resolved by a dead
+    // PID alone: termination bounds future activity but cannot establish
+    // prior elapsed time, so the budget hold stays until monotonic
+    // evidence or an explicit accounting decision settles the episode.
     const uncertainRows = app
       .statement<{ invocation_id: string; owner_pid: number | null }>(
         "SELECT invocation_id, owner_pid FROM capacity_intervals WHERE state = 'uncertain'",
@@ -1640,12 +1668,7 @@ export function reconcileCapacityOnRestart(
       }
       app
         .statement(
-          'UPDATE capacity_unverified_gap_claims SET resolved_at_ms = ? WHERE invocation_id = ? AND resolved_at_ms IS NULL',
-        )
-        .run(ms, r.invocation_id);
-      app
-        .statement(
-          "UPDATE capacity_intervals SET pending_boundary_ms = COALESCE(pending_boundary_ms, checkpoint_at_ms), pending_boundary_shared_ms = COALESCE(pending_boundary_shared_ms, elapsed_checkpoint_ms, elapsed_total_ms), pending_kind = COALESCE(pending_kind, 'restart') WHERE invocation_id = ?",
+          "UPDATE capacity_intervals SET pending_boundary_ms = COALESCE(pending_boundary_ms, checkpoint_at_ms), pending_boundary_shared_ms = COALESCE(pending_boundary_shared_ms, elapsed_checkpoint_ms, elapsed_total_ms), pending_kind = COALESCE(pending_kind, 'restart') WHERE invocation_id = ? AND pending_kind IS DISTINCT FROM 'gap'",
         )
         .run(r.invocation_id);
     }

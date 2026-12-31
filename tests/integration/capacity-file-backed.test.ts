@@ -10,6 +10,7 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   admitCapacity,
   advanceSharedElapsedClock,
+  clearCapacityPause,
   checkpointCapacityInterval,
   closeCapacityInterval,
   getCapacityStatus,
@@ -19,6 +20,7 @@ import {
   pauseCapacityInterval,
   reconcileCapacityOnRestart,
   resumeCapacityInterval,
+  setCapacityLimit,
 } from '../../src/server/operations/capacity.js';
 
 let dir: string;
@@ -524,7 +526,15 @@ describe('capacity across independent file-backed connections', () => {
       'unresolved unverified gap',
     );
     reconcileCapacityOnRestart(h2, { now: () => new Date(400), isProcessAlive: () => false });
-    closeCapacityInterval(h2, 'hg-a', { now: () => new Date(500) });
+    // Dead-owner evidence alone no longer settles the gap episode: the hold
+    // is retained until an explicit accounting decision is recorded.
+    expect(() => closeCapacityInterval(h2, 'hg-a', { now: () => new Date(450) })).toThrow(
+      'unresolved unverified gap',
+    );
+    closeCapacityInterval(h2, 'hg-a', {
+      now: () => new Date(500),
+      acceptUnverifiedGap: true,
+    });
     expect(
       h2
         .statement<{ state: string }>(
@@ -542,7 +552,7 @@ describe('capacity across independent file-backed connections', () => {
     h2.close();
   });
 
-  it('settlement charges confirmed monotonic progress established before the stop boundary', () => {
+  it('settlement preserves the frozen boundary and excludes retry delay', () => {
     const h1 = openDatabase({ path });
     runMigrations(h1, allMigrations);
     // Seed the clock at 1000ms confirmed elapsed, then prime this handle's
@@ -571,10 +581,203 @@ describe('capacity across independent file-backed connections', () => {
       )
       .get()!;
     expect(closed.state).toBe('closed');
-    expect(closed.elapsed_total_ms).toBeGreaterThan(1_000);
-    expect(closed.elapsed_total_ms).toBeLessThanOrEqual(1_500);
-    expect(closed.elapsed_checkpoint_ms).toBe(closed.elapsed_total_ms);
+    // Frozen boundary only: the 30ms of mono motion after the anchor (970)
+    // and any retry delay are not charged; the stop sample already
+    // included all verified progress (1000).
+    expect(closed.elapsed_total_ms).toBe(1_000);
+    expect(closed.elapsed_checkpoint_ms).toBe(1_000);
     h1.close();
+  });
+
+  it('gap adoption charges exactly the frozen boundary, direct and read-first, then reopens under a limit', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    h1.statement(
+      'UPDATE capacity_elapsed_clock SET elapsed_ms = 1000, perf_ms = ?, wall_ms = 0, unverified_gap_ms = 0 WHERE id = 1',
+    ).run(productionElapsedMs());
+    advanceSharedElapsedClock(h1, {});
+    h1.statement(
+      'UPDATE capacity_elapsed_clock SET perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+    ).run(productionElapsedMs() + 5_000, 10_000);
+    const seed = (id: string, key: string) => {
+      h1.statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, pending_boundary_ms, pending_boundary_elapsed_ms, pending_boundary_shared_ms, pending_kind, pending_anchor_mono_ms, created_at) VALUES (?, 's1', 'admit', ?, 'project:1', 'uncertain', 0, 200, 200, 999, 1000, NULL, 1000, 200, 1000, 1000, 'gap', ?, '2026-12-30T00:00:00.000Z')",
+      ).run(id, key, 970);
+      h1.statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, 0, NULL, 0, 0)',
+      ).run(id);
+      h1.statement(
+        'INSERT INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key, resolved_at_ms) VALUES (?, 1, 10000, 200, ?, ?, NULL)',
+      ).run(id, 'project', 'project:1');
+    };
+    seed('gf-direct', 'k-gf-direct');
+    seed('gf-readfirst', 'k-gf-readfirst');
+    // Direct close: no prior status read; retry delay must not be charged.
+    closeCapacityInterval(h1, 'gf-direct', { now: () => new Date(300) });
+    const direct = h1
+      .statement<{ elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'gf-direct'",
+      )
+      .get()!;
+    expect(direct).toMatchObject({ elapsed_total_ms: 1_000, elapsed_checkpoint_ms: 1_000 });
+    // Read-first: a status read adopts the same evidence first, then close.
+    const h2 = openDatabase({ path });
+    getCapacityStatus(h2, { projectKey: 'project:1' });
+    closeCapacityInterval(h2, 'gf-readfirst', { now: () => new Date(300) });
+    const readFirst = h2
+      .statement<{ elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'gf-readfirst'",
+      )
+      .get()!;
+    expect(readFirst).toMatchObject({ elapsed_total_ms: 1_000, elapsed_checkpoint_ms: 1_000 });
+    // Under a 3500 limit, a fresh admission is allowed once the holds settle.
+    setCapacityLimit(h2, { scopeType: 'project', scopeKey: 'project:1', runtimeMs: 3500 });
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's2', invocationId: 'gf-reopen', idempotencyKey: 'k-gf-reopen' },
+        { now: () => new Date(400), pid: 998 },
+      ).admitted,
+    ).toBe(true);
+    h1.close();
+    h2.close();
+  });
+
+  it('pending freeze splits the migrated segment instead of charging idle time', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    advanceSharedElapsedClock(h1, {});
+    expect(
+      admitCapacity(
+        h1,
+        { ...scope, schedulerId: 's1', invocationId: 'v87-a', idempotencyKey: 'k-v87-a' },
+        { now: () => new Date(0), pid: 999 },
+      ).admitted,
+    ).toBe(true);
+    // Simulate the v87 upgrade: segment opened before the anchor, confirmed
+    // work is [0, 2500] and the monotonic anchor sits at 20400.
+    h1.statement(
+      'UPDATE capacity_intervals SET elapsed_total_ms = 2500, elapsed_anchor_mono_ms = 20400, elapsed_checkpoint_ms = 2500 WHERE invocation_id = ? AND id = (SELECT id FROM capacity_intervals WHERE invocation_id = ?)',
+    ).run('v87-a', 'v87-a');
+    h1.statement(
+      "UPDATE capacity_segments SET start_elapsed_ms = 0, base_elapsed_total_ms = 0 WHERE invocation_id = 'v87-a'",
+    ).run();
+    // Fresh handle holds a gap: freeze must split confirmed [0,2500] from
+    // the continuing segment, not connect 0 directly to the 20400 anchor.
+    const h2 = openDatabase({ path });
+    h2.statement('UPDATE capacity_elapsed_clock SET perf_ms = ? WHERE id = 1').run(
+      productionElapsedMs() - 10_000,
+    );
+    h2.statement(
+      'INSERT INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key, resolved_at_ms) VALUES (?, 1, 10000, 100, ?, ?, NULL)',
+    ).run('v87-a', 'project', 'project:1');
+    pauseCapacityInterval(h2, 'v87-a', { now: () => new Date(100) });
+    const rows = h2
+      .statement<{ start_elapsed_ms: number; end_elapsed_ms: number | null }>(
+        'SELECT start_elapsed_ms, end_elapsed_ms FROM capacity_segments WHERE invocation_id = ? ORDER BY id',
+      )
+      .all('v87-a');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ start_elapsed_ms: 0, end_elapsed_ms: 2_500 });
+    expect(rows[1].start_elapsed_ms).toBe(20_400);
+    expect(rows[1].end_elapsed_ms).toBeNull();
+    const frozen = h2
+      .statement<{ elapsed_total_ms: number; pending_boundary_elapsed_ms: number; state: string }>(
+        "SELECT elapsed_total_ms, pending_boundary_elapsed_ms, state FROM capacity_intervals WHERE invocation_id = 'v87-a'",
+      )
+      .get()!;
+    expect(frozen).toMatchObject({
+      elapsed_total_ms: 2_500,
+      pending_boundary_elapsed_ms: 2_500,
+      state: 'uncertain',
+    });
+    h1.close();
+    h2.close();
+  });
+
+  it('dead-owner restart retains the budget hold until an explicit accounting decision', () => {
+    const h1 = openDatabase({ path });
+    runMigrations(h1, allMigrations);
+    setCapacityLimit(h1, { scopeType: 'project', scopeKey: 'project:1', runtimeMs: 2500 });
+    h1.statement(
+      "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES ('hg-a', 's1', 'admit', 'k-hg-a', 'project:1', 'active', 0, NULL, 1000, 99, 1000, NULL, 1000, '2026-12-30T00:00:00.000Z')",
+    ).run();
+    h1.statement(
+      'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms, start_elapsed_ms, base_elapsed_total_ms) VALUES (?, 0, NULL, 0, 0)',
+    ).run('hg-a');
+    h1.statement(
+      'INSERT INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key, resolved_at_ms) VALUES (?, 1, 10000, 1000, ?, ?, NULL)',
+    ).run('hg-a', 'project', 'project:1');
+    const h2 = openDatabase({ path });
+    // Restart with a dead owner freezes the pending boundary but must not
+    // resolve the episode or release the hold.
+    reconcileCapacityOnRestart(h2, { now: () => new Date(2_000), isProcessAlive: () => false });
+    const pending = h2
+      .statement<{
+        state: string;
+        pending_boundary_elapsed_ms: number;
+        pending_boundary_shared_ms: number;
+        pending_kind: string;
+      }>(
+        "SELECT state, pending_boundary_elapsed_ms, pending_boundary_shared_ms, pending_kind FROM capacity_intervals WHERE invocation_id = 'hg-a'",
+      )
+      .get()!;
+    expect(pending).toMatchObject({
+      state: 'uncertain',
+      pending_boundary_elapsed_ms: 1_000,
+      pending_boundary_shared_ms: 1_000,
+      pending_kind: 'restart',
+    });
+    expect(
+      h2
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM capacity_unverified_gap_claims WHERE invocation_id = 'hg-a' AND resolved_at_ms IS NULL",
+        )
+        .get()!.n,
+    ).toBe(1);
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's2', invocationId: 'hg-b', idempotencyKey: 'k-hg-b' },
+        { now: () => new Date(2_500), pid: 998 },
+      ),
+    ).toMatchObject({ admitted: false, reason: 'uncertain_ownership' });
+    // A fresh unverified episode with no elapsed evidence: closing without
+    // an explicit accounting decision is refused.
+    h2.statement(
+      'UPDATE capacity_elapsed_clock SET perf_ms = ?, unverified_gap_ms = ? WHERE id = 1',
+    ).run(productionElapsedMs() - 10_000, 10_000);
+    h2.statement(
+      'INSERT INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key, resolved_at_ms) VALUES (?, 2, 10000, 3000, ?, ?, NULL)',
+    ).run('hg-a', 'project', 'project:1');
+    expect(() => closeCapacityInterval(h2, 'hg-a', { now: () => new Date(3_000) })).toThrow(
+      'explicit accounting decision',
+    );
+    closeCapacityInterval(h2, 'hg-a', { now: () => new Date(3_500), acceptUnverifiedGap: true });
+    expect(
+      h2
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM capacity_unverified_gap_claims WHERE invocation_id = 'hg-a' AND resolved_at_ms IS NULL",
+        )
+        .get()!.n,
+    ).toBe(0);
+    // Pause clearance: the restart pause clears now that no uncertain
+    // intervals remain, and only then does readmission work.
+    const pauseId = h2
+      .statement<{ id: number }>(
+        "SELECT id FROM capacity_pauses WHERE scope_key = 'project:1' AND reason = 'uncertain_ownership' AND state = 'active'",
+      )
+      .get()!.id;
+    clearCapacityPause(h2, pauseId, { now: () => new Date(3_750) });
+    expect(
+      admitCapacity(
+        h2,
+        { ...scope, schedulerId: 's2', invocationId: 'hg-c', idempotencyKey: 'k-hg-c' },
+        { now: () => new Date(4_000), pid: 998 },
+      ).admitted,
+    ).toBe(true);
+    h1.close();
+    h2.close();
   });
 
   it('first-touch admission samples the clock first and is denied while a gap is held', () => {

@@ -203,6 +203,9 @@ export const capacityPendingKindMigration: Migration = {
     `ALTER TABLE capacity_intervals ADD COLUMN pending_boundary_shared_ms INTEGER`,
     `ALTER TABLE capacity_intervals ADD COLUMN pending_kind TEXT`,
     `ALTER TABLE capacity_intervals ADD COLUMN pending_anchor_mono_ms INTEGER`,
+    `UPDATE capacity_intervals SET pending_boundary_shared_ms = COALESCE(elapsed_checkpoint_ms, pending_boundary_elapsed_ms) WHERE pending_boundary_ms IS NOT NULL AND pending_boundary_shared_ms IS NULL`,
+    `UPDATE capacity_intervals SET pending_kind = 'restart' WHERE pending_boundary_ms IS NOT NULL AND pending_kind IS NULL AND NOT EXISTS (SELECT 1 FROM capacity_unverified_gap_claims c WHERE c.invocation_id = capacity_intervals.invocation_id AND c.resolved_at_ms IS NULL)`,
+    `UPDATE capacity_intervals SET pending_kind = 'gap' WHERE pending_boundary_ms IS NOT NULL AND pending_kind IS NULL`,
     `UPDATE app_meta SET value = '100' WHERE key = 'schema_version'`,
   ],
 };

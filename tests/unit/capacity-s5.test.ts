@@ -679,6 +679,49 @@ describe('M2 S5 capacity', () => {
     });
   });
 
+  it('v99-to-head upgrade classifies pending restart rows and requires termination evidence', () => {
+    // Build a database stopped at v99, then upgrade to head.
+    const v99 = allMigrations.filter((m) => m.version <= 99);
+    const upg = openDatabase({
+      path: join(mkdtempSync(join(tmpdir(), 'capacity-upg-')), 'app.db'),
+    });
+    runMigrations(upg, v99);
+    upg
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, pending_boundary_ms, pending_boundary_elapsed_ms, created_at) VALUES ('upg-rs', 's', 'admit', 'k-upg-rs', 'project:1', 'uncertain', 0, 500, 500, 42, 400, NULL, 700, 500, 400, '2026-12-30T00:00:00.000Z')",
+      )
+      .run();
+    runMigrations(upg, allMigrations);
+    const row = upg
+      .statement<{ pending_kind: string; pending_boundary_shared_ms: number }>(
+        "SELECT pending_kind, pending_boundary_shared_ms FROM capacity_intervals WHERE invocation_id = 'upg-rs'",
+      )
+      .get()!;
+    expect(row).toMatchObject({ pending_kind: 'restart', pending_boundary_shared_ms: 700 });
+    // Owner still alive: close must be refused despite the pending boundary.
+    expect(() =>
+      closeCapacityInterval(upg, 'upg-rs', {
+        now: () => new Date(1_000),
+        isProcessAlive: () => true,
+      }),
+    ).toThrow('ownership is unproven');
+    closeCapacityInterval(upg, 'upg-rs', {
+      now: () => new Date(2_000),
+      isProcessAlive: () => false,
+    });
+    const closed = upg
+      .statement<{ state: string; elapsed_total_ms: number; elapsed_checkpoint_ms: number }>(
+        "SELECT state, elapsed_total_ms, elapsed_checkpoint_ms FROM capacity_intervals WHERE invocation_id = 'upg-rs'",
+      )
+      .get()!;
+    expect(closed).toMatchObject({
+      state: 'closed',
+      elapsed_total_ms: 400,
+      elapsed_checkpoint_ms: 700,
+    });
+    upg.close();
+  });
+
   it('adoption with no open segment keeps the frozen shared endpoint', () => {
     app
       .statement(
@@ -708,7 +751,7 @@ describe('M2 S5 capacity', () => {
       )
       .get()!;
     expect(closed.state).toBe('closed');
-    expect(closed.elapsed_total_ms).toBeGreaterThan(1_000);
+    expect(closed.elapsed_total_ms).toBe(1_000);
     expect(closed.elapsed_checkpoint_ms).toBe(1_000);
   });
 
