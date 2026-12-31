@@ -1,5 +1,7 @@
 # M1-5 coverage + typecheck evidence
 
+**Done.** The coverage and typecheck fixes merged in PR #33. This evidence supports the [M1 release handoff](m1-6-release-evidence.md).
+
 Task: `m1-5-coverage-typecheck` (dispatch `c571adb87ba04a7dbbc55dcbcbb226da`).
 Branch: `feat/m1-5-team-integration`. Baseline commit (pre-task):
 `8fb9b67e820365d34b944cde901e1f7e801ad424`.

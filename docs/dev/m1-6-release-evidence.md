@@ -3,7 +3,7 @@
 Candidate: branch `feat/m1-5-team-integration`, HEAD
 `5e21c00f4b543945b2bb7ff6055fe47017515ccb` (tested code `d769b3a` — docs-only successor; see CI below), PR
 [#33](https://github.com/bormoley1983/ai-command-center-port/pull/33)
-(state OPEN, base `develop`, not merged — pending operator review/merge).
+merged into `develop` at `1d60f11`. **Handoff done.** [Release checks](overall-development-plan.md#1-close-the-m1-6-gaps) remain open.
 
 ## Candidate, lockfile, tools, providers
 
@@ -211,7 +211,7 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
 - Unresolved operations: startup reconciliation (`f6-4`) probes
   `intent`/`started`/`recovery_required` operations once, reconciles
   reservations/workspaces, and pauses the affected capability if
-  ownership cannot be established (`docs/dev/f6-4-startup-reconciliation.md`).
+  ownership cannot be established ([F6-4 startup reconciliation](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-4-startup-reconciliation.md)).
 
 - Invocation (entry points in `src/server/db/database.ts`): stop all
   writers first, then `backupDatabase(app, backupPath)` (VACUUM INTO)

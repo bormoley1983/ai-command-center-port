@@ -7,7 +7,7 @@
 
 ## 1. Context
 
-The F6-0 baseline (`docs/dev/f6-0-baseline-fault-model.md` §4.1) requires, per
+The [F6-0 baseline](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-0-baseline-fault-model.md) (§4.1) requires, per
 guarded application: one `operations` row plus an F6 intent extension carrying
 at minimum the authorized decision id, the accepted proposal digest (exact,
 including canonical `analysisResult`), the reservation id, the three-way

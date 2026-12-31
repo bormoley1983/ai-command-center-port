@@ -1,5 +1,7 @@
 # F6 human-gap guide (operator runbook)
 
+**PR #25 merged.** Gaps A through C describe the earlier review and merge process. Use [Gap D](#gap-d--m0-03-and-m0-11-windows-manual-demonstrations-f6-6-acceptance) for outstanding Windows demonstrations.
+
 Detailed, step-by-step guide to the **human / operator gaps** that remain on the
 F6 (Integration & recovery) epic, so the operator can follow it directly. The
 developer (Pi) pane owns implementation, tests and direct Codex communication;
@@ -14,7 +16,7 @@ ledger refresh `e04b490` — so the branch HEAD is
 all unpushed until the F6-3 verdict). The re-review is obtained at the **branch
 HEAD when it is sent** — re-read it with `git rev-parse HEAD` at send time and
 use that exact SHA. Companion records:
-[F6-3 task record](f6-3-conflict-resolution-proposals.md) and the
+[F6-3 task record](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-3-conflict-resolution-proposals.md) and the
 [status ledger](status.md).
 
 ---
@@ -313,4 +315,4 @@ loop, dispatched by the driver.
 | Orphan (Gap A)             | `…\runs\f6\state\0004\attempt-3\started.json` (`5d08c7d9…`)                                 |
 | Developer / reviewer panes | t33 / t20                                                                                   |
 | Flow entry point           | `D:\DEV\_Tools_\herdr-flow\flow.ps1`                                                        |
-| Ledger                     | [docs/dev/status.md](status.md) · [F6-3 task record](f6-3-conflict-resolution-proposals.md) |
+| Ledger                     | [docs/dev/status.md](status.md) · [F6-3 task record](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-3-conflict-resolution-proposals.md) |
