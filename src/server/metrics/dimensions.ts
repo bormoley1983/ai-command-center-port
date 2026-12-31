@@ -41,7 +41,13 @@ export interface LocalParts {
 }
 
 const offsetFormatters = new Map<string, Intl.DateTimeFormat>();
+const offsetCache = new Map<string, string>();
 function offsetLabel(ms: number, timeZone: string): string {
+  const cacheKey = `${timeZone}|${ms}`;
+  const cached = offsetCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
   // Offset of the zone at instant `ms`: format in zone, re-parse as UTC,
   // difference is the offset.
   let fmt = offsetFormatters.get(timeZone);
@@ -72,18 +78,25 @@ function offsetLabel(ms: number, timeZone: string): string {
   const diffMin = Math.round((asUtc - ms) / 60000);
   const sign = diffMin < 0 ? '-' : '+';
   const abs = Math.abs(diffMin);
-  return `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+  const label = `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+  offsetCache.set(cacheKey, label);
+  return label;
 }
 
+const localPartsFormatters = new Map<string, Intl.DateTimeFormat>();
 export function localParts(ms: number, timeZone: string): LocalParts {
-  const fmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-  });
+  let fmt = localPartsFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    });
+    localPartsFormatters.set(timeZone, fmt);
+  }
   const parts = Object.fromEntries(
     fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]),
   ) as Record<string, string>;
@@ -293,14 +306,103 @@ function isHourBoundary(ms: number, timeZone: string): boolean {
   return offsetLabel(ms, timeZone) !== offsetLabel(ms - 60000, timeZone);
 }
 
-/** Next local hour boundary at or after `ms` (5-minute scan; zone
- * offsets are multiples of 15 minutes). */
-function nextLocalHourBoundary(ms: number, timeZone: string): number {
-  let candidate = Math.ceil(ms / 60000) * 60000; // whole minutes, or second checks misfire
-  while (!isHourBoundary(candidate, timeZone)) {
-    candidate += 60000;
+const wallPartsFormatters = new Map<string, Intl.DateTimeFormat>();
+function wallParts(ms: number, timeZone: string): Record<string, string> {
+  const cacheKey = `${timeZone}|${ms}`;
+  const cached = wallPartsCache.get(cacheKey);
+  if (cached) {
+    return cached;
   }
-  return candidate;
+  let fmt = wallPartsFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    wallPartsFormatters.set(timeZone, fmt);
+  }
+  return Object.fromEntries(fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
+}
+
+const wallPartsCache = new Map<string, Record<string, string>>();
+
+function offsetMinutes(label: string): number {
+  const [h, m] = label.split(':').map(Number) as [number, number];
+  return (label.startsWith('-') ? -1 : 1) * (Math.abs(h) * 60 + m);
+}
+
+function wallToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  timeZone: string,
+): number {
+  const utcWall = Date.UTC(year, month - 1, day, hour);
+  const first = offsetLabel(utcWall, timeZone);
+  const guess = utcWall - offsetMinutes(first) * 60000;
+  // Refine only when the offset at the guess differs (near transitions).
+  return offsetLabel(guess, timeZone) === first
+    ? guess
+    : utcWall - offsetMinutes(offsetLabel(guess, timeZone)) * 60000;
+}
+
+/** Boundary check on the wall clock only (minute/second 00); the
+ * offset-change branch of isHourBoundary is only needed by scans. */
+function isWallHourBoundary(ms: number, timeZone: string): boolean {
+  let fmt = hourBoundaryFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    hourBoundaryFormatters.set(timeZone, fmt);
+  }
+  const parts = Object.fromEntries(
+    fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]),
+  ) as Record<string, string>;
+  return parts.minute === '00' && parts.second === '00';
+}
+
+const nextBoundaryCache = new Map<string, number>();
+function nextLocalHourBoundary(ms: number, timeZone: string): number {
+  const cacheKey = `${timeZone}|${ms}`;
+  const cached = nextBoundaryCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const p = wallParts(ms, timeZone);
+  const nextHour = Number(p.hour) + 1;
+  const candidate = wallToUtcMs(
+    Number(p.year),
+    Number(p.month),
+    Number(p.day) + (nextHour === 24 ? 1 : 0),
+    nextHour === 24 ? 0 : nextHour,
+    timeZone,
+  );
+  // A jump over a full hour means a repeated hour (fall-back) lies in
+  // between; a non-boundary candidate means a transition gap.
+  // Wall-clock candidates always land on minute 00; a non-zero
+  // minute/second (transition gap) or a >1h jump falls back to scan.
+  if (candidate > ms && candidate - ms <= 3600000 && isWallHourBoundary(candidate, timeZone)) {
+    nextBoundaryCache.set(cacheKey, candidate);
+    return candidate;
+  }
+  let scan = Math.floor(ms / 60000) * 60000 + 60000;
+  while (!isHourBoundary(scan, timeZone)) {
+    scan += 60000;
+  }
+  nextBoundaryCache.set(cacheKey, scan);
+  return scan;
 }
 
 export function bucketByHour(tasks: readonly TaskMetrics[], timeZone: string): HourBucket[] {
@@ -313,13 +415,30 @@ export function bucketByHour(tasks: readonly TaskMetrics[], timeZone: string): H
     // Step on LOCAL hour boundaries (not UTC hours), so half-hour
     // zones split correctly; the key includes the offset, so repeated
     // DST hours land in distinct buckets.
-    let hourStart = Math.floor(w.elapsed[0] / 60000) * 60000;
-    while (!isHourBoundary(hourStart, timeZone)) {
-      hourStart -= 60000;
-    } // floor to previous local hour
+    // Floor to the previous local hour via wall-clock arithmetic
+    // (minute scan only when a repeated/gap hour makes it ambiguous).
+    const wp = wallParts(w.elapsed[0], timeZone);
+    let hourStart = wallToUtcMs(
+      Number(wp.year),
+      Number(wp.month),
+      Number(wp.day),
+      Number(wp.hour),
+      timeZone,
+    );
+    if (!(hourStart <= w.elapsed[0] && isWallHourBoundary(hourStart, timeZone))) {
+      hourStart = Math.floor(w.elapsed[0] / 60000) * 60000;
+      while (!isHourBoundary(hourStart, timeZone)) {
+        hourStart -= 60000;
+      }
+    }
     while (hourStart < w.elapsed[1]) {
       const hourEnd = nextLocalHourBoundary(hourStart + 1, timeZone);
-      const parts = localParts(hourStart, timeZone);
+      const wp = wallParts(hourStart, timeZone);
+      const parts: LocalParts = {
+        date: `${wp.year}-${wp.month}-${wp.day}`,
+        hour: Number(wp.hour),
+        offset: offsetLabel(hourStart, timeZone),
+      };
       const key = `${parts.date}T${parts.hour}@${parts.offset}`;
       let bucket = byKey.get(key);
       if (!bucket) {

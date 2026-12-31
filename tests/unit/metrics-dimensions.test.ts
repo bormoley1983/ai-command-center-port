@@ -557,3 +557,21 @@ describe('dimensions — window receipt attribution in breakdowns', () => {
     expect(second.workTime.aggregateWorkerMs).toBe(600000);
   });
 });
+
+describe('dimensions — wall-clock hour stepping across month rollover', () => {
+  it('rolls 23:00 into 00:00 of the next month', () => {
+    const hours = bucketByHour(
+      [
+        task({
+          createdAt: '2026-12-31T23:30:00.000Z',
+          time: { elapsedMs: 3600000, activeMs: 0, partial: false },
+        }),
+      ],
+      'UTC',
+    );
+    expect(hours.map((h) => [h.date, h.hour, h.elapsedMs])).toEqual([
+      ['2026-12-31', 23, 1800000],
+      ['2027-01-01', 0, 1800000],
+    ]);
+  });
+});
