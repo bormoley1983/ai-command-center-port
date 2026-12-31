@@ -501,6 +501,16 @@ describe('ConversationPanel saved replies', () => {
         resolveA = res;
       }) as never,
     );
+    vi.mocked(prefsApi.listSavedReplies).mockResolvedValueOnce([
+      {
+        id: 7,
+        name: 'Hello',
+        buttonLabel: 'Hi',
+        text: 'Hello there',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
     vi.mocked(api.fetchDraft).mockResolvedValueOnce({
       draft: {
         user: 'owner',
@@ -521,9 +531,26 @@ describe('ConversationPanel saved replies', () => {
     });
     await flush();
     expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('saved');
+    expect(container.querySelector('[data-testid="composer-insert-7"]')).not.toBeNull();
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-insert-7"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe(
+      'savedHello there',
+    );
+    expect(container.querySelector('[data-testid="composer-insert-preview"]')).not.toBeNull();
     await act(async () => {
       resolveA([]);
       await flush();
+    });
+    expect(container.querySelector('[data-testid="composer-insert-7"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="composer-insert-preview"]')).not.toBeNull();
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-undo-insert"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('saved');
     expect(container.textContent).toContain('Revision 3');
