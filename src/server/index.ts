@@ -35,6 +35,7 @@ import { integrationRoutes } from './routes/integration.js';
 import { conversationRoutes } from './routes/conversation.js';
 import { attachmentRoutes } from './routes/attachments.js';
 import { preferenceRoutes } from './routes/preferences.js';
+import { lifecycleRoutes } from './routes/lifecycle.js';
 import { cleanupStagedAttachments } from './attachments/store.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
@@ -608,6 +609,10 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       sessionDeps: options.sessionDeps,
     });
     await server.register(preferenceRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    await server.register(lifecycleRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

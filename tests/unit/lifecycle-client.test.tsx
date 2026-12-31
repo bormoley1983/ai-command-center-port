@@ -1,0 +1,604 @@
+/**
+ * D6c client tests: lifecycle-api fetch behaviour and SessionActionsPanel
+ * distinct actions (sign out / close tab / stop task / shutdown drain).
+ * @vitest-environment jsdom
+ */
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import {
+  detachViewer,
+  fetchActiveWork,
+  reconcileDrain,
+  requestDrain,
+  saveLastSafeScreen,
+} from '../../src/client/lifecycle-api.js';
+import { SessionActionsPanel } from '../../src/client/SessionActionsPanel.js';
+vi.mock('../../src/client/Board.js', () => ({ Board: (): null => null }));
+vi.mock('../../src/client/MetricsDashboard.js', () => ({ MetricsDashboard: (): null => null }));
+vi.mock('../../src/client/ProviderSettings.js', () => ({ ProviderSettings: (): null => null }));
+vi.mock('../../src/client/PreferencesPanel.js', () => ({ PreferencesPanel: (): null => null }));
+vi.mock('../../src/client/CoordinatorPanel.js', () => ({ CoordinatorPanel: (): null => null }));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const work = {
+  activeWork: {
+    activeRuns: 1,
+    activeLeases: 0,
+    openReleases: 1,
+    pendingCommandDecisions: 1,
+    openQuestions: 0,
+    activeSessions: 2,
+    drafts: 3,
+  },
+  draining: false,
+  lastSafeScreen: null,
+};
+const drain = {
+  id: 7,
+  requestedBy: 'owner',
+  reason: 'stop',
+  status: 'draining' as const,
+  proofDeadline: '2026-01-01T00:00:30.000Z',
+  activeWork: work.activeWork,
+  recoveryInstructions: 'recover',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  resolvedAt: null,
+};
+
+function stubFetch(): void {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/active-work')) {
+        return new Response(JSON.stringify(work), { status: 200 });
+      }
+      if (
+        url.includes('/drain') &&
+        init?.method === 'POST' &&
+        !url.includes('/reconcile') &&
+        !url.includes('/confirm')
+      ) {
+        return new Response(JSON.stringify({ drain }), { status: 201 });
+      }
+      if (url.includes('/reconcile')) {
+        return new Response(JSON.stringify({ drain: { ...drain, status: 'reconciled' } }), {
+          status: 200,
+        });
+      }
+      if (url.includes('/viewer-detach')) {
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch,
+  );
+}
+
+let root: Root | undefined;
+let container: HTMLDivElement;
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('lifecycle-api', () => {
+  it('fetches active work, requests/reconciles drain, detaches and saves screen', async () => {
+    stubFetch();
+    expect((await fetchActiveWork()).activeWork.activeRuns).toBe(1);
+    expect((await requestDrain('stop')).id).toBe(7);
+    expect((await reconcileDrain(7)).status).toBe('reconciled');
+    await expect(detachViewer()).resolves.toBeUndefined();
+    await expect(saveLastSafeScreen('board')).resolves.toBeUndefined();
+  });
+  it('surfaces non-ok responses as BoardApiError', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: { code: 'forbidden', message: 'no' } }), {
+            status: 403,
+          }),
+      ) as unknown as typeof fetch,
+    );
+    await expect(requestDrain('x')).rejects.toMatchObject({ status: 403 });
+  });
+});
+
+describe('SessionActionsPanel', () => {
+  it('shows distinct actions, active counts and a shutdown dialog with Keep running / Stop and exit', async () => {
+    stubFetch();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+          selectedRun: { id: 3, stateVersion: 2 },
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="sign-out"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="close-tab"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="stop-task"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="shut-down-host"]')).not.toBeNull();
+    expect(
+      container
+        .querySelector('[data-testid="shortcut-create-task"]')
+        ?.getAttribute('aria-keyshortcuts'),
+    ).toBe('Alt+Shift+N');
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="keep-running"]') as HTMLElement).click();
+    });
+    expect(container.querySelector('[data-testid="shutdown-confirm"]')).toBeNull();
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+  it('sign-out, stop-task, stop-and-exit and close-tab flows call the right entry points', async () => {
+    stubFetch();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const signedOut = vi.fn();
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: signedOut,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+          selectedRun: { id: 3, stateVersion: 2 },
+          hasUnsavedInput: true,
+        }),
+      );
+    });
+    const click = async (id: string): Promise<void> => {
+      await act(async () => {
+        (container.querySelector(`[data-testid="${id}"]`) as HTMLElement).click();
+      });
+    };
+    await click('stop-task');
+    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
+      /stop requested/,
+    );
+    await click('shut-down-host');
+    await click('stop-and-exit');
+    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
+      /Drain requested/,
+    );
+    await click('sign-out');
+    expect(signedOut).toHaveBeenCalled();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.spyOn(window, 'close').mockImplementation(() => undefined);
+    await click('close-tab');
+    expect(window.close).toHaveBeenCalled();
+    vi.mocked(window.confirm).mockRestore();
+    vi.mocked(window.close).mockRestore();
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('SessionActionsPanel branches', () => {
+  it('shortcut keydown, unload detach, cancelled close and stop failure', async () => {
+    stubFetch();
+    const created = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: created,
+          onAddProject: () => undefined,
+          selectedRun: { id: 1, stateVersion: 1 },
+          hasUnsavedInput: false,
+        }),
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'n', altKey: true, shiftKey: true, bubbles: true }),
+      );
+    });
+    expect(created).toHaveBeenCalled();
+    // stop failure: make cancel fetch fail
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          return new Response(JSON.stringify(work), { status: 200 });
+        }
+        if (url.includes('/cancel')) {
+          return new Response(JSON.stringify({ error: { message: 'stale' } }), { status: 409 });
+        }
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    await act(async () => {
+      (container.querySelector('[data-testid="stop-task"]') as HTMLElement).click();
+    });
+    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
+      /409/,
+    );
+    vi.spyOn(window, 'confirm').mockReturnValue(false);
+    await act(async () => {
+      (container.querySelector('[data-testid="close-tab"]') as HTMLElement).click();
+    });
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+  it('stop-and-exit failure surfaces host-only message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          return new Response(JSON.stringify(work), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: { message: 'forbidden' } }), { status: 403 });
+      }) as unknown as typeof fetch,
+    );
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLElement).click();
+    });
+    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
+      /forbidden/,
+    );
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('SignedInShell last-safe-screen', () => {
+  it('restores a valid saved screen and tolerates a failed fetch', async () => {
+    const { SignedInShell } = await import('../../src/client/SignedInShell.js');
+    const renderShell = async (
+      screen: string | null,
+      fail = false,
+    ): Promise<string | null | undefined> => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url.includes('/active-work')) {
+            if (fail) {
+              throw new Error('down');
+            }
+            return new Response(
+              JSON.stringify({
+                activeWork: work.activeWork,
+                draining: false,
+                lastSafeScreen: screen,
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes('/info')) {
+            return new Response(JSON.stringify({ version: '1' }), { status: 200 });
+          }
+          return new Response('{}', { status: 200 });
+        }) as unknown as typeof fetch,
+      );
+      const c = document.createElement('div');
+      document.body.appendChild(c);
+      const r = createRoot(c);
+      await act(async () => {
+        r.render(createElement(SignedInShell, { username: 'owner', onSignedOut: () => undefined }));
+      });
+      await act(async () => {
+        await new Promise((res) => setTimeout(res, 0));
+      });
+      const pressed = (
+        c.querySelector('[data-testid="view-metrics"]') as HTMLElement | null
+      )?.getAttribute('aria-pressed');
+      act(() => {
+        r.unmount();
+      });
+      c.remove();
+      return pressed;
+    };
+    expect(await renderShell('metrics')).toBe('true');
+    expect(await renderShell('bogus')).toBe('false');
+    expect(await renderShell(null, true)).toBe('false');
+    // exercise view-switch and panel callbacks (Board etc. are mocked)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          return new Response(
+            JSON.stringify({ activeWork: work.activeWork, draining: false, lastSafeScreen: null }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/info')) {
+          return new Response(JSON.stringify({ version: '1' }), { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    const c = document.createElement('div');
+    document.body.appendChild(c);
+    const r = createRoot(c);
+    await act(async () => {
+      r.render(createElement(SignedInShell, { username: 'owner', onSignedOut: () => undefined }));
+    });
+    await act(async () => {
+      (c.querySelector('[data-testid="view-operations"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (c.querySelector('[data-testid="view-preferences"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (c.querySelector('[data-testid="shortcut-create-task"]') as HTMLElement).click();
+    });
+    act(() => {
+      r.unmount();
+    });
+    c.remove();
+  });
+});
+
+describe('SessionActionsPanel remaining branches', () => {
+  it('dirty close persists draft and closes; sign-out failure; uncertain drain', async () => {
+    stubFetch();
+    const persist = vi.fn(async () => undefined);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+          hasUnsavedInput: true,
+          onPersistDraftBeforeNavigation: persist,
+        }),
+      );
+    });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.spyOn(window, 'close').mockImplementation(() => undefined);
+    await act(async () => {
+      (container.querySelector('[data-testid="close-tab"]') as HTMLElement).click();
+    });
+    expect(persist).toHaveBeenCalled();
+    expect(window.close).toHaveBeenCalled();
+    // sign-out failure: DELETE returns 403 via fetch stub override
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          return new Response(JSON.stringify(work), { status: 200 });
+        }
+        if (url.includes('/session')) {
+          return new Response(JSON.stringify({ error: { message: 'CSRF bad' } }), { status: 403 });
+        }
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    await act(async () => {
+      (container.querySelector('[data-testid="sign-out"]') as HTMLElement).click();
+    });
+    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
+      /Sign-out failed/,
+    );
+    vi.mocked(window.confirm).mockRestore();
+    vi.mocked(window.close).mockRestore();
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+  it('uncertain drain message and active-work fetch failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          throw new Error('down');
+        }
+        if (url.includes('/drain')) {
+          return new Response(JSON.stringify({ drain: { ...drain, status: 'uncertain' } }), {
+            status: 201,
+          });
+        }
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLElement).click();
+    });
+    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
+      /Shutdown uncertain/,
+    );
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+  it('requestJson tolerates a non-JSON response body', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('not-json', { status: 200 })) as unknown as typeof fetch,
+    );
+    await expect(fetchActiveWork()).resolves.toEqual(null);
+  });
+  it('detachViewer and saveLastSafeScreen swallow fetch rejections', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('down');
+      }) as unknown as typeof fetch,
+    );
+    await expect(detachViewer()).resolves.toBeUndefined();
+    await expect(saveLastSafeScreen('board')).resolves.toBeUndefined();
+  });
+});
+
+describe('SessionActionsPanel more branches', () => {
+  it('beforeunload detaches, add-project shortcut, clean close, no selected run', async () => {
+    stubFetch();
+    const added = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: added,
+        }),
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'p', altKey: true, shiftKey: true, bubbles: true }),
+      );
+      window.dispatchEvent(new Event('beforeunload'));
+    });
+    expect(added).toHaveBeenCalled();
+    vi.spyOn(window, 'close').mockImplementation(() => undefined);
+    await act(async () => {
+      (container.querySelector('[data-testid="close-tab"]') as HTMLElement).click();
+    });
+    expect(window.close).toHaveBeenCalled();
+    vi.mocked(window.close).mockRestore();
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('SessionActionsPanel sign-out branches', () => {
+  it('DELETE 401 counts as signed out; DELETE 403 shows server message', async () => {
+    for (const status of [401, 403]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url.includes('/active-work')) {
+            return new Response(JSON.stringify(work), { status: 200 });
+          }
+          if (init?.method === 'DELETE') {
+            return new Response(JSON.stringify({ message: 'CSRF bad' }), { status });
+          }
+          return new Response('{}', { status: 200 });
+        }) as unknown as typeof fetch,
+      );
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      const signedOut = vi.fn();
+      await act(async () => {
+        root?.render(
+          createElement(SessionActionsPanel, {
+            username: 'owner',
+            onSignedOut: signedOut,
+            onCreateTask: () => undefined,
+            onAddProject: () => undefined,
+            hasUnsavedInput: true,
+          }),
+        );
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event('beforeunload'));
+      });
+      await act(async () => {
+        (container.querySelector('[data-testid="sign-out"]') as HTMLElement).click();
+      });
+      if (status === 401) {
+        expect(signedOut).toHaveBeenCalled();
+      } else {
+        expect(
+          container.querySelector('[data-testid="session-action-message"]')?.textContent,
+        ).toMatch(/CSRF bad/);
+      }
+      act(() => {
+        root?.unmount();
+      });
+      container.remove();
+    }
+  });
+});
+
+import { errMessage } from '../../src/client/SessionActionsPanel.js';
+describe('errMessage helper', () => {
+  it('uses Error.message and falls back for non-Errors', () => {
+    expect(errMessage(new Error('boom'), 'fallback')).toBe('boom');
+    expect(errMessage('string', 'fallback')).toBe('fallback');
+    expect(errMessage(undefined, 'fallback')).toBe('fallback');
+  });
+  it('add-project button click fires the callback', async () => {
+    stubFetch();
+    const added = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: added,
+        }),
+      );
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="shortcut-add-project"]') as HTMLElement).click();
+    });
+    expect(added).toHaveBeenCalled();
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+});

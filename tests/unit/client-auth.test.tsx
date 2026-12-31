@@ -497,7 +497,7 @@ describe('logout flow', () => {
     });
     renderApp();
     await flush();
-    clickTestId('logout-button');
+    clickTestId('sign-out');
     await flush();
     expect(calls.some((call) => call.method === 'DELETE')).toBe(true);
     expect(container.querySelector('[data-testid="login-form"]')).not.toBeNull();
@@ -510,7 +510,7 @@ describe('logout flow', () => {
     });
     renderApp();
     await flush();
-    clickTestId('logout-button');
+    clickTestId('sign-out');
     await flush();
     expect(container.querySelector('[data-testid="login-form"]')).not.toBeNull();
   });
@@ -522,12 +522,12 @@ describe('logout flow', () => {
     });
     renderApp();
     await flush();
-    clickTestId('logout-button');
+    clickTestId('sign-out');
     await flush();
     expect(container.querySelector('[data-testid="shell-header"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="logout-error"]')?.textContent).toContain(
-      'CSRF token missing or invalid.',
-    );
+    expect(
+      container.querySelector('[data-testid="session-action-message"]')?.textContent,
+    ).toContain('CSRF token missing or invalid.');
   });
 
   it('rejected request (network down) keeps the shell, shows the error and re-enables sign-out', async () => {
@@ -540,15 +540,15 @@ describe('logout flow', () => {
     });
     renderApp();
     await flush();
-    clickTestId('logout-button');
+    clickTestId('sign-out');
     await flush();
 
     expect(container.querySelector('[data-testid="shell-header"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="logout-error"]')?.textContent).toContain(
-      'Cannot reach the server',
-    );
+    expect(
+      container.querySelector('[data-testid="session-action-message"]')?.textContent,
+    ).toContain('Cannot reach the server');
     const logoutButton = container.querySelector(
-      '[data-testid="logout-button"]',
+      '[data-testid="sign-out"]',
     ) as HTMLButtonElement | null;
     expect(logoutButton?.disabled).toBe(false);
   });
@@ -560,15 +560,15 @@ describe('logout flow', () => {
     vi.mocked(logout).mockRejectedValueOnce(new Error('unexpected'));
     renderApp();
     await flush();
-    clickTestId('logout-button');
+    clickTestId('sign-out');
     await flush();
 
     expect(container.querySelector('[data-testid="shell-header"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="logout-error"]')?.textContent).toContain(
-      'Sign-out failed',
-    );
+    expect(
+      container.querySelector('[data-testid="session-action-message"]')?.textContent,
+    ).toContain('Sign-out failed');
     const logoutButton = container.querySelector(
-      '[data-testid="logout-button"]',
+      '[data-testid="sign-out"]',
     ) as HTMLButtonElement | null;
     expect(logoutButton?.disabled).toBe(false);
   });

@@ -17,7 +17,8 @@ import { ProviderSettings } from './ProviderSettings.js';
 import { PreferencesPanel } from './PreferencesPanel.js';
 import { MetricsDashboard } from './MetricsDashboard.js';
 import { CoordinatorPanel } from './CoordinatorPanel.js';
-import { logout } from './auth.js';
+import { SessionActionsPanel } from './SessionActionsPanel.js';
+import { fetchActiveWork, saveLastSafeScreen } from './lifecycle-api.js';
 
 type ApiStatus =
   | { state: 'connecting' }
@@ -38,8 +39,6 @@ interface SignedInShellProps {
 
 export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JSX.Element {
   const [status, setStatus] = useState<ApiStatus>({ state: 'connecting' });
-  const [signingOut, setSigningOut] = useState(false);
-  const [logoutError, setLogoutError] = useState<string | null>(null);
   // F5-4 slice 8: the shell hosts the board AND the metrics dashboard.
   // A History deep link (runId in the URL) boots straight to Metrics so
   // the dashboard can restore the applied filters instead of landing on
@@ -53,6 +52,22 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         ? 'metrics'
         : 'board',
   );
+  // D6c: reopen at the last safe screen; persist the current view.
+  useEffect(() => {
+    void fetchActiveWork()
+      .then((r) => {
+        if (
+          r.lastSafeScreen &&
+          ['board', 'metrics', 'provider', 'operations', 'preferences'].includes(r.lastSafeScreen)
+        ) {
+          setView(r.lastSafeScreen as typeof view);
+        }
+      })
+      .catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    void saveLastSafeScreen(view);
+  }, [view]);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,26 +106,6 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
       }
     };
   }, []);
-
-  const handleLogout = async (): Promise<void> => {
-    setSigningOut(true);
-    setLogoutError(null);
-    try {
-      const result = await logout();
-      if (result.ok) {
-        onSignedOut();
-      } else {
-        setLogoutError(result.message ?? 'Sign-out failed');
-      }
-    } catch {
-      // Last-resort guard: logout() already converts fetch rejections
-      // into failed results, but the busy state must never stick even
-      // if something upstream throws (F1 review finding 4).
-      setLogoutError('Sign-out failed. Please try again.');
-    } finally {
-      setSigningOut(false);
-    }
-  };
 
   return (
     <section className="workspace">
@@ -158,23 +153,13 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
             Preferences
           </button>
         </nav>
-        <button
-          type="button"
-          disabled={signingOut}
-          onClick={() => void handleLogout()}
-          data-testid="logout-button"
-        >
-          {signingOut ? 'Signing out…' : 'Sign out'}
-        </button>
-        <span className="visually-hidden" role="status">
-          {signingOut ? 'Signing out…' : ''}
-        </span>
+        <SessionActionsPanel
+          username={username}
+          onSignedOut={onSignedOut}
+          onCreateTask={() => setView('board')}
+          onAddProject={() => setView('board')}
+        />
       </header>
-      {logoutError !== null && (
-        <p role="alert" data-testid="logout-error">
-          {logoutError}
-        </p>
-      )}
       <p
         className="api-status"
         data-state={status.state}
