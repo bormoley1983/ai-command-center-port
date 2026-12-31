@@ -41,8 +41,14 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   // F5-4 slice 8: the shell hosts the board AND the metrics dashboard.
+  // A History deep link (runId in the URL) boots straight to Metrics so
+  // the dashboard can restore the applied filters instead of landing on
+  // the board and dropping the selection.
   const [view, setView] = useState<'board' | 'metrics' | 'provider' | 'operations' | 'preferences'>(
-    'board',
+    () =>
+      typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('runId')
+        ? 'metrics'
+        : 'board',
   );
 
   useEffect(() => {

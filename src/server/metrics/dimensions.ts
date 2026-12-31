@@ -157,40 +157,6 @@ export interface DayBucket {
   endUtc: string;
 }
 
-export function bucketByDay(tasks: readonly TaskMetrics[], timeZone: string): DayBucket[] {
-  const byKey = new Map<string, DayBucket>();
-  for (const task of tasks) {
-    const ms = Date.parse(task.createdAt);
-    if (!Number.isFinite(ms)) {
-      continue;
-    }
-    const parts = localParts(ms, timeZone);
-    const key = `${parts.date}@${parts.offset}`;
-    let bucket = byKey.get(key);
-    if (!bucket) {
-      const start = localMidnightUtcMs(parts.date, timeZone);
-      // Next local day: advance UTC by 24h then resolve its local date.
-      const nextDate = localParts(start + 86400000, timeZone).date;
-      bucket = {
-        date: parts.date,
-        offset: parts.offset,
-        runIds: [],
-        runCount: 0,
-        elapsedMs: 0,
-        activeMs: 0,
-        startUtc: new Date(start).toISOString(),
-        endUtc: new Date(localMidnightUtcMs(nextDate, timeZone)).toISOString(),
-      };
-      byKey.set(key, bucket);
-    }
-    bucket.runIds.push(task.runId);
-    bucket.runCount += 1;
-    bucket.elapsedMs += task.time.elapsedMs;
-    bucket.activeMs += task.time.activeMs;
-  }
-  return [...byKey.values()].sort((a, b) => (a.startUtc < b.startUtc ? -1 : 1));
-}
-
 export interface HourBucket {
   date: string;
   hour: number;
@@ -201,32 +167,134 @@ export interface HourBucket {
   activeMs: number;
 }
 
-export function bucketByHour(tasks: readonly TaskMetrics[], timeZone: string): HourBucket[] {
-  const byKey = new Map<string, HourBucket>();
-  for (const task of tasks) {
-    const ms = Date.parse(task.createdAt);
-    if (!Number.isFinite(ms)) {
-      continue;
-    }
-    const parts = localParts(ms, timeZone);
-    const key = `${parts.date}T${parts.hour}@${parts.offset}`;
+function overlapMs(start: number, end: number, lo: number, hi: number): number {
+  return Math.max(0, Math.min(end, hi) - Math.max(start, lo));
+}
+
+function nextDateStr(date: string): string {
+  const [y, m, d] = date.split('-').map(Number) as [number, number, number];
+  return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+}
+
+interface IntervalWindow {
+  elapsed: [number, number] | null;
+  active: Array<[number, number]>;
+}
+
+/** Canonical intervals for clipping; falls back to creation-anchored
+ * totals when interval evidence is absent (legacy fixtures). */
+function windowsOf(task: TaskMetrics): IntervalWindow {
+  if (task.time.elapsedInterval) {
+    const s = Date.parse(task.time.elapsedInterval.startedAt);
+    const e = Date.parse(task.time.elapsedInterval.endedAt);
+    return {
+      elapsed: Number.isFinite(s) && Number.isFinite(e) && e >= s ? [s, e] : null,
+      active: (task.time.activeIntervals ?? []).flatMap((iv) => {
+        const a = Date.parse(iv.startedAt);
+        const b = Date.parse(iv.endedAt);
+        return Number.isFinite(a) && Number.isFinite(b) && b >= a
+          ? [[a, b] as [number, number]]
+          : [];
+      }),
+    };
+  }
+  const created = Date.parse(task.createdAt);
+  return Number.isFinite(created)
+    ? { elapsed: [created, created + task.time.elapsedMs], active: [] }
+    : { elapsed: null, active: [] };
+}
+
+export function bucketByDay(tasks: readonly TaskMetrics[], timeZone: string): DayBucket[] {
+  const byKey = new Map<string, DayBucket>();
+  const add = (
+    date: string,
+    start: number,
+    end: number,
+    task: TaskMetrics,
+    w: IntervalWindow,
+  ): void => {
+    const key = `${date}@${localParts(start, timeZone).offset}`;
     let bucket = byKey.get(key);
     if (!bucket) {
       bucket = {
-        date: parts.date,
-        hour: parts.hour,
-        offset: parts.offset,
+        date,
+        offset: localParts(start, timeZone).offset,
         runIds: [],
         runCount: 0,
         elapsedMs: 0,
         activeMs: 0,
+        startUtc: new Date(start).toISOString(),
+        endUtc: new Date(end).toISOString(),
       };
       byKey.set(key, bucket);
     }
-    bucket.runIds.push(task.runId);
-    bucket.runCount += 1;
-    bucket.elapsedMs += task.time.elapsedMs;
-    bucket.activeMs += task.time.activeMs;
+    if (w.elapsed) {
+      const clipped = overlapMs(w.elapsed[0], w.elapsed[1], start, end);
+      if (clipped > 0) {
+        if (!bucket.runIds.includes(task.runId)) {
+          bucket.runIds.push(task.runId);
+          bucket.runCount += 1;
+        }
+        bucket.elapsedMs += clipped;
+      }
+    }
+    for (const [a, b] of w.active) {bucket.activeMs += overlapMs(a, b, start, end);}
+  };
+  for (const task of tasks) {
+    const w = windowsOf(task);
+    if (!w.elapsed) {continue;}
+    // Walk local calendar days from the elapsed start's local date while
+    // the day's UTC start is before the elapsed end; resolve each day's
+    // boundaries independently (calendar-day advance, never +24h).
+    let date = localParts(w.elapsed[0], timeZone).date;
+    for (;;) {
+      const start = localMidnightUtcMs(date, timeZone);
+      if (start >= w.elapsed[1]) {break;}
+      const end = localMidnightUtcMs(nextDateStr(date), timeZone);
+      add(date, start, end, task, w);
+      date = nextDateStr(date);
+    }
+  }
+  return [...byKey.values()].sort((a, b) => (a.startUtc < b.startUtc ? -1 : 1));
+}
+
+export function bucketByHour(tasks: readonly TaskMetrics[], timeZone: string): HourBucket[] {
+  const byKey = new Map<string, HourBucket>();
+  for (const task of tasks) {
+    const w = windowsOf(task);
+    if (!w.elapsed) {continue;}
+    // Step UTC hour by hour from the elapsed start (floored to the UTC
+    // hour); the local key includes the offset, so repeated DST hours
+    // land in distinct buckets and intervals are clipped to each hour.
+    let hourStart = Math.floor(w.elapsed[0] / 3600000) * 3600000;
+    while (hourStart < w.elapsed[1]) {
+      const hourEnd = hourStart + 3600000;
+      const parts = localParts(hourStart, timeZone);
+      const key = `${parts.date}T${parts.hour}@${parts.offset}`;
+      let bucket = byKey.get(key);
+      if (!bucket) {
+        bucket = {
+          date: parts.date,
+          hour: parts.hour,
+          offset: parts.offset,
+          runIds: [],
+          runCount: 0,
+          elapsedMs: 0,
+          activeMs: 0,
+        };
+        byKey.set(key, bucket);
+      }
+      const clipped = overlapMs(w.elapsed[0], w.elapsed[1], hourStart, hourEnd);
+      if (clipped > 0) {
+        if (!bucket.runIds.includes(task.runId)) {
+          bucket.runIds.push(task.runId);
+          bucket.runCount += 1;
+        }
+        bucket.elapsedMs += clipped;
+      }
+      for (const [a, b] of w.active) {bucket.activeMs += overlapMs(a, b, hourStart, hourEnd);}
+      hourStart = hourEnd;
+    }
   }
   return [...byKey.values()].sort((a, b) =>
     a.date === b.date
@@ -286,13 +354,10 @@ export function workTime(runs: readonly ProjectedRunInput[], _now: string): Work
 export interface ModelTokens {
   model: string;
   tokens: TokenTotals;
-  /** Present ONLY when at least one distinct invocation recorded cache tokens. */
-  cache: {
-    readTokens: number;
-    writeTokens: number;
-    knownCount: number;
-    unknownCount: number;
-  } | null;
+  /** Present ONLY when at least one distinct invocation recorded cache tokens.
+   * Read/write coverage is preserved separately: a direction with no
+   * evidence has total null (UNKNOWN), never zero-as-fact. */
+  cache: { read: TokenFieldTotals; write: TokenFieldTotals } | null;
 }
 
 export function tokensByModel(runs: readonly ProjectedRunInput[]): ModelTokens[] {
@@ -307,24 +372,15 @@ export function tokensByModel(runs: readonly ProjectedRunInput[]): ModelTokens[]
   }
   return [...byModel.entries()]
     .map(([model, invocations]) => {
-      const cacheKnown = invocations.filter(
+      const hasCacheEvidence = invocations.some(
         (i) => validToken(i.usage.cacheReadTokens) || validToken(i.usage.cacheWriteTokens),
       );
-      const cache =
-        cacheKnown.length === 0
-          ? null
-          : {
-              readTokens: cacheKnown.reduce(
-                (a, i) => a + (validToken(i.usage.cacheReadTokens) ? i.usage.cacheReadTokens : 0),
-                0,
-              ),
-              writeTokens: cacheKnown.reduce(
-                (a, i) => a + (validToken(i.usage.cacheWriteTokens) ? i.usage.cacheWriteTokens : 0),
-                0,
-              ),
-              knownCount: cacheKnown.length,
-              unknownCount: invocations.length - cacheKnown.length,
-            };
+      const cache = hasCacheEvidence
+        ? {
+            read: field(invocations.map((i) => i.usage.cacheReadTokens)),
+            write: field(invocations.map((i) => i.usage.cacheWriteTokens)),
+          }
+        : null;
       return { model, tokens: tokensOf(invocations), cache };
     })
     .sort((a, b) => (a.model < b.model ? -1 : 1));

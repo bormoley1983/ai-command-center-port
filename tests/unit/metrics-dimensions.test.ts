@@ -124,7 +124,7 @@ describe('dimensions', () => {
     expect(days).toHaveLength(1);
     expect(days[0]).toMatchObject({
       date: '2026-03-08',
-      offset: '-04:00',
+      offset: '-05:00', // offset at local midnight (EST)
       runCount: 1,
       elapsedMs: 3600000,
     });
@@ -140,9 +140,12 @@ describe('dimensions', () => {
       ],
       'America/New_York',
     );
-    expect(hours.map((h) => [h.date, h.hour, h.offset])).toEqual([
-      ['2026-11-01', 1, '-04:00'],
-      ['2026-11-01', 1, '-05:00'],
+    // Intervals clipped per UTC hour: both repeated 01:00 hours appear,
+    // plus the 02:00 hour reached by task b (06:30�07:30Z).
+    expect(hours.map((h) => [h.date, h.hour, h.offset, h.elapsedMs])).toEqual([
+      ['2026-11-01', 1, '-04:00', 1800000],
+      ['2026-11-01', 1, '-05:00', 3600000],
+      ['2026-11-01', 2, '-05:00', 1800000],
     ]);
   });
 
@@ -175,7 +178,10 @@ describe('dimensions', () => {
     const byModel = tokensByModel([run()]);
     const a = byModel.find((m) => m.model === 'model-a')!;
     const b = byModel.find((m) => m.model === 'model-b')!;
-    expect(a.cache).toEqual({ readTokens: 30, writeTokens: 5, knownCount: 1, unknownCount: 0 });
+    expect(a.cache).toEqual({
+      read: { total: 30, knownCount: 1, unknownCount: 0 },
+      write: { total: 5, knownCount: 1, unknownCount: 0 },
+    });
     expect(b.cache).toBeNull();
     expect(b.tokens.total).toMatchObject({ total: null, knownCount: 0, unknownCount: 1 });
   });
@@ -241,10 +247,9 @@ describe('dimensions — edge branches', () => {
         ],
       }),
     ];
-    expect(tokensByModel(runs)[0]!.cache).toMatchObject({
-      readTokens: 0,
-      writeTokens: 4,
-      knownCount: 1,
+    expect(tokensByModel(runs)[0]!.cache).toEqual({
+      read: { total: null, knownCount: 0, unknownCount: 1 },
+      write: { total: 4, knownCount: 1, unknownCount: 0 },
     });
     expect(buildDimensions(runs, [], 'UTC', NOW).byAgent[0]!.key).toBe('unknown');
   });
@@ -309,12 +314,127 @@ describe('dimensions — remaining branches', () => {
         ],
       }),
     ];
-    expect(tokensByModel(runs)[0]!.cache).toMatchObject({
-      readTokens: 2,
-      writeTokens: 0,
-      knownCount: 1,
-      unknownCount: 1,
+    expect(tokensByModel(runs)[0]!.cache).toEqual({
+      read: { total: 2, knownCount: 1, unknownCount: 1 },
+      write: { total: null, knownCount: 0, unknownCount: 2 },
     });
     expect(workTime(runs, NOW).unknownDurationCount).toBe(2); // both lack a valid start/end pair
+  });
+});
+
+describe('dimensions � interval clipping (review remediation)', () => {
+  it('splits a run crossing local midnight across both days (25-hour DST day)', () => {
+    const tasks = [
+      task({
+        createdAt: '2026-11-01T03:30:00.000Z',
+        time: { elapsedMs: 3600000, activeMs: 0, partial: false },
+      }),
+    ];
+    const days = bucketByDay(tasks, 'America/New_York');
+    expect(days.map((d) => [d.date, d.elapsedMs])).toEqual([
+      ['2026-10-31', 1800000],
+      ['2026-11-01', 1800000],
+    ]);
+    const fallBack = bucketByDay(
+      [
+        task({
+          createdAt: '2026-11-01T04:00:00.000Z',
+          time: { elapsedMs: 25 * 3600000, activeMs: 0, partial: false },
+        }),
+      ],
+      'America/New_York',
+    );
+    expect(fallBack).toHaveLength(1);
+    expect(fallBack[0]!.endUtc).toBe('2026-11-02T05:00:00.000Z'); // 25 hours, not 24
+    expect(fallBack[0]!.elapsedMs).toBe(25 * 3600000);
+  });
+  it('clips active intervals independently of elapsed', () => {
+    const tasks = [
+      task({
+        createdAt: '2026-03-08T04:30:00.000Z',
+        time: {
+          elapsedMs: 3600000,
+          activeMs: 1800000,
+          partial: false,
+          elapsedInterval: {
+            startedAt: '2026-03-08T04:30:00.000Z',
+            endedAt: '2026-03-08T05:30:00.000Z',
+          },
+          activeIntervals: [
+            { startedAt: '2026-03-08T04:45:00.000Z', endedAt: '2026-03-08T05:15:00.000Z' },
+          ],
+        },
+      }),
+    ];
+    const days = bucketByDay(tasks, 'America/New_York');
+    expect(days.map((d) => [d.date, d.elapsedMs, d.activeMs])).toEqual([
+      ['2026-03-07', 1800000, 900000],
+      ['2026-03-08', 1800000, 900000],
+    ]);
+  });
+});
+
+describe('dimensions — branch coverage', () => {
+  it('hour buckets sort across dates and handle invalid interval evidence', () => {
+    const tasks = [
+      task({
+        runId: 'late',
+        createdAt: '2026-03-09T10:00:00.000Z',
+        time: { elapsedMs: 60000, activeMs: 0, partial: false },
+      }),
+      task({
+        runId: 'early',
+        createdAt: '2026-03-08T10:00:00.000Z',
+        time: { elapsedMs: 60000, activeMs: 0, partial: false },
+      }),
+      task({
+        runId: 'bad',
+        createdAt: '2026-03-08T10:00:00.000Z',
+        time: {
+          elapsedMs: 60000,
+          activeMs: 0,
+          partial: false,
+          elapsedInterval: {
+            startedAt: '2026-03-08T10:00:00.000Z',
+            endedAt: '2026-03-08T09:00:00.000Z',
+          },
+          activeIntervals: [{ startedAt: 'x', endedAt: 'y' }],
+        },
+      }),
+    ];
+    expect(bucketByHour(tasks, 'UTC').map((h) => h.date)).toEqual(['2026-03-08', '2026-03-09']); // same-hour tasks merge into one bucket
+    expect(bucketByDay(tasks, 'UTC').map((d) => d.date)).toEqual(['2026-03-08', '2026-03-09']);
+    expect(
+      tokensByModel([
+        run({
+          invocations: [
+            {
+              invocationId: 'z',
+              model: 'z-model',
+              usage: {
+                status: 'missing',
+                cost: null,
+                currency: null,
+                promptTokens: null,
+                completionTokens: null,
+                totalTokens: null,
+              },
+            } as never,
+            {
+              invocationId: 'a',
+              model: 'a-model',
+              usage: {
+                status: 'missing',
+                cost: null,
+                currency: null,
+                promptTokens: null,
+                completionTokens: null,
+                totalTokens: null,
+              },
+            } as never,
+          ],
+        }),
+      ]).map((m) => m.model),
+    ).toEqual(['a-model', 'z-model']);
   });
 });

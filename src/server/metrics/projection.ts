@@ -175,7 +175,12 @@ export interface TaskMetrics {
   projectId: string;
   /** D6b: run creation instant (UTC ISO) for day/hour bucketing. */
   createdAt: string;
-  time: RunTimeMetrics;
+  time: RunTimeMetrics & {
+    /** D6b: canonical elapsed interval [creation, terminal/now] for clipping. */
+    elapsedInterval?: { startedAt: string; endedAt: string };
+    /** D6b: canonical ACTIVE intervals (retry waits excluded) for clipping. */
+    activeIntervals?: Array<{ startedAt: string; endedAt: string }>;
+  };
   counts: DeduplicatedEventCounts;
   costs: CostAggregation;
   tokens: TokenTotals;
@@ -539,6 +544,7 @@ function projectTask(run: ProjectedRunInput, now: string): TaskMetrics {
     now,
   );
   const distinctInvocations = deduplicateInvocations(run.invocations);
+  const splitIntervals = excludeRetryWaits(bounded, run.retryWaits ?? [], nowMs);
   return {
     runId: run.runId,
     projectId: run.projectId,
@@ -547,6 +553,17 @@ function projectTask(run: ProjectedRunInput, now: string): TaskMetrics {
       elapsedMs: lifecycleMetrics.elapsedMs,
       activeMs: splitMetrics.activeMs,
       partial: lifecycleMetrics.partial || splitMetrics.partial,
+      elapsedInterval: {
+        startedAt: run.createdAt,
+        endedAt: new Date(Date.parse(run.createdAt) + lifecycleMetrics.elapsedMs).toISOString(),
+      },
+      activeIntervals: splitIntervals
+        .filter((interval) => interval.activity === 'active')
+        .map((interval) => ({
+          startedAt: interval.startedAt,
+          endedAt: interval.endedAt ?? now,
+        }))
+        .sort((a, b) => (a.startedAt < b.startedAt ? -1 : 1)),
     },
     counts: countDeduplicatedEvents(run.events),
     costs: aggregateCosts(distinctInvocations.map((invocation) => invocation.usage)),

@@ -750,7 +750,9 @@ export function MetricsDashboard(): JSX.Element {
           topBy={topBy}
           onTopByChange={setTopBy}
           onDrillDay={(day: DayBucket) => {
-            const next = { ...filters, from: day.startUtc, to: day.endUtc };
+            // Drill from APPLIED filters so pending edits cannot change
+            // the dataset behind the displayed day bounds.
+            const next = { ...applied, from: day.startUtc, to: day.endUtc };
             setFilters(next);
             applyQuery(next);
           }}
