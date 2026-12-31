@@ -89,6 +89,7 @@ interface UsageRow {
   total_tokens: number | null;
   cost: number | null;
   currency: string | null;
+  recorded_at?: string;
 }
 
 /**
@@ -103,6 +104,7 @@ function usageFromRow(row: UsageRow | undefined): ProjectedUsage {
   if (row === undefined || row.status === 'missing') {
     return MISSING_USAGE;
   }
+  const receipt = row.recorded_at ? { recordedAt: row.recorded_at } : {};
   if (row.status === 'invalid') {
     return {
       status: 'invalid-cost',
@@ -111,6 +113,7 @@ function usageFromRow(row: UsageRow | undefined): ProjectedUsage {
       promptTokens: null,
       completionTokens: null,
       totalTokens: null,
+      ...receipt,
     };
   }
   return {
@@ -120,6 +123,7 @@ function usageFromRow(row: UsageRow | undefined): ProjectedUsage {
     promptTokens: row.prompt_tokens,
     completionTokens: row.completion_tokens,
     totalTokens: row.total_tokens,
+    ...receipt,
   };
 }
 
@@ -259,7 +263,7 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
     (
       app
         .prepare(
-          `SELECT invocation_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency
+          `SELECT invocation_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency, recorded_at
              FROM invocation_usage`,
         )
         .all() as unknown as UsageRow[]
@@ -286,7 +290,7 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
     .prepare(
       `SELECT h.id, h.run_id, h.route_model, h.role, h.service_instance,
               h.dispatched_at, h.terminal_at, u.status AS usage_status,
-              u.prompt_tokens, u.completion_tokens, u.total_tokens, u.cost, u.currency
+              u.prompt_tokens, u.completion_tokens, u.total_tokens, u.cost, u.currency, u.recorded_at
          FROM worker_handoffs h
          LEFT JOIN worker_handoff_usage u ON u.handoff_id = h.id
          ORDER BY h.rowid`,
@@ -305,6 +309,7 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
     total_tokens: number | null;
     cost: number | null;
     currency: string | null;
+    recorded_at: string | null;
   }>;
   for (const row of handoffs) {
     const run = byRun.get(String(row.run_id));
@@ -320,6 +325,7 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
             promptTokens: row.prompt_tokens,
             completionTokens: row.completion_tokens,
             totalTokens: row.total_tokens,
+            ...(row.recorded_at ? { recordedAt: row.recorded_at } : {}),
           }
         : row.usage_status === 'invalid'
           ? {
@@ -329,6 +335,7 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
               promptTokens: null,
               completionTokens: null,
               totalTokens: null,
+              ...(row.recorded_at ? { recordedAt: row.recorded_at } : {}),
             }
           : MISSING_USAGE;
     run.invocations.push({

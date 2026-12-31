@@ -40,19 +40,24 @@ export interface LocalParts {
   offset: string;
 }
 
+const offsetFormatters = new Map<string, Intl.DateTimeFormat>();
 function offsetLabel(ms: number, timeZone: string): string {
   // Offset of the zone at instant `ms`: format in zone, re-parse as UTC,
   // difference is the offset.
-  const fmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
+  let fmt = offsetFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    offsetFormatters.set(timeZone, fmt);
+  }
   const parts = Object.fromEntries(
     fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]),
   ) as Record<string, string>;
@@ -280,7 +285,12 @@ function isHourBoundary(ms: number, timeZone: string): boolean {
   const parts = Object.fromEntries(
     fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]),
   ) as Record<string, string>;
-  return parts.minute === '00' && parts.second === '00';
+  if (parts.minute === '00' && parts.second === '00') {
+    return true;
+  }
+  // Offset transitions (e.g. Lord Howe 01:59 +11:00 -> 01:30 +10:30)
+  // split buckets even though the wall minute is not 00.
+  return offsetLabel(ms, timeZone) !== offsetLabel(ms - 60000, timeZone);
 }
 
 /** Next local hour boundary at or after `ms` (5-minute scan; zone
@@ -340,7 +350,7 @@ export function bucketByHour(tasks: readonly TaskMetrics[], timeZone: string): H
   }
   return [...byKey.values()].sort((a, b) =>
     a.date === b.date
-      ? a.hour - b.hour || (a.offset < b.offset ? -1 : 1)
+      ? a.hour - b.hour // insertion order keeps fall-back offsets chronological
       : a.date < b.date
         ? -1
         : 1,
@@ -368,7 +378,13 @@ export interface WorkTimeSummary {
   unknownDurationCount: number;
 }
 
-export function workTime(runs: readonly ProjectedRunInput[], _now: string): WorkTimeSummary {
+export function workTime(
+  runs: readonly ProjectedRunInput[],
+  _now: string,
+  window?: { from?: string; to?: string },
+): WorkTimeSummary {
+  const lo = window?.from !== undefined ? Date.parse(window.from) : -Infinity;
+  const hi = window?.to !== undefined ? Date.parse(window.to) : Infinity;
   let aggregateWorkerMs = 0;
   let invocationCount = 0;
   let unknownDurationCount = 0;
@@ -378,7 +394,11 @@ export function workTime(runs: readonly ProjectedRunInput[], _now: string): Work
       const start = inv.startedAt ? Date.parse(inv.startedAt) : NaN;
       const end = inv.endedAt ? Date.parse(inv.endedAt) : NaN;
       if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
-        aggregateWorkerMs += end - start;
+        const a = Math.max(start, lo);
+        const b = Math.min(end, hi);
+        if (b > a) {
+          aggregateWorkerMs += b - a;
+        }
       } else {
         unknownDurationCount += 1;
       }
@@ -484,8 +504,9 @@ export function buildDimensions(
   tasks: readonly TaskMetrics[],
   timeZone: string,
   now: string,
+  window?: { from?: string; to?: string },
 ): Dimensions {
-  const wt = workTime(runs, now);
+  const wt = workTime(runs, now, window);
   return {
     timeZone,
     days: bucketByDay(tasks, timeZone),

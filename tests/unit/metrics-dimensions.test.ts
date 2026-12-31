@@ -474,3 +474,36 @@ describe('dimensions — local hour boundaries and UTC+14', () => {
     });
   });
 });
+
+describe('dimensions — Lord Howe half-hour DST transitions', () => {
+  it('splits fall-back on the offset change (two hour-1 buckets, 10 min each)', () => {
+    const hours = bucketByHour(
+      [
+        task({
+          createdAt: '2026-04-04T14:50:00.000Z',
+          time: { elapsedMs: 1200000, activeMs: 0, partial: false },
+        }),
+      ],
+      'Australia/Lord_Howe',
+    );
+    expect(hours.map((h) => [h.hour, h.offset, h.elapsedMs])).toEqual([
+      [1, '+11:00', 600000],
+      [1, '+10:30', 600000],
+    ]);
+  });
+  it('splits spring-forward on the offset change', () => {
+    const hours = bucketByHour(
+      [
+        task({
+          createdAt: '2026-10-03T15:20:00.000Z',
+          time: { elapsedMs: 1200000, activeMs: 0, partial: false },
+        }),
+      ],
+      'Australia/Lord_Howe',
+    );
+    expect(hours.map((h) => [h.hour, h.offset, h.elapsedMs])).toEqual([
+      [1, '+10:30', 600000],
+      [2, '+11:00', 600000],
+    ]);
+  });
+});

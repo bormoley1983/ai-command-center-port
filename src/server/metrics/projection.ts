@@ -82,6 +82,13 @@ export interface ProjectedUsage extends CostRecord {
   cacheReadTokens?: number | null;
   /** D6b: additional cache writes when reported. */
   cacheWriteTokens?: number | null;
+  /** D6b: durable receipt instant (usage table recorded_at) for window attribution. */
+  recordedAt?: string;
+}
+
+export interface MetricsWindow {
+  from?: string;
+  to?: string;
 }
 
 /** One projected invocation (the durable invocation identity + its usage). */
@@ -525,7 +532,13 @@ function assertOwnership(runs: readonly ProjectedRunInput[]): void {
   }
 }
 
-function projectTask(run: ProjectedRunInput, now: string): TaskMetrics {
+function clipRangeMs(start: number, end: number, lo: number, hi: number): [number, number] | null {
+  const a = Math.max(start, lo);
+  const b = Math.min(end, hi);
+  return b > a ? [a, b] : null;
+}
+
+function projectTask(run: ProjectedRunInput, now: string, window?: MetricsWindow): TaskMetrics {
   const nowMs = Date.parse(now);
   const derived = derivePhaseIntervals(run.transitions, run.createdAt);
   const bounded = applyInterruption(derived, run.lastConfirmedActivityAt);
@@ -545,29 +558,67 @@ function projectTask(run: ProjectedRunInput, now: string): TaskMetrics {
   );
   const distinctInvocations = deduplicateInvocations(run.invocations);
   const splitIntervals = excludeRetryWaits(bounded, run.retryWaits ?? [], nowMs);
+  // Window clipping: when a half-open window is requested, elapsed/active
+  // intervals are clipped to it and receipts are attributed once by
+  // recordedAt, so adjacent windows never double-count.
+  const lo = window?.from !== undefined ? Date.parse(window.from) : -Infinity;
+  const hi = window?.to !== undefined ? Date.parse(window.to) : Infinity;
+  const hasWindow = Number.isFinite(lo) || Number.isFinite(hi);
+  const rawElapsedEnd = Date.parse(run.createdAt) + lifecycleMetrics.elapsedMs;
+  const clippedElapsed = hasWindow
+    ? clipRangeMs(Date.parse(run.createdAt), rawElapsedEnd, lo, hi)
+    : [Date.parse(run.createdAt), rawElapsedEnd];
+  const clippedActive = splitIntervals
+    .filter((interval) => interval.activity === 'active')
+    .flatMap((interval) => {
+      const range = hasWindow
+        ? clipRangeMs(Date.parse(interval.startedAt), Date.parse(interval.endedAt ?? now), lo, hi)
+        : [Date.parse(interval.startedAt), Date.parse(interval.endedAt ?? now)];
+      return range
+        ? [
+            {
+              startedAt: new Date(range[0]).toISOString(),
+              endedAt: new Date(range[1]).toISOString(),
+            },
+          ]
+        : [];
+    })
+    .sort((a, b) => (a.startedAt < b.startedAt ? -1 : 1));
+  const windowedInvocations = hasWindow
+    ? distinctInvocations.filter((invocation) => {
+        const recordedAt = invocation.usage.recordedAt;
+        if (recordedAt === undefined) {
+          return true;
+        }
+        const ms = Date.parse(recordedAt);
+        return ms >= lo && ms < hi;
+      })
+    : distinctInvocations;
   return {
     runId: run.runId,
     projectId: run.projectId,
     createdAt: run.createdAt,
     time: {
-      elapsedMs: lifecycleMetrics.elapsedMs,
-      activeMs: splitMetrics.activeMs,
+      elapsedMs: clippedElapsed ? clippedElapsed[1] - clippedElapsed[0] : 0,
+      activeMs: hasWindow
+        ? clippedActive.reduce(
+            (sum, interval) =>
+              sum + (Date.parse(interval.endedAt) - Date.parse(interval.startedAt)),
+            0,
+          )
+        : splitMetrics.activeMs,
       partial: lifecycleMetrics.partial || splitMetrics.partial,
       elapsedInterval: {
-        startedAt: run.createdAt,
-        endedAt: new Date(Date.parse(run.createdAt) + lifecycleMetrics.elapsedMs).toISOString(),
+        startedAt: clippedElapsed ? new Date(clippedElapsed[0]).toISOString() : run.createdAt,
+        endedAt: clippedElapsed
+          ? new Date(clippedElapsed[1]).toISOString()
+          : new Date(rawElapsedEnd).toISOString(),
       },
-      activeIntervals: splitIntervals
-        .filter((interval) => interval.activity === 'active')
-        .map((interval) => ({
-          startedAt: interval.startedAt,
-          endedAt: interval.endedAt ?? now,
-        }))
-        .sort((a, b) => (a.startedAt < b.startedAt ? -1 : 1)),
+      activeIntervals: clippedActive,
     },
     counts: countDeduplicatedEvents(run.events),
-    costs: aggregateCosts(distinctInvocations.map((invocation) => invocation.usage)),
-    tokens: aggregateTokens(run.invocations),
+    costs: aggregateCosts(windowedInvocations.map((invocation) => invocation.usage)),
+    tokens: aggregateTokens(windowedInvocations),
   };
 }
 
@@ -602,10 +653,14 @@ function sumScopes(
  * projectId, and every level re-derived from the input records. Conflicting
  * cross-run replay ownership is rejected (see {@link assertOwnership}).
  */
-export function projectMetrics(runs: readonly ProjectedRunInput[], now: string): MetricsProjection {
+export function projectMetrics(
+  runs: readonly ProjectedRunInput[],
+  now: string,
+  window?: MetricsWindow,
+): MetricsProjection {
   assertOwnership(runs);
   const tasks = runs
-    .map((run) => projectTask(run, now))
+    .map((run) => projectTask(run, now, window))
     .sort((a, b) => (a.runId < b.runId ? -1 : 1));
 
   const projectIds = new Set<string>();

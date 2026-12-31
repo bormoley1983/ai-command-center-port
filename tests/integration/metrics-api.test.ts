@@ -367,6 +367,37 @@ describe('metrics API — filters', () => {
     expect(body.tasks.map((task: { runId: string }) => task.runId).sort()).toEqual(['1', '2']);
   });
 
+  it('adjacent windows clip elapsed and attribute receipts once', async () => {
+    const day1 = (
+      await get(
+        '/api/v1/metrics/projection?from=2026-12-14T06:00:00.000Z&to=2026-12-14T07:00:00.000Z',
+      )
+    ).json();
+    const day2 = (
+      await get(
+        '/api/v1/metrics/projection?from=2026-12-14T07:00:00.000Z&to=2026-12-14T08:00:00.000Z',
+      )
+    ).json();
+    const combined = (
+      await get(
+        '/api/v1/metrics/projection?from=2026-12-14T06:00:00.000Z&to=2026-12-14T08:00:00.000Z',
+      )
+    ).json();
+    // Each run contributes exactly one clipped hour per window.
+    expect(day1.tasks.map((task: { time: { elapsedMs: number } }) => task.time.elapsedMs)).toEqual([
+      3600000, 3600000,
+    ]);
+    expect(day2.tasks.map((task: { time: { elapsedMs: number } }) => task.time.elapsedMs)).toEqual([
+      3600000, 3600000,
+    ]);
+    expect(day1.global.elapsedMs + day2.global.elapsedMs).toBe(combined.global.elapsedMs);
+    // No receipts recorded inside either window -> no double-counted tokens.
+    expect(day1.global.tokens.prompt.total).toBeNull();
+    expect(day2.global.tokens.prompt.total).toBeNull();
+    expect(day1.dimensions.days).toHaveLength(1);
+    expect(day1.dimensions.days[0].elapsedMs).toBe(7200000);
+  });
+
   it('outcome matches terminal-state evidence only', async () => {
     const res = await get('/api/v1/metrics/projection?outcome=accepted');
     expect(res.statusCode).toBe(200);

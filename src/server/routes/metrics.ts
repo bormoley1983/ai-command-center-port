@@ -74,8 +74,10 @@ export async function metricsRoutes(
         : first.tasks.filter((task) => taskOverlapsWindow(task, from, to));
     const selectedIds = new Set(selectedTasks.map((task) => task.runId));
     const selectedInputs = inputs.filter((input) => selectedIds.has(input.runId));
-    // Re-project the selected subset so tasks/projects/global reconcile.
-    const projection = projectMetrics(selectedInputs, nowIso());
+    // Re-project the selected subset WITH the window so elapsed/active
+    // clip and receipts attribute once by recordedAt.
+    const window = from === undefined && to === undefined ? undefined : { from, to };
+    const projection = projectMetrics(selectedInputs, nowIso(), window);
     return {
       ...projection,
       dimensions: buildDimensions(
@@ -83,6 +85,7 @@ export async function metricsRoutes(
         projection.tasks,
         filters.timeZone ?? 'UTC',
         nowIso(),
+        window,
       ),
     };
   });

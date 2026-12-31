@@ -392,6 +392,7 @@ describe('readMetricsInputs — durable usage (version 27)', () => {
           promptTokens: null,
           completionTokens: null,
           totalTokens: null,
+          recordedAt: '2026-12-14T03:00:00.000Z',
         },
       ],
       [
@@ -414,6 +415,7 @@ describe('readMetricsInputs — durable usage (version 27)', () => {
           promptTokens: 100,
           completionTokens: 50,
           totalTokens: 150,
+          recordedAt: '2026-12-14T03:00:00.000Z',
         },
       ],
     ]);
@@ -499,6 +501,7 @@ describe('readMetricsInputs — durable usage (version 27)', () => {
         promptTokens: 7,
         completionTokens: 3,
         totalTokens: 10,
+        recordedAt: '2026-12-14T03:00:00.000Z',
       });
     } finally {
       reopened.close();
