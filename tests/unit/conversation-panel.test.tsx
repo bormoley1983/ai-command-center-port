@@ -517,7 +517,7 @@ describe('ConversationPanel saved replies', () => {
       root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
     });
     await act(async () => {
-      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 3 }));
+      root!.render(createElement(ConversationPanel, { projectId: 1, cardId: 3 }));
     });
     await flush();
     expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('saved');
