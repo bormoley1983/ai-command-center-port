@@ -51,6 +51,7 @@ export function ConversationPanel({
   const [savedReplies, setSavedReplies] = useState<SavedReply[]>([]);
   const [undoStack, setUndoStack] = useState<DraftUndoStack>(() => createUndoStack());
   const [insertPreview, setInsertPreview] = useState<string | null>(null);
+  const [undoValid, setUndoValid] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const undoStackRef = useRef<DraftUndoStack>(undoStack);
   useEffect(() => {
@@ -107,6 +108,8 @@ export function ConversationPanel({
     setEntries([]);
     setStatus('idle');
     setError(null);
+    setUndoValid(false);
+    setInsertPreview(null);
     void (async (): Promise<void> => {
       try {
         const { draft } = await fetchDraft(projectId, cardId, purpose);
@@ -127,7 +130,11 @@ export function ConversationPanel({
       await loadQueued();
       await loadAttachments();
       try {
-        setSavedReplies((await listSavedReplies()) ?? []);
+        const loaded = await listSavedReplies();
+        if (cancelled) {
+          return;
+        }
+        setSavedReplies(loaded ?? []);
         const base = createUndoStack(textRef.current, textRef.current.length);
         setUndoStack(base);
         undoStackRef.current = base;
@@ -148,14 +155,18 @@ export function ConversationPanel({
     const generation = draftGenerationRef.current;
     const timer = setTimeout(() => {
       setStatus('saving');
-      void saveDraft(projectId, cardId, purpose, textRef.current, revisionRef.current)
+      const submittedBody = textRef.current;
+      void saveDraft(projectId, cardId, purpose, submittedBody, revisionRef.current)
         .then(({ draft }) => {
           if (draftGenerationRef.current !== generation) {
             return;
           }
           revisionRef.current = draft.revision;
           setRevision(draft.revision);
-          setStatus('saved');
+          // A stale success must not mark newer edits (insert/undo/manual)
+          // as saved: advance the revision but stay dirty so a new
+          // autosave timer fires for the latest body.
+          setStatus(textRef.current === submittedBody ? 'saved' : 'unsaved');
         })
         .catch((e: unknown) => {
           if (draftGenerationRef.current !== generation) {
@@ -184,12 +195,16 @@ export function ConversationPanel({
     textRef.current = next.text;
     setText(next.text);
     setStatus('unsaved');
+    setUndoValid(true);
     setInsertPreview(
       `Inserted (not sent): "${reply.text}" into project ${String(projectId)}, card ${String(cardId)} (${purpose}). It does not authorize a command or remote destination.`,
     );
     requestAnimationFrame(() => textareaRef.current?.setSelectionRange(next.cursor, next.cursor));
   };
   const undoLastInsertion = (): void => {
+    if (!undoValid || undoStackRef.current.previous.length === 0) {
+      return;
+    }
     const prev = undoInsertion(undoStackRef.current);
     undoStackRef.current = prev;
     setUndoStack(prev);
@@ -253,7 +268,12 @@ export function ConversationPanel({
               {r.buttonLabel ?? r.name}
             </button>
           ))}
-          <button type="button" data-testid="composer-undo-insert" onClick={undoLastInsertion}>
+          <button
+            type="button"
+            data-testid="composer-undo-insert"
+            onClick={undoLastInsertion}
+            disabled={!undoValid || undoStack.previous.length === 0}
+          >
             Undo insertion
           </button>
           {insertPreview && (
@@ -283,6 +303,8 @@ export function ConversationPanel({
           textRef.current = ev.target.value;
           setText(ev.target.value);
           setStatus('unsaved');
+          setUndoValid(false);
+          setInsertPreview(null);
         }}
       />
       <p>Revision {String(revision)}</p>
@@ -311,6 +333,10 @@ export function ConversationPanel({
           )
             .then(async (result) => {
               setConfirmationNeeded(result.requiresConfirmation === true);
+              setUndoValid(false);
+              setInsertPreview(null);
+              setUndoStack(createUndoStack());
+              undoStackRef.current = createUndoStack();
               setAttachments([]);
               // Only clear if the user has not typed a newer draft while
               // the enqueue was pending; newer text owns the composer.

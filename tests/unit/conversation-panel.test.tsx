@@ -332,6 +332,122 @@ describe('ConversationPanel saved replies', () => {
     });
     expect(textarea.value).toBe('saved');
   });
+  it('invalidates undo after manual typing and after queueing', async () => {
+    vi.mocked(prefsApi.listSavedReplies).mockResolvedValue([
+      {
+        id: 5,
+        name: 'Thanks',
+        buttonLabel: 'Thx',
+        text: 'Thanks!',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    const undoBtn = () =>
+      container.querySelector('[data-testid="composer-undo-insert"]') as HTMLButtonElement;
+    expect(undoBtn().disabled).toBe(true);
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-insert-5"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(undoBtn().disabled).toBe(false);
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!;
+    await act(async () => {
+      setter.call(textarea, textarea.value + ' typed');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(undoBtn().disabled).toBe(true);
+    await act(async () => {
+      undoBtn().click();
+    });
+    expect(textarea.value).toContain('typed');
+    // Re-insert, then queue: undo must be cleared by successful queue.
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-insert-5"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(undoBtn().disabled).toBe(false);
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+      await flush();
+    });
+    expect(undoBtn().disabled).toBe(true);
+  });
+  it('keeps newer edits dirty when a stale autosave succeeds', async () => {
+    vi.mocked(prefsApi.listSavedReplies).mockResolvedValue([
+      {
+        id: 5,
+        name: 'Thanks',
+        buttonLabel: 'Thx',
+        text: 'Thanks!',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    let resolveSave!: (v: Awaited<ReturnType<typeof api.saveDraft>>) => void;
+    vi.mocked(api.saveDraft).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveSave = res;
+        }),
+    );
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!;
+    await act(async () => {
+      setter.call(textarea, 'first');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(container.textContent).toContain('Saving');
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-insert-5"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      resolveSave({
+        draft: {
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          purpose: 'follow-up',
+          body: 'first',
+          revision: 4,
+          updatedAt: '2026-01-01T00:00:01.000Z',
+        },
+      });
+      await flush();
+    });
+    expect(textarea.value).toBe('firstThanks!');
+    expect(container.textContent).toContain('Unsaved');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(vi.mocked(api.saveDraft)).toHaveBeenLastCalledWith(1, 2, 'follow-up', 'firstThanks!', 4);
+  });
   it('tolerates saved-reply load failure', async () => {
     vi.mocked(prefsApi.listSavedReplies).mockRejectedValueOnce(new Error('down'));
     await act(async () => {
