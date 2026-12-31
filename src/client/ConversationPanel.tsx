@@ -116,6 +116,7 @@ export function ConversationPanel({
     setInsertPreview(null);
     setUndoStack(createUndoStack());
     undoStackRef.current = createUndoStack();
+    submissionMarkRef.current = 0;
     void (async (): Promise<void> => {
       try {
         const { draft } = await fetchDraft(projectId, cardId, purpose);
@@ -313,6 +314,7 @@ export function ConversationPanel({
           setInsertPreview(null);
           setUndoStack(createUndoStack());
           undoStackRef.current = createUndoStack();
+          submissionMarkRef.current = 0;
         }}
       />
       <p>Revision {String(revision)}</p>

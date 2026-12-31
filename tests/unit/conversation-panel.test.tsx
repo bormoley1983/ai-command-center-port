@@ -728,6 +728,157 @@ describe('ConversationPanel saved replies', () => {
     });
     expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('B draft');
   });
+  it('keeps post-edit insertion undoable after queue success', async () => {
+    vi.mocked(prefsApi.listSavedReplies).mockResolvedValue([
+      {
+        id: 5,
+        name: 'Thanks',
+        buttonLabel: 'Thx',
+        text: 'Thanks!',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    let resolveEnqueue!: (v: Awaited<ReturnType<typeof api.enqueueMessage>>) => void;
+    vi.mocked(api.enqueueMessage).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveEnqueue = res;
+        }),
+    );
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    const undoBtn = (): HTMLButtonElement =>
+      container.querySelector('[data-testid="composer-undo-insert"]') as HTMLButtonElement;
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-insert-5"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const queuedBody = textarea.value;
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+    });
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!;
+    await act(async () => {
+      setter.call(textarea, textarea.value + ' manual');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-insert-5"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      resolveEnqueue({
+        message: {
+          id: 9,
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          seq: 1,
+          body: queuedBody,
+          deliveryKind: 'queued',
+          status: 'queued',
+          clientIntent: 'q',
+          draftPurpose: 'follow-up',
+          draftRevision: 3,
+          historyEntryId: null,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          claimedAt: null,
+          deliveredAt: null,
+        },
+      });
+      await flush();
+    });
+    expect(undoBtn().disabled).toBe(false);
+    await act(async () => {
+      undoBtn().click();
+    });
+    expect(textarea.value).toBe(queuedBody + ' manual');
+    expect(undoBtn().disabled).toBe(true);
+  });
+  it('ignores a stale A autosave resolving after B restores', async () => {
+    vi.mocked(prefsApi.listSavedReplies).mockResolvedValue([]);
+    let resolveASave!: (v: Awaited<ReturnType<typeof api.saveDraft>>) => void;
+    vi.mocked(api.saveDraft).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveASave = res;
+        }),
+    );
+    vi.mocked(api.fetchDraft).mockResolvedValueOnce({
+      draft: {
+        user: 'owner',
+        projectId: 1,
+        cardId: 2,
+        purpose: 'follow-up',
+        body: 'A draft',
+        revision: 3,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!;
+    await act(async () => {
+      setter.call(textarea, 'A edited');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(container.textContent).toContain('Saving');
+    await act(async () => {
+      root!.render(createElement(ConversationPanel, { projectId: 1, cardId: 3 }));
+    });
+    await flush();
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('saved');
+    await act(async () => {
+      resolveASave({
+        draft: {
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          purpose: 'follow-up',
+          body: 'A edited',
+          revision: 99,
+          updatedAt: '2026-01-01T00:00:01.000Z',
+        },
+      });
+      await flush();
+    });
+    expect(container.textContent).toContain('Revision 3');
+    expect(container.textContent).not.toContain('Saving');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(vi.mocked(api.saveDraft)).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      setter.call(textarea, 'saved edit');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(vi.mocked(api.saveDraft)).toHaveBeenLastCalledWith(1, 3, 'follow-up', 'saved edit', 3);
+  });
   it('ignores a replies load that resolves after unmount', async () => {
     let resolveReplies!: (v: unknown) => void;
     vi.mocked(prefsApi.listSavedReplies).mockReturnValueOnce(
