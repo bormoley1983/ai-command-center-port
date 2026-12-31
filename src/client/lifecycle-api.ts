@@ -54,6 +54,7 @@ export async function fetchActiveWork(): Promise<{
   activeWork: ActiveWork;
   draining: boolean;
   lastSafeScreen: string | null;
+  latestDrain: DrainRequest | null;
 }> {
   return (await requestJson('/api/v1/host/active-work', { credentials: 'same-origin' })) as never;
 }

@@ -380,6 +380,460 @@ describe('SignedInShell last-safe-screen', () => {
   });
 });
 
+describe('SessionActionsPanel beforeunload and reconnect recovery', () => {
+  it('dirty exit requests the native warning instead of detaching; clean exit detaches', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () => new Response(JSON.stringify(work), { status: 200 }),
+      ) as unknown as typeof fetch,
+    );
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+          hasUnsavedInput: () => true,
+        }),
+      );
+    });
+    const dirty = new window.Event('beforeunload', { cancelable: true }) as BeforeUnloadEvent;
+    dirty.preventDefault = vi.fn();
+    window.dispatchEvent(dirty);
+    expect(
+      dirty.defaultPrevented || (dirty as unknown as { returnValue: string }).returnValue,
+    ).toBeTruthy();
+    expect(
+      (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.some(([url]) =>
+        String(url).includes('viewer-detach'),
+      ),
+    ).toBe(false);
+    act(() => {
+      root?.unmount();
+    });
+    // Clean exit detaches (fresh root after the unmount).
+    root = createRoot(container);
+    const fetchMock = vi.fn(
+      async (_url?: string): Promise<Response> =>
+        new Response(JSON.stringify(work), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+          hasUnsavedInput: () => false,
+        }),
+      );
+    });
+    window.dispatchEvent(new window.Event('beforeunload', { cancelable: true }));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(fetchMock.mock.calls.some((args) => String(args[0]).includes('viewer-detach'))).toBe(
+      true,
+    );
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+
+  it('surfaces an uncertain latest drain from the active-work fetch on reconnect', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              ...work,
+              latestDrain: {
+                id: 7,
+                requestedBy: 'owner',
+                reason: 'stop',
+                status: 'uncertain',
+                proofDeadline: '2026-01-01T00:00:30.000Z',
+                activeWork: work.activeWork,
+                recoveryInstructions:
+                  'Do not launch a replacement service yet: check the host process.',
+                createdAt: '2026-01-01T00:00:00.000Z',
+                resolvedAt: null,
+              },
+            }),
+            { status: 200 },
+          ),
+      ) as unknown as typeof fetch,
+    );
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(container.querySelector('[data-testid="drain-recovery"]')?.textContent).toMatch(
+      /Shutdown uncertain.*drain 7.*Do not launch a replacement/,
+    );
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('SignedInShell restoration races', () => {
+  it('a delayed saved-screen response does not override user navigation', async () => {
+    const { SignedInShell } = await import('../../src/client/SignedInShell.js');
+    let resolveActiveWork: (value: Response) => void = () => undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.includes('/active-work')) {
+          return new Promise<Response>((resolve) => {
+            resolveActiveWork = resolve;
+          });
+        }
+        return Promise.resolve(new Response(JSON.stringify({ version: '1' }), { status: 200 }));
+      }) as unknown as typeof fetch,
+    );
+    const c = document.createElement('div');
+    document.body.appendChild(c);
+    const r = createRoot(c);
+    await act(async () => {
+      r.render(createElement(SignedInShell, { username: 'owner', onSignedOut: () => undefined }));
+    });
+    await act(async () => {
+      (c.querySelector('[data-testid="view-preferences"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      resolveActiveWork(
+        new Response(
+          JSON.stringify({
+            activeWork: work.activeWork,
+            draining: false,
+            lastSafeScreen: 'metrics',
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+    expect(
+      (c.querySelector('[data-testid="view-preferences"]') as HTMLElement).getAttribute(
+        'aria-pressed',
+      ),
+    ).toBe('true');
+    act(() => {
+      r.unmount();
+    });
+    c.remove();
+  });
+
+  it('a transient active-work failure retries and restores the saved screen', async () => {
+    vi.useFakeTimers();
+    const { SignedInShell } = await import('../../src/client/SignedInShell.js');
+    let calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          calls += 1;
+          if (calls === 1) {
+            throw new Error('transient');
+          }
+          return new Response(
+            JSON.stringify({
+              activeWork: work.activeWork,
+              draining: false,
+              lastSafeScreen: 'operations',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ version: '1' }), { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    const c = document.createElement('div');
+    document.body.appendChild(c);
+    const r = createRoot(c);
+    await act(async () => {
+      r.render(createElement(SignedInShell, { username: 'owner', onSignedOut: () => undefined }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1100);
+    });
+    expect(
+      (c.querySelector('[data-testid="view-operations"]') as HTMLElement).getAttribute(
+        'aria-pressed',
+      ),
+    ).toBe('true');
+    act(() => {
+      r.unmount();
+    });
+    c.remove();
+    vi.useRealTimers();
+  });
+
+  it('a second active-work failure stops retrying and a missing info version falls back', async () => {
+    vi.useFakeTimers();
+    const { SignedInShell } = await import('../../src/client/SignedInShell.js');
+    let activeWorkCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          activeWorkCalls += 1;
+          throw new Error('down');
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    const c = document.createElement('div');
+    document.body.appendChild(c);
+    const r = createRoot(c);
+    await act(async () => {
+      r.render(createElement(SignedInShell, { username: 'owner', onSignedOut: () => undefined }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1100);
+    });
+    const afterRetry = activeWorkCalls;
+    expect(afterRetry).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(activeWorkCalls).toBe(afterRetry);
+    expect(c.querySelector('.api-status')?.textContent).toContain('online');
+    act(() => {
+      r.unmount();
+    });
+    c.remove();
+    vi.useRealTimers();
+  });
+
+  it('unmounting before fetches settle cancels restore and poll handlers', async () => {
+    const { SignedInShell } = await import('../../src/client/SignedInShell.js');
+    let resolveActiveWork: (value: Response) => void = () => undefined;
+    let rejectInfo: (reason: Error) => void = () => undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.includes('/active-work')) {
+          return new Promise<Response>((resolve) => {
+            resolveActiveWork = resolve;
+          });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          rejectInfo = reject;
+        });
+      }) as unknown as typeof fetch,
+    );
+    const c = document.createElement('div');
+    document.body.appendChild(c);
+    const r = createRoot(c);
+    await act(async () => {
+      r.render(createElement(SignedInShell, { username: 'owner', onSignedOut: () => undefined }));
+    });
+    act(() => {
+      r.unmount();
+    });
+    await act(async () => {
+      resolveActiveWork(
+        new Response(
+          JSON.stringify({
+            activeWork: work.activeWork,
+            draining: false,
+            lastSafeScreen: 'metrics',
+          }),
+          { status: 200 },
+        ),
+      );
+      rejectInfo(new Error('gone'));
+    });
+    c.remove();
+  });
+
+  it('a rejected active-work fetch after unmount is ignored', async () => {
+    const { SignedInShell } = await import('../../src/client/SignedInShell.js');
+    let rejectActiveWork: (reason: Error) => void = () => undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.includes('/active-work')) {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectActiveWork = reject;
+          });
+        }
+        return Promise.resolve(new Response(JSON.stringify({ version: '1' }), { status: 200 }));
+      }) as unknown as typeof fetch,
+    );
+    const c = document.createElement('div');
+    document.body.appendChild(c);
+    const r = createRoot(c);
+    await act(async () => {
+      r.render(createElement(SignedInShell, { username: 'owner', onSignedOut: () => undefined }));
+    });
+    act(() => {
+      r.unmount();
+    });
+    await act(async () => {
+      rejectActiveWork(new Error('gone'));
+    });
+    c.remove();
+  });
+
+  it('dirty close with a lifecycle lacking persistDraft falls back to a no-op persist', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () => new Response(JSON.stringify(work), { status: 200 }),
+      ) as unknown as typeof fetch,
+    );
+    const { SignedInShell } = await import('../../src/client/SignedInShell.js');
+    const { registerBoardLifecycle } = await import('../../src/client/d6c-bridge.js');
+    const unregister = registerBoardLifecycle({
+      hasUnsavedInput: (): boolean => true,
+    } as never);
+    const c = document.createElement('div');
+    document.body.appendChild(c);
+    const r = createRoot(c);
+    await act(async () => {
+      r.render(createElement(SignedInShell, { username: 'owner', onSignedOut: () => undefined }));
+    });
+    await act(async () => {
+      (c.querySelector('[data-testid="close-tab"]') as HTMLElement).click();
+    });
+    unregister();
+    act(() => {
+      r.unmount();
+    });
+    c.remove();
+  });
+});
+
+describe('SessionActionsPanel stale preview guard', () => {
+  it('mount success then a rejected dialog refresh keeps Stop and exit disabled', async () => {
+    let activeWorkCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          activeWorkCalls += 1;
+          if (activeWorkCalls > 1) {
+            throw new Error('refresh down');
+          }
+          return new Response(JSON.stringify(work), { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+        ([url]) => typeof url === 'string' && url.includes('/drain'),
+      ),
+    ).toHaveLength(0);
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+
+  it('a stale slow preview response cannot win over the dialog fetch', async () => {
+    let resolveFirst: (value: Response) => void = () => undefined;
+    let activeWorkCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.includes('/active-work')) {
+          activeWorkCalls += 1;
+          if (activeWorkCalls === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveFirst = resolve;
+            });
+          }
+          return Promise.resolve(new Response(JSON.stringify(work), { status: 200 }));
+        }
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }) as unknown as typeof fetch,
+    );
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    // The dialog fetch succeeded; the stale first response arriving
+    // late must not change the preview state.
+    expect(
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+    await act(async () => {
+      resolveFirst(new Response(JSON.stringify({ ...work, activeRuns: 99 }), { status: 200 }));
+    });
+    expect(
+      container.querySelector('[data-testid="active-work-counts"]')?.textContent,
+    ).not.toContain('99 runs');
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+});
+
 describe('SessionActionsPanel remaining branches', () => {
   it('dirty close persists draft and closes; sign-out failure; uncertain drain', async () => {
     stubFetch();
@@ -682,12 +1136,18 @@ describe('SessionActionsPanel preview gating', () => {
     await act(async () => {
       (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
     });
-    await act(async () => {
-      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLElement).click();
-    });
-    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
-      /Refresh the active-work preview/,
+    // The button stays disabled until the current dialog's preview
+    // succeeds, so no drain POST can be submitted on stale counts.
+    expect(
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    const drainPosts = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+      ([url, init]) =>
+        typeof url === 'string' &&
+        url.includes('/drain') &&
+        (init as RequestInit | undefined)?.method === 'POST',
     );
+    expect(drainPosts).toHaveLength(0);
     act(() => {
       root?.unmount();
     });

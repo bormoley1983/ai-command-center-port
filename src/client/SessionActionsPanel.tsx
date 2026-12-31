@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type JSX } from 'react';
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { logout } from './auth.js';
 import { cancelRun } from './runs-api.js';
 import {
@@ -42,16 +42,44 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
   const [activeWork, setActiveWork] = useState<ActiveWork | null>(null);
   const [confirmShutdown, setConfirmShutdown] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [recovery, setRecovery] = useState<string | null>(null);
   // Stop and exit is only available after a fresh, successful preview
   // of affected work (tasks, releases, external operations).
   const [previewOk, setPreviewOk] = useState(false);
+  // Monotonic generation: a slow response from a superseded preview
+  // must never win over the current dialog's fetch.
+  const previewGenRef = useRef(0);
+  const drainPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const refreshActiveWork = useCallback(async (): Promise<void> => {
+  const refreshActiveWork = useCallback(async (forDialog = false): Promise<void> => {
+    const gen = ++previewGenRef.current;
+    if (forDialog) {
+      // Invalidate the previous preview immediately: Stop and exit
+      // stays disabled until this dialog's fetch succeeds.
+      setPreviewOk(false);
+      setActiveWork(null);
+    }
     try {
-      const { activeWork: work } = await fetchActiveWork();
-      setActiveWork(work);
+      const payload = await fetchActiveWork();
+      if (gen !== previewGenRef.current) {
+        return;
+      }
+      setActiveWork(payload.activeWork);
       setPreviewOk(true);
+      const latest = payload.latestDrain;
+      if (latest && latest.status !== 'confirmed') {
+        setRecovery(
+          latest.status === 'uncertain'
+            ? `Shutdown uncertain (drain ${String(latest.id)}): ${latest.recoveryInstructions}`
+            : `A host drain is ${latest.status} (drain ${String(latest.id)}). New claims are stopped; reconcile active work before exit.`,
+        );
+      } else {
+        setRecovery(null);
+      }
     } catch {
+      if (gen !== previewGenRef.current) {
+        return;
+      }
       setActiveWork(null);
       setPreviewOk(false);
     }
@@ -72,16 +100,29 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
     return (): void => window.removeEventListener('keydown', handler);
   }, [props]);
 
-  useEffect(() => {
-    const onUnload = (): void => {
-      // Only a plain detach here; shutdown requires the explicit drain.
-      if (!(props.hasUnsavedInput?.() ?? false)) {
-        void detachViewer();
+  useEffect((): (() => void) => {
+    return (): void => {
+      if (drainPollRef.current !== null) {
+        clearInterval(drainPollRef.current);
       }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onUnload = (event: BeforeUnloadEvent): void => {
+      // Only a plain detach here; shutdown requires the explicit drain.
+      // Dirty input requests the native unsaved-change warning instead
+      // of detaching silently.
+      if (props.hasUnsavedInput?.() ?? false) {
+        event.preventDefault();
+        event.returnValue = '';
+        return;
+      }
+      void detachViewer();
     };
     window.addEventListener('beforeunload', onUnload);
     return (): void => window.removeEventListener('beforeunload', onUnload);
-  }, []);
+  });
 
   const handleCloseTab = async (): Promise<void> => {
     if (props.hasUnsavedInput?.() ?? false) {
@@ -132,15 +173,32 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
     }
     try {
       const drain = await requestDrain('launcher stop');
-      // Poll the persisted drain so proof expiry (uncertain) is surfaced
-      // on this session instead of only on the initial response.
-      const refreshed = await getDrain(drain.id).catch(() => drain);
-      setMessage(
-        refreshed.status === 'uncertain'
-          ? `Shutdown uncertain: ${refreshed.recoveryInstructions}`
-          : 'Drain requested. New claims are stopped; reconcile active work before exit.',
-      );
       setConfirmShutdown(false);
+      setMessage('Drain requested. New claims are stopped; reconcile active work before exit.');
+      // Check immediately, then poll the persisted drain until it
+      // leaves the draining state so proof expiry (uncertain) is
+      // surfaced on this session, not only on the initial response.
+      const pollDrain = (): void => {
+        void getDrain(drain.id)
+          .then((refreshed) => {
+            if (refreshed.status === 'uncertain') {
+              setMessage(`Shutdown uncertain: ${refreshed.recoveryInstructions}`);
+              setRecovery(
+                `Shutdown uncertain (drain ${String(drain.id)}): ${refreshed.recoveryInstructions}`,
+              );
+            }
+            if (refreshed.status !== 'draining' && drainPollRef.current !== null) {
+              clearInterval(drainPollRef.current);
+              drainPollRef.current = null;
+            }
+          })
+          .catch(() => undefined);
+      };
+      pollDrain();
+      if (drainPollRef.current !== null) {
+        clearInterval(drainPollRef.current);
+      }
+      drainPollRef.current = setInterval(pollDrain, 5000);
     } catch (err) {
       setMessage(errMessage(err, 'Shutdown request failed (host-only, local operator required)'));
     }
@@ -175,7 +233,7 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
         <button
           type="button"
           onClick={() => {
-            void refreshActiveWork();
+            void refreshActiveWork(true);
             setConfirmShutdown(true);
           }}
           data-testid="shut-down-host"
@@ -203,12 +261,18 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
           </button>
           <button
             type="button"
+            disabled={!previewOk}
             onClick={() => void handleStopAndExit()}
             data-testid="stop-and-exit"
           >
             Stop and exit
           </button>
         </div>
+      )}
+      {recovery && (
+        <p role="alert" data-testid="drain-recovery">
+          {recovery}
+        </p>
       )}
       {message && (
         <p role="status" data-testid="session-action-message">

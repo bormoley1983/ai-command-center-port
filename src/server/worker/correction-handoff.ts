@@ -87,6 +87,7 @@
  * row is the legacy `missing` verdict (unknown, never zero-as-fact).
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { assertClaimsAllowed } from '../lifecycle/store.js';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
@@ -343,6 +344,9 @@ export function claimWorkerHandoff(
   const now = isoNow(deps.now);
   const id = randomUUID();
   return withWriteTransaction(app, () => {
+    // D6c: a persisted host drain stops new worker correction claims
+    // inside the claim transaction, before any state change.
+    assertClaimsAllowed(app);
     app
       .statement(
         `INSERT INTO worker_handoffs

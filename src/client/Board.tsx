@@ -208,6 +208,9 @@ export function Board(): JSX.Element {
     // Target not mounted yet; keep it for the next render.
   });
   const draftsRef = useRef(new Map<number, { newGoal: string; answers: Record<string, string> }>());
+  // Project each dirty draft belongs to, so persistence never saves a
+  // card's draft under whichever project happens to be selected.
+  const draftProjectsRef = useRef(new Map<number, number>());
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
@@ -620,27 +623,26 @@ export function Board(): JSX.Element {
     const unregister = registerBoardLifecycle({
       hasUnsavedInput: () => [...draftsRef.current.values()].some(draftHasUnsavedText),
       persistDraft: async () => {
-        const last = [...draftsRef.current.entries()].at(-1);
-        if (!last) {
-          return;
-        }
-        const [cardId, draft] = last;
-        const projectId = cardDetail?.card.projectId ?? selectedProjectId;
-        if (projectId === null || projectId === undefined) {
-          return;
-        }
-        try {
-          const { draft: existing } = await fetchDraft(projectId, cardId, 'd6c-board');
-          await saveDraft(
-            projectId,
-            cardId,
-            'd6c-board',
-            JSON.stringify(draft),
-            existing?.revision ?? 0,
-          );
-        } catch {
-          // Best effort only: navigation proceeds; the mounted board
-          // preserves the in-memory draft until sign-out.
+        // Persist every dirty draft under its own project/card, not
+        // just the last one under the currently selected project.
+        for (const [cardId, draft] of draftsRef.current.entries()) {
+          const projectId = draftProjectsRef.current.get(cardId);
+          if (projectId === undefined) {
+            continue;
+          }
+          try {
+            const { draft: existing } = await fetchDraft(projectId, cardId, 'd6c-board');
+            await saveDraft(
+              projectId,
+              cardId,
+              'd6c-board',
+              JSON.stringify(draft),
+              existing?.revision ?? 0,
+            );
+          } catch {
+            // Best effort only: navigation proceeds; the mounted board
+            // preserves the in-memory draft until sign-out.
+          }
         }
       },
       selectedRun: async () => {
@@ -656,7 +658,33 @@ export function Board(): JSX.Element {
       },
     });
     return unregister;
-  }, [cardDetail, focusedRun, selectedProjectId]);
+  }, [focusedRun]);
+  // Restore a previously persisted server draft for a newly opened card
+  // (authorized re-login / reopen path): only when no local draft yet
+  // exists for that card.
+  useEffect(() => {
+    if (cardDetail === null || draftsRef.current.has(cardDetail.card.id)) {
+      return;
+    }
+    const { card } = cardDetail;
+    void fetchDraft(card.projectId, card.id, 'd6c-board')
+      .then(({ draft }) => {
+        if (draft === null || draftsRef.current.has(card.id)) {
+          return;
+        }
+        try {
+          const parsed = JSON.parse(draft.body) as {
+            newGoal: string;
+            answers: Record<string, string>;
+          };
+          draftsRef.current.set(card.id, parsed);
+          draftProjectsRef.current.set(card.id, card.projectId);
+        } catch {
+          // Corrupt saved draft: ignore; local editing starts fresh.
+        }
+      })
+      .catch(() => undefined);
+  }, [cardDetail]);
   // Registration form state.
   const registrationForm = useRef<HTMLElement>(null);
   const [regPath, setRegPath] = useState('');
@@ -1499,6 +1527,7 @@ export function Board(): JSX.Element {
                 initialDraft={draftsRef.current.get(cardDetail.card.id)}
                 onDraftChange={(draft) => {
                   draftsRef.current.set(cardDetail.card.id, draft);
+                  draftProjectsRef.current.set(cardDetail.card.id, cardDetail.card.projectId);
                 }}
                 cardId={cardDetail.card.id}
                 projectId={cardDetail.card.projectId}

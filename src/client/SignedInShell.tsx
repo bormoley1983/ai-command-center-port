@@ -11,7 +11,7 @@
  * - The F2 board (Board.tsx) is the shell's content; it runs its own
  *   cursor-based event polling (K1) inside.
  */
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { Board } from './Board.js';
 import { ProviderSettings } from './ProviderSettings.js';
 import { PreferencesPanel } from './PreferencesPanel.js';
@@ -58,26 +58,41 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   // race and overwrite the saved screen, and a late response cannot
   // override navigation the user already made.
   const [restored, setRestored] = useState(false);
+  // Navigation the user makes before the saved-screen fetch resolves
+  // wins: a delayed response must not yank them back.
+  const userNavigatedRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
-    void fetchActiveWork()
-      .then((r) => {
-        if (cancelled) {
-          return;
-        }
-        if (
-          r.lastSafeScreen &&
-          ['board', 'metrics', 'provider', 'operations', 'preferences'].includes(r.lastSafeScreen)
-        ) {
-          setView(r.lastSafeScreen as typeof view);
-        }
-        setRestored(true);
-      })
-      .catch(() => {
-        if (!cancelled) {
+    let attempts = 0;
+    const load = (): void => {
+      void fetchActiveWork()
+        .then((r) => {
+          if (cancelled) {
+            return;
+          }
+          if (
+            !userNavigatedRef.current &&
+            r.lastSafeScreen &&
+            ['board', 'metrics', 'provider', 'operations', 'preferences'].includes(r.lastSafeScreen)
+          ) {
+            setView(r.lastSafeScreen as typeof view);
+          }
           setRestored(true);
-        }
-      });
+        })
+        .catch(() => {
+          if (cancelled) {
+            return;
+          }
+          attempts += 1;
+          // A transient failure must not mark restored: persisting the
+          // default 'board' would overwrite the saved screen. Retry
+          // once, then stay unrestored (no writes) until next mount.
+          if (attempts < 2) {
+            setTimeout(load, 1000);
+          }
+        });
+    };
+    load();
     return (): void => {
       cancelled = true;
     };
@@ -134,7 +149,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'board'}
-            onClick={() => setView('board')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('board');
+            }}
             data-testid="view-board"
           >
             Board
@@ -142,7 +160,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'provider'}
-            onClick={() => setView('provider')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('provider');
+            }}
             data-testid="view-provider"
           >
             Provider setup
@@ -150,7 +171,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'metrics'}
-            onClick={() => setView('metrics')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('metrics');
+            }}
             data-testid="view-metrics"
           >
             Metrics
@@ -158,7 +182,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'operations'}
-            onClick={() => setView('operations')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('operations');
+            }}
             data-testid="view-operations"
           >
             Coordinator
@@ -166,7 +193,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'preferences'}
-            onClick={() => setView('preferences')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('preferences');
+            }}
             data-testid="view-preferences"
           >
             Preferences

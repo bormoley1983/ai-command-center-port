@@ -62,11 +62,14 @@ export function collectActiveWork(db: AppDatabase): ActiveWork {
   };
 }
 
-/** New claims are blocked while a drain is persisted and unresolved. */
+/** New claims stay blocked through reconciliation until shutdown is
+ *  confirmed: a reconciled drain has proved quiescence once, but new
+ *  work may start between reconcile and confirm, so the gate only
+ *  opens when proof of shutdown is recorded. */
 export function isDraining(db: AppDatabase): boolean {
   const row = db
     .prepare(
-      "SELECT 1 AS x FROM host_drain_requests WHERE status IN ('draining','uncertain') LIMIT 1",
+      "SELECT 1 AS x FROM host_drain_requests WHERE status IN ('draining','uncertain','reconciled') LIMIT 1",
     )
     .get();
   return row !== undefined;
@@ -74,7 +77,9 @@ export function isDraining(db: AppDatabase): boolean {
 
 export function assertClaimsAllowed(db: AppDatabase): void {
   if (isDraining(db)) {
-    const err = new Error('Host drain in progress: new claims are stopped until reconciliation.');
+    const err = new Error(
+      'Host drain in progress: new claims are stopped until shutdown is confirmed.',
+    );
     (err as Error & { statusCode?: number }).statusCode = 409;
     throw err;
   }
@@ -182,6 +187,15 @@ export function confirmShutdown(
       `Cannot confirm shutdown for drain ${String(id)} in status '${drain.status}': reconcile active work first.`,
     );
   }
+  // Re-check ownership atomically with the confirmation (the store is
+  // synchronous, so no new claim can interleave between check and
+  // update): work that started between reconcile and confirm blocks it.
+  const work = collectActiveWork(db);
+  if (work.activeRuns > 0 || work.activeLeases > 0) {
+    throw drainBlockedError(
+      `Cannot confirm shutdown for drain ${String(id)}: ${String(work.activeRuns)} active runs and ${String(work.activeLeases)} live leases remain.`,
+    );
+  }
   db.prepare("UPDATE host_drain_requests SET status='confirmed', resolved_at=? WHERE id=?").run(
     now.toISOString(),
     id,
@@ -193,7 +207,7 @@ export function confirmShutdown(
 export function refreshLatestDrain(db: AppDatabase, now = new Date()): DrainRequest | null {
   const row = db
     .prepare(
-      "SELECT id FROM host_drain_requests WHERE status IN ('draining','uncertain') ORDER BY id DESC LIMIT 1",
+      "SELECT id FROM host_drain_requests WHERE status IN ('draining','uncertain','reconciled') ORDER BY id DESC LIMIT 1",
     )
     .get() as { id?: number } | undefined;
   if (row?.id === undefined) {

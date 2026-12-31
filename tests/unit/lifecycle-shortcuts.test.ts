@@ -76,6 +76,79 @@ describe('D6c lifecycle store', () => {
   });
 });
 
+describe('D6c claim gates in production claim transactions', () => {
+  it('blocks planning and worker correction claims while draining, reconciled, and until confirmed', async () => {
+    const { claimPlanningIntent } = await import('../../src/server/launch/store.js');
+    const { claimWorkerHandoff } = await import('../../src/server/worker/correction-handoff.js');
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    // No drain: planning claim on a missing intent returns null, not a throw.
+    expect(claimPlanningIntent(db, 42, { actor: 'owner', now: () => now })).toBeNull();
+    const drain = createDrainRequest(db, { requestedBy: 'owner', reason: 'test', now });
+    expect(() => claimPlanningIntent(db, 42, { actor: 'owner', now: () => now })).toThrow(/drain/i);
+    expect(() =>
+      claimWorkerHandoff(
+        db,
+        1,
+        {
+          proposalId: 'p',
+          proposalDigest: 'd',
+          planRevisionId: 1,
+          routeAlias: 'local',
+          routeModel: 'local',
+          routeClassification: 'local',
+          operatorConfirmedLocal: true,
+          settingsRevision: 0,
+          expectedStateVersion: 1,
+          expectedPlanRevisionId: 1,
+        },
+        { actor: 'owner', now: () => now },
+      ),
+    ).toThrow(/drain/i);
+    // Reconciled is not enough: the gate stays closed until confirmed.
+    expect(reconcileDrain(db, drain.id)?.status).toBe('reconciled');
+    expect(isDraining(db)).toBe(true);
+    expect(() => claimPlanningIntent(db, 42, { actor: 'owner', now: () => now })).toThrow(/drain/i);
+    expect(confirmShutdown(db, drain.id)?.status).toBe('confirmed');
+    expect(isDraining(db)).toBe(false);
+    expect(claimPlanningIntent(db, 42, { actor: 'owner', now: () => now })).toBeNull();
+    db.close();
+  });
+
+  it('refuses confirm when work starts between reconcile and confirm', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    const drain = createDrainRequest(db, {
+      requestedBy: 'owner',
+      reason: 'test',
+      now: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    expect(reconcileDrain(db, drain.id)?.status).toBe('reconciled');
+    const projectId = Number(
+      db
+        .prepare(
+          "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture','/tmp/fixture',0,'2026-01-01T00:00:00.000Z',1)",
+        )
+        .run().lastInsertRowid,
+    );
+    const cardId = Number(
+      db
+        .prepare(
+          "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 't', '', 'open', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .run(projectId).lastInsertRowid,
+    );
+    db.prepare(
+      "INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at) VALUES (?, ?, 'feature', 'executing', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+    ).run(cardId, projectId);
+    expect(() => confirmShutdown(db, drain.id)).toThrow(/active runs/);
+    db.prepare('DELETE FROM runs').run();
+    expect(confirmShutdown(db, drain.id)?.status).toBe('confirmed');
+    db.close();
+  });
+});
+
 describe('D6c lifecycle store edges', () => {
   it('handles missing drains, reconcile and claim gate when idle', () => {
     const db = openDatabase({ path: ':memory:' });
