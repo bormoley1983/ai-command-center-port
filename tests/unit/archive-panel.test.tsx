@@ -1,0 +1,323 @@
+/** @vitest-environment jsdom */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import {
+  archiveCard,
+  getArchiveSettings,
+  getCard,
+  previewArchive,
+  searchArchive,
+  restoreCard,
+  updateArchiveSettings,
+} from '../../src/client/board-api.js';
+import { ArchivePanel } from '../../src/client/ArchivePanel.js';
+
+vi.mock('../../src/client/board-api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/client/board-api.js')>();
+  return {
+    ...actual,
+    getArchiveSettings: vi.fn(),
+    updateArchiveSettings: vi.fn(),
+    previewArchive: vi.fn(),
+    archiveCard: vi.fn(),
+    searchArchive: vi.fn(),
+    restoreCard: vi.fn(),
+    getCard: vi.fn(),
+  };
+});
+
+const mockedSettings = vi.mocked(getArchiveSettings);
+const mockedUpdate = vi.mocked(updateArchiveSettings);
+const mockedPreview = vi.mocked(previewArchive);
+const mockedArchive = vi.mocked(archiveCard);
+const mockedSearch = vi.mocked(searchArchive);
+const mockedRestore = vi.mocked(restoreCard);
+const mockedGetCard = vi.mocked(getCard);
+
+let root: Root;
+let container: HTMLDivElement;
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  mockedSettings.mockResolvedValue({
+    settings: { projectId: 1, autoArchiveEnabled: false, autoAfterDays: 30, revision: 1 },
+  });
+});
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.resetAllMocks();
+});
+
+function setInput(selector: string, value: string): void {
+  const input = container.querySelector(selector) as HTMLInputElement;
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+  setter.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+async function flush(): Promise<void> {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 10));
+  });
+}
+function clickByText(text: string): void {
+  [...container.querySelectorAll('button')].find((b) => b.textContent === text)!.click();
+}
+const HIT = {
+  cardId: 7,
+  projectId: 1,
+  title: 'Old',
+  details: '',
+  area: 'default',
+  status: 'done',
+  revision: 4,
+  archivedAt: '2026-12-15T00:00:00.000Z',
+  archiveRevision: 4,
+  attemptCount: 1,
+  lastActor: 'owner',
+  matchedIn: 'conversation' as const,
+  snippet: 'zebra-42',
+  turnSeq: 2,
+};
+
+describe('ArchivePanel', () => {
+  it('searches, pages, opens detail and restores with proposed area', async () => {
+    mockedSearch
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'cur-2', total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [], nextCursor: null, total: 2 } });
+    mockedGetCard.mockResolvedValue({
+      card: HIT,
+      attempts: [{ id: 9, cardId: 7, status: 'succeeded' }],
+    } as never);
+    mockedRestore.mockResolvedValue({ restored: {}, duplicate: false });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    setInput('input', 'zebra-42');
+    await act(async () => clickByText('Search archive'));
+    expect(container.textContent).toContain('zebra-42');
+    await act(async () => clickByText('Open'));
+    expect(container.textContent).toContain('Attempt 9');
+    await act(async () => clickByText('Restore'));
+    expect(mockedRestore).toHaveBeenCalledWith(expect.any(String), 7, {
+      expectedRevision: 4,
+      archiveRevision: 4,
+      proposedArea: 'default',
+    });
+  });
+
+  it('manually archives, toggles settings and previews', async () => {
+    mockedArchive.mockResolvedValue({ archived: {}, duplicate: false });
+    mockedUpdate.mockResolvedValue({
+      settings: { projectId: 1, autoArchiveEnabled: true, autoAfterDays: 30, revision: 2 },
+      duplicate: false,
+    });
+    mockedPreview.mockResolvedValue({
+      preview: {
+        projectId: 1,
+        days: 30,
+        items: [
+          { cardId: 1, title: 't', updatedAt: '2026-11-01T00:00:00.000Z', reason: 'done and old' },
+        ],
+      },
+    });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    const inputs = container.querySelectorAll('input');
+    setInput('input', '12');
+    (
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set as (
+        v: string,
+      ) => void
+    ).call(inputs[1], '3');
+    inputs[1].dispatchEvent(new Event('input', { bubbles: true }));
+    await act(async () => clickByText('Archive card'));
+    expect(mockedArchive).toHaveBeenCalledWith(expect.any(String), 12, 3);
+    await act(async () => clickByText('Enable auto-archive'));
+    expect(mockedUpdate).toHaveBeenCalledWith(
+      expect.any(String),
+      1,
+      expect.objectContaining({ autoArchiveEnabled: true }),
+    );
+    await act(async () => clickByText('Preview auto-archive'));
+    expect(container.textContent).toContain('1 eligible for auto-archive');
+  });
+
+  it('shows search and restore errors', async () => {
+    mockedSearch.mockRejectedValue(new Error('search exploded'));
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await flush();
+    expect(container.textContent).toContain('search exploded');
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    mockedRestore.mockRejectedValue(new Error('restore exploded'));
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Open'));
+    await act(async () => clickByText('Restore'));
+    await flush();
+    expect(container.textContent).toContain('restore exploded');
+  });
+
+  it('falls back to generic messages for non-Error rejections', async () => {
+    mockedSearch.mockRejectedValue('boom');
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    expect(container.textContent).toContain('Archive search failed');
+  });
+});
+
+describe('ArchivePanel paging and validation', () => {
+  it('pages forward and back and rejects a non-numeric manual archive', async () => {
+    mockedSearch
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'cur-2', total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [], nextCursor: null, total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'cur-2', total: 2 } });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await flush();
+    await act(async () => clickByText('Next page'));
+    await flush();
+    await act(async () => clickByText('Previous page'));
+    await flush();
+    expect(mockedSearch).toHaveBeenCalledTimes(3);
+    await act(async () => clickByText('Archive card'));
+    await flush();
+    expect(container.textContent).toContain('Enter a card id');
+  });
+});
+
+describe('ArchivePanel settings and detail failures', () => {
+  it('surfaces toggle, preview and detail failures', async () => {
+    mockedUpdate.mockRejectedValue(new Error('toggle exploded'));
+    mockedPreview.mockRejectedValue(new Error('preview exploded'));
+    mockedGetCard.mockRejectedValue(new Error('detail exploded'));
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Enable auto-archive'));
+    await flush();
+    expect(container.textContent).toContain('toggle exploded');
+    await act(async () => clickByText('Preview auto-archive'));
+    await flush();
+    expect(container.textContent).toContain('preview exploded');
+    await act(async () => clickByText('Search archive'));
+    await flush();
+    await act(async () => clickByText('Open'));
+    await flush();
+    expect(container.textContent).toContain('Attempts: 0');
+  });
+});
+
+describe('ArchivePanel manual archive failure', () => {
+  it('shows manual archive errors and non-Error settings failures', async () => {
+    mockedArchive.mockRejectedValue(new Error('archive exploded'));
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    const inputs = container.querySelectorAll('input');
+    const set = (el: HTMLInputElement, v: string): void => {
+      (
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set as (
+          v: string,
+        ) => void
+      ).call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    set(inputs[0], '5');
+    set(inputs[1], '2');
+    await act(async () => clickByText('Archive card'));
+    await flush();
+    expect(container.textContent).toContain('archive exploded');
+    mockedUpdate.mockRejectedValue('nope');
+    await act(async () => clickByText('Enable auto-archive'));
+    await flush();
+    expect(container.textContent).toContain('Settings update failed');
+  });
+});
+
+describe('ArchivePanel rendering branches', () => {
+  it('renders null days, null turnSeq, types into search and proposed-area inputs, disables auto-archive', async () => {
+    mockedSettings.mockResolvedValue({
+      settings: { projectId: 1, autoArchiveEnabled: false, autoAfterDays: null, revision: 3 },
+    });
+    mockedUpdate.mockResolvedValue({
+      settings: { projectId: 1, autoArchiveEnabled: true, autoAfterDays: 30, revision: 4 },
+      duplicate: false,
+    });
+    mockedSearch.mockResolvedValue({
+      search: { hits: [{ ...HIT, turnSeq: null }], nextCursor: null, total: 1 },
+    });
+    mockedGetCard.mockResolvedValue({ card: HIT as never, attempts: [] });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Enable auto-archive'));
+    await flush();
+    expect(mockedUpdate).toHaveBeenCalledWith(expect.any(String), 1, {
+      autoArchiveEnabled: true,
+      autoAfterDays: 30,
+      expectedRevision: 3,
+    });
+    const searchInput = container.querySelectorAll('input')[2]!;
+    const set = (el: HTMLInputElement, v: string): void => {
+      (
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set as (
+          v: string,
+        ) => void
+      ).call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    set(searchInput, 'hello');
+    await act(async () => clickByText('Search archive'));
+    await flush();
+    await act(async () => clickByText('Open'));
+    await flush();
+    const areaInput = container.querySelectorAll('input')[3]!;
+    set(areaInput, 'triage');
+    await act(async () => clickByText('Disable auto-archive'));
+    await flush();
+  });
+
+  it('survives a settings load rejection', async () => {
+    mockedSettings.mockRejectedValue(new Error('settings down'));
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await flush();
+    expect(container.textContent).toContain('Archive');
+  });
+});
+
+describe('ArchivePanel restore non-Error', () => {
+  it('shows generic restore failure', async () => {
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    mockedGetCard.mockResolvedValue({ card: HIT as never, attempts: [] });
+    mockedRestore.mockRejectedValue('weird');
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await flush();
+    await act(async () => clickByText('Open'));
+    await flush();
+    await act(async () => clickByText('Restore'));
+    await flush();
+    expect(container.textContent).toContain('Restore failed');
+  });
+});
+
+describe('ArchivePanel non-Error manual and preview', () => {
+  it('shows generic manual and preview failures', async () => {
+    mockedArchive.mockRejectedValue(42);
+    mockedPreview.mockRejectedValue(42);
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    const inputs = container.querySelectorAll('input');
+    const set = (el: HTMLInputElement, v: string): void => {
+      (
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set as (
+          v: string,
+        ) => void
+      ).call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    set(inputs[0], '5');
+    set(inputs[1], '2');
+    await act(async () => clickByText('Archive card'));
+    await flush();
+    expect(container.textContent).toContain('Archive failed');
+    await act(async () => clickByText('Preview auto-archive'));
+    await flush();
+    expect(container.textContent).toContain('Preview failed');
+  });
+});

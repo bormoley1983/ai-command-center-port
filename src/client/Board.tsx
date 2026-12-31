@@ -62,6 +62,7 @@ import { RunsPanel } from './RunsPanel.js';
 import { LaunchModePanel } from './LaunchModePanel.js';
 import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
+import { ArchivePanel } from './ArchivePanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
 import { AttentionPanel, type AttentionOrigin } from './AttentionPanel.js';
 import { ConversationPanel } from './ConversationPanel.js';
@@ -1269,6 +1270,7 @@ export function Board(): JSX.Element {
                     inside the session-gated board (access controls preserved;
                     the panel adds no new access path). */}
                 <RetentionPanel projectId={selectedProjectId} />
+                <ArchivePanel projectId={selectedProjectId} />
                 {/* F6-5: read-only recovery status (in-flight operations,
                     held reservations, pending approvals); actions stay on
                     their guarded endpoints. */}

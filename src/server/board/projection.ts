@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
 import { projectNotFoundError, invalidIdError } from './errors.js';
+import { ARCHIVE_VISIBILITY_FILTER, hasArchiveTable } from './archive-guard.js';
 import { withReadTransaction } from '../db/transaction.js';
 
 export const DEFAULT_PAGE_LIMIT = 50;
@@ -449,7 +450,7 @@ function getDeskImpl(
   const viewed = viewedRefs(app, input.actor);
   const cards = app
     .statement<CardRow>(
-      'SELECT * FROM cards WHERE project_id = ? ORDER BY CASE WHEN in_queue = 1 THEN 0 ELSE 1 END ASC, queue_order ASC, id ASC',
+      `SELECT * FROM cards WHERE project_id = ?${hasArchiveTable(app) ? ' AND ' + ARCHIVE_VISIBILITY_FILTER : ''} ORDER BY CASE WHEN in_queue = 1 THEN 0 ELSE 1 END ASC, queue_order ASC, id ASC`,
     )
     .all(input.projectId)
     .filter((c) => input.area === undefined || c.area === input.area)

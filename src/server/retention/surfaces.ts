@@ -107,7 +107,17 @@ function scopeOf(
   db: AppDatabase,
   projectId: number,
   includeDrafts: boolean,
-): { affected: Record<string, number>; excluded: SurfaceExclusion[]; held: Surface[] } {
+): {
+  affected: Record<string, number>;
+  excluded: SurfaceExclusion[];
+  held: Surface[];
+  archiveBindings: Array<{
+    cardId: number;
+    archiveRevision: number;
+    restoredAt: string | null;
+    cardRevision: number;
+  }>;
+} {
   const affected: Record<string, number> = {
     conversation_entries: count(
       db,
@@ -174,7 +184,17 @@ function scopeOf(
       )
       .all(projectId) as Array<{ surface: string }>
   ).map((r) => r.surface as Surface);
-  return { affected, excluded, held };
+  const archiveBindings = db
+    .statement(
+      'SELECT a.card_id AS cardId, a.archive_revision AS archiveRevision, a.restored_at AS restoredAt, c.revision AS cardRevision FROM archived_cards a JOIN cards c ON c.id = a.card_id WHERE a.project_id = ? ORDER BY a.card_id',
+    )
+    .all(projectId) as Array<{
+    cardId: number;
+    archiveRevision: number;
+    restoredAt: string | null;
+    cardRevision: number;
+  }>;
+  return { affected, excluded, held, archiveBindings };
 }
 function checkToken(
   token: string,
@@ -199,6 +219,7 @@ function checkToken(
         affected: scope.affected,
         excluded: scope.excluded.map((e) => ({ category: e.category, count: e.count })),
         held: scope.held,
+        archiveBindings: scope.archiveBindings,
       },
       issuedAt,
     ) !== token
@@ -240,6 +261,7 @@ export function previewRetentionSurfaces(
           affected: scope.affected,
           excluded: scope.excluded.map((e) => ({ category: e.category, count: e.count })),
           held: scope.held,
+          archiveBindings: scope.archiveBindings,
         },
         generatedAt,
       ),

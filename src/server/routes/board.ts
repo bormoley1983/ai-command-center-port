@@ -50,6 +50,15 @@ import {
 } from '../retention/surfaces.js';
 import { readEvents } from '../board/events.js';
 import {
+  archiveCard,
+  runAutoArchive,
+  getArchiveSettings,
+  previewAutoArchive,
+  restoreCard,
+  searchArchive,
+  updateArchiveSettings,
+} from '../archive/store.js';
+import {
   createCard,
   getCard,
   listCards,
@@ -67,7 +76,12 @@ import {
   MAX_RESULT_SUMMARY_LENGTH,
   type AttemptFinishStatus,
 } from '../board/attempts.js';
-import { cardNotFoundError, invalidIdError, projectNotFoundError } from '../board/errors.js';
+import {
+  BoardError,
+  cardNotFoundError,
+  invalidIdError,
+  projectNotFoundError,
+} from '../board/errors.js';
 import {
   getProject,
   listProjects,
@@ -257,6 +271,171 @@ export async function boardRoutes(
             ...card,
             latestAttempt: attempts.length > 0 ? attempts[attempts.length - 1]! : null,
           };
+        }),
+      };
+    },
+  );
+
+  // --- D6a archive: settings, preview, archive/restore, search ---------
+  server.get<IdParams>(
+    '/api/v1/projects/:id/archive-settings',
+    { preHandler: guard },
+    async (request) => ({ settings: getArchiveSettings(db, parseIdParam(request.params.id)) }),
+  );
+  server.put<{
+    Body: { autoArchiveEnabled?: boolean; autoAfterDays?: number | null; expectedRevision: number };
+    Params: { id: string };
+  }>(
+    '/api/v1/projects/:id/archive-settings',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['expectedRevision'] as const,
+          additionalProperties: false,
+          properties: {
+            autoArchiveEnabled: { type: 'boolean' },
+            autoAfterDays: { type: ['integer', 'null'], minimum: 1, maximum: 3650 },
+            expectedRevision: { type: 'integer', minimum: 1 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const id = parseIdParam(request.params.id);
+      const outcome = runIdempotent(
+        db,
+        {
+          key: idempotencyKeyHeader(request) ?? '',
+          resourceType: 'project.archive-settings.update',
+          intent: { projectId: id, body: request.body },
+          apply: () =>
+            updateArchiveSettings(db, id, request.body, {
+              actor: actorFor(request),
+              now: opts.now,
+            }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ settings: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+  server.get<IdParams & { Querystring: { days?: string } }>(
+    '/api/v1/projects/:id/archive-preview',
+    { preHandler: guard },
+    async (request) => {
+      const days = request.query.days === undefined ? undefined : parseIdParam(request.query.days);
+      return { preview: previewAutoArchive(db, parseIdParam(request.params.id), days) };
+    },
+  );
+  server.post<{ Body: { expectedRevision: number }; Params: { id: string } }>(
+    '/api/v1/cards/:id/archive',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['expectedRevision'] as const,
+          additionalProperties: false,
+          properties: { expectedRevision: { type: 'integer', minimum: 1 } },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const id = parseIdParam(request.params.id);
+      const outcome = runIdempotent(
+        db,
+        {
+          key: idempotencyKeyHeader(request) ?? '',
+          resourceType: 'card.archive',
+          intent: { cardId: id, body: request.body },
+          apply: () =>
+            archiveCard(db, id, request.body.expectedRevision, {
+              actor: actorFor(request),
+              now: opts.now,
+            }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ archived: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+  server.post<{
+    Body: { expectedRevision: number; archiveRevision: number; proposedArea?: string };
+    Params: { id: string };
+  }>(
+    '/api/v1/cards/:id/restore',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['expectedRevision', 'archiveRevision'] as const,
+          additionalProperties: false,
+          properties: {
+            expectedRevision: { type: 'integer', minimum: 1 },
+            archiveRevision: { type: 'integer', minimum: 1 },
+            proposedArea: { type: 'string', minLength: 1, maxLength: 64 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const id = parseIdParam(request.params.id);
+      const outcome = runIdempotent(
+        db,
+        {
+          key: idempotencyKeyHeader(request) ?? '',
+          resourceType: 'card.restore',
+          intent: { cardId: id, body: request.body },
+          apply: () =>
+            restoreCard(db, id, request.body, { actor: actorFor(request), now: opts.now }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ restored: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+  server.post<{ Params: { id: string } }>(
+    '/api/v1/projects/:id/archive-auto-run',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const id = parseIdParam(request.params.id);
+      const outcome = runIdempotent(
+        db,
+        {
+          key: idempotencyKeyHeader(request) ?? '',
+          resourceType: 'project.archive-auto-run',
+          intent: { projectId: id },
+          apply: () => runAutoArchive(db, id, { actor: actorFor(request), now: opts.now }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ autoArchive: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+  server.get<{ Querystring: { projectId?: string; q?: string; limit?: string; cursor?: string } }>(
+    '/api/v1/archive/search',
+    { preHandler: guard },
+    async (request) => {
+      const q = request.query.q;
+      if (q === undefined) {
+        throw new BoardError(400, 'Archive search requires q.');
+      }
+      return {
+        search: searchArchive(db, {
+          projectId:
+            request.query.projectId === undefined
+              ? undefined
+              : parseIdParam(request.query.projectId),
+          query: q,
+          limit: request.query.limit === undefined ? undefined : Number(request.query.limit),
+          cursor: request.query.cursor,
         }),
       };
     },

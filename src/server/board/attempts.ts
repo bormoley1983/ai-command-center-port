@@ -17,7 +17,9 @@
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from './events.js';
+import { isArchived } from './archive-guard.js';
 import {
+  BoardError,
   attemptNotRunningError,
   attemptNotFoundError,
   cardNotFoundError,
@@ -85,6 +87,12 @@ export function startAttempt(app: AppDatabase, cardId: number, deps: AttemptDeps
     const card = app.statement<{ id: number }>('SELECT id FROM cards WHERE id = ?').get(cardId);
     if (card === undefined) {
       throw cardNotFoundError(cardId);
+    }
+    if (isArchived(app, cardId)) {
+      throw new BoardError(
+        409,
+        `Card ${cardId} is archived; restore it before starting an attempt.`,
+      );
     }
     const result = app
       .statement(`INSERT INTO attempts (card_id, status, started_at) VALUES (?, 'running', ?)`)

@@ -21,7 +21,9 @@
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from './events.js';
+import { ARCHIVE_VISIBILITY_FILTER, hasArchiveTable, isArchived } from './archive-guard.js';
 import {
+  BoardError,
   cardNotFoundError,
   invalidStatusError,
   invalidTitleError,
@@ -225,6 +227,9 @@ export function updateCard(
     if (input.expectedRevision !== row.revision) {
       throw staleRevisionError(input.expectedRevision, row.revision);
     }
+    if (isArchived(app, cardId)) {
+      throw new BoardError(409, `Card ${cardId} is archived; restore it before editing.`);
+    }
     if (input.status !== undefined) {
       const allowed = CARD_TRANSITIONS[row.status as CardStatus] ?? [];
       if (!allowed.includes(input.status)) {
@@ -289,8 +294,16 @@ export function updateCard(
 export function listCards(app: AppDatabase, projectId?: number): CardRecord[] {
   const rows =
     projectId === undefined
-      ? app.statement<CardRow>(`${CARD_SELECT} ORDER BY id`).all()
-      : app.statement<CardRow>(`${CARD_SELECT} WHERE project_id = ? ORDER BY id`).all(projectId);
+      ? app
+          .statement<CardRow>(
+            `${CARD_SELECT}${hasArchiveTable(app) ? ' WHERE ' + ARCHIVE_VISIBILITY_FILTER : ''} ORDER BY id`,
+          )
+          .all()
+      : app
+          .statement<CardRow>(
+            `${CARD_SELECT} WHERE project_id = ?${hasArchiveTable(app) ? ' AND ' + ARCHIVE_VISIBILITY_FILTER : ''} ORDER BY id`,
+          )
+          .all(projectId);
   return rows.map((row) => ({
     ...row,
     inQueue: row.inQueue === 1,

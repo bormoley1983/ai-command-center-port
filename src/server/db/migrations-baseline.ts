@@ -105,6 +105,7 @@ import {
   capacityMigration,
   capacitySegmentsMigration,
 } from './migrations-capacity.js';
+import { archiveMigration } from './migrations-archive.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -215,4 +216,5 @@ export const allMigrations: readonly Migration[] = [
   capacityUnverifiedGapEpisodesMigration,
   capacityPendingBoundaryMigration,
   capacityPendingKindMigration,
+  archiveMigration,
 ];
