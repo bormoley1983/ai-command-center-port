@@ -52,6 +52,7 @@ export function ConversationPanel({
   const [undoStack, setUndoStack] = useState<DraftUndoStack>(() => createUndoStack());
   const [insertPreview, setInsertPreview] = useState<string | null>(null);
   const [undoValid, setUndoValid] = useState(false);
+  const [draftReady, setDraftReady] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const undoStackRef = useRef<DraftUndoStack>(undoStack);
   useEffect(() => {
@@ -63,6 +64,7 @@ export function ConversationPanel({
   // autosave timer or in-flight save started before the bump must not
   // resurrect the queued text as a durable draft.
   const draftGenerationRef = useRef(0);
+  const submissionMarkRef = useRef(0);
 
   const addDroppedOrPasted = useCallback(
     async (files: File[]) => {
@@ -106,6 +108,7 @@ export function ConversationPanel({
     // history reload ("Jump to latest preserves a typed draft").
     let cancelled = false;
     draftGenerationRef.current += 1;
+    setDraftReady(false);
     setEntries([]);
     setStatus('idle');
     setError(null);
@@ -124,6 +127,7 @@ export function ConversationPanel({
         textRef.current = restored?.body ?? '';
         setRevision(restored?.revision ?? 0);
         revisionRef.current = restored?.revision ?? 0;
+        setDraftReady(true);
       } catch {
         if (!cancelled) {
           setError('Could not load draft.');
@@ -138,10 +142,6 @@ export function ConversationPanel({
           return;
         }
         setSavedReplies(loaded ?? []);
-        const base = createUndoStack(textRef.current, textRef.current.length);
-        setUndoStack(base);
-        undoStackRef.current = base;
-        setInsertPreview(null);
       } catch {
         /* saved replies are optional; composer remains usable */
       }
@@ -186,6 +186,9 @@ export function ConversationPanel({
   }, [text, status, projectId, cardId, purpose]);
 
   const insertSavedReply = (reply: SavedReply): void => {
+    if (!draftReady) {
+      return;
+    }
     const cursor = textareaRef.current?.selectionStart ?? textRef.current.length;
     const inserted = insertAtCursor(textRef.current, cursor, reply.text);
     const next: DraftUndoStack = {
@@ -316,6 +319,7 @@ export function ConversationPanel({
       <button
         type="button"
         onClick={() => {
+          submissionMarkRef.current = undoStackRef.current.previous.length;
           const submittedBody = textRef.current;
           const submittedRevision = revisionRef.current;
           // Take ownership immediately: bump the generation so any
@@ -341,6 +345,20 @@ export function ConversationPanel({
               setAttachments([]);
               // Only clear if the user has not typed a newer draft while
               // the enqueue was pending; newer text owns the composer.
+              if (
+                textRef.current !== submittedBody &&
+                draftGenerationRef.current === submissionGeneration
+              ) {
+                // Later insertions remain undoable, but only those made
+                // after submission; pre-submission snapshots are dropped.
+                const truncated: DraftUndoStack = {
+                  ...undoStackRef.current,
+                  previous: undoStackRef.current.previous.slice(submissionMarkRef.current),
+                };
+                undoStackRef.current = truncated;
+                setUndoStack(truncated);
+                setUndoValid(truncated.previous.length > 0);
+              }
               if (
                 textRef.current === submittedBody &&
                 draftGenerationRef.current === submissionGeneration

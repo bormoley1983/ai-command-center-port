@@ -528,6 +528,78 @@ describe('ConversationPanel saved replies', () => {
     expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('saved');
     expect(container.textContent).toContain('Revision 3');
   });
+  it('keeps only post-submission insertions undoable after a deferred queue', async () => {
+    vi.mocked(prefsApi.listSavedReplies).mockResolvedValue([
+      {
+        id: 5,
+        name: 'Thanks',
+        buttonLabel: 'Thx',
+        text: 'Thanks!',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    let resolveEnqueue!: (v: Awaited<ReturnType<typeof api.enqueueMessage>>) => void;
+    vi.mocked(api.enqueueMessage).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveEnqueue = res;
+        }),
+    );
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2 }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    const undoBtn = (): HTMLButtonElement =>
+      container.querySelector('[data-testid="composer-undo-insert"]') as HTMLButtonElement;
+    const insert = async (): Promise<void> => {
+      await act(async () => {
+        container
+          .querySelector('[data-testid="composer-insert-5"]')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+    };
+    await insert();
+    const queuedBody = textarea.value;
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent === 'Queue follow-up')
+        ?.click();
+    });
+    await insert();
+    expect(textarea.value).toContain('Thanks!Thanks!');
+    await act(async () => {
+      resolveEnqueue({
+        message: {
+          id: 9,
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          seq: 1,
+          body: queuedBody,
+          deliveryKind: 'queued',
+          status: 'queued',
+          clientIntent: 'q',
+          draftPurpose: 'follow-up',
+          draftRevision: 3,
+          historyEntryId: null,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          claimedAt: null,
+          deliveredAt: null,
+        },
+      });
+      await flush();
+    });
+    expect(container.querySelector('[data-testid="composer-insert-preview"]')).not.toBeNull();
+    expect(undoBtn().disabled).toBe(false);
+    await act(async () => {
+      undoBtn().click();
+    });
+    expect(textarea.value).toBe(queuedBody);
+    expect(undoBtn().disabled).toBe(true);
+  });
   it('ignores a replies load that resolves after unmount', async () => {
     let resolveReplies!: (v: unknown) => void;
     vi.mocked(prefsApi.listSavedReplies).mockReturnValueOnce(
