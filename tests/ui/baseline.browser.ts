@@ -230,6 +230,10 @@ for (const width of [1440, 768, 390, 320]) {
           items: [],
           next: null,
         },
+        // D6a ArchivePanel loads settings when a project is populated.
+        '/api/v1/projects/1/archive-settings': {
+          settings: { projectId: 1, autoArchiveEnabled: false, autoAfterDays: 30, revision: 1 },
+        },
         // F6-5 RecoveryPanel polls this when a project is populated.
         '/api/v1/recovery': {
           operations: [],
