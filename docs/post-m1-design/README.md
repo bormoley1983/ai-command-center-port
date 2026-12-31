@@ -2,7 +2,7 @@
 
 **Proposed design for review.** Start by making a single task usable from sign-in through a reviewed result. The first demonstration uses a local model and a plain folder on Windows. The second repeats it in a Git repository with unrelated changes. A user must be able to distinguish a saved card, a completed manual attempt, an agent result and a verified change on disk.
 
-[Product specification](../specification.md) / [Owner answers](../first-deliverable-qa.md) / [First scope](../first-deliverable-spec.md) / [M1 contracts](../second-deliverable-pack/technical-specification.md) / [Backlog](../backlog.md)
+[Product specification](../specification.md) / [Owner answers](../first-deliverable-pack/first-deliverable-qa.md) / [First scope](../first-deliverable-pack/first-deliverable-spec.md) / [M1 contracts](../second-deliverable-pack/technical-specification.md) / [Backlog](../backlog.md)
 
 [Overall development plan and current progress](../dev/overall-development-plan.md)
 
@@ -22,7 +22,7 @@ The proposed task IDs are scheduling references. Existing M0, M1, M2 and M3 gate
 ## Baseline and source behavior
 
 - [Develop at 876b2d6](https://github.com/bormoley1983/ai-command-center-port/tree/876b2d608b0dd7ecb9e3e698917b5dda55ac520b) includes [M1-6 from #33](https://github.com/bormoley1983/ai-command-center-port/pull/33), the [checkpoint from #34](../dev/roadmap-checkpoint.md) and the [workflow review from #35](../dev/original-app-parity.md). The integrated server, client, tests and release report match the [examined candidate](https://github.com/bormoley1983/ai-command-center-port/tree/841f01ae7def0731f6a6ce1a466f231a513e250f). The [handoff](delivery.md) records the open release gates.
-- The [W01-W29 inventory](../dev/original-app-parity.md) and [D1-D8 plan](../dev/parity-delivery-plan.md) are on develop. [Fork](https://github.com/bormoley1983/ai-command-center/tree/378fd7dad4a053d84dc1ab444d39d24011a690a6) application code matches the [historic snapshot](../source-reference.md). The [comparison](../source-comparison.md), [port map](../port-map.md) and [reuse plan](../source-reuse.md) govern behavioral adaptation. No source assets, credentials or native code are required.
+- The [W01-W29 inventory](../dev/original-app-parity.md) and [D1-D8 plan](../dev/parity-delivery-plan.md) are on develop. [Fork](https://github.com/bormoley1983/ai-command-center/tree/378fd7dad4a053d84dc1ab444d39d24011a690a6) application code matches the [historic snapshot](../source-analysis/source-reference.md). The [comparison](../source-analysis/source-comparison.md), [port map](../source-analysis/port-map.md) and [reuse plan](../source-analysis/source-reuse.md) govern behavioral adaptation. No source assets, credentials or native code are required.
 - The comparison found ten partial workflows, three with backend work, eleven gaps and five decisions. Those counts describe the reviewed client. A package closes only after the integrated revision passes the named user tests and independent review.
 
 ## Intentional changes from the original
@@ -41,7 +41,7 @@ The proposed task IDs are scheduling references. Existing M0, M1, M2 and M3 gate
 
 ### Examples of the port's earlier flow decisions
 
-The [owner answer record](../first-deliverable-qa.md) and [accepted first scope](../first-deliverable-spec.md) resolve several apparent gaps. Use the stricter service rule whenever a shortcut suggests broader behavior. The following examples are release regression cases.
+The [owner answer record](../first-deliverable-pack/first-deliverable-qa.md) and [accepted first scope](../first-deliverable-pack/first-deliverable-spec.md) resolve several apparent gaps. Use the stricter service rule whenever a shortcut suggests broader behavior. The following examples are release regression cases.
 
 | Earlier answers | Keep this outcome | Why it changes a proposed screen |
 | --- | --- | --- |

@@ -2,7 +2,7 @@
 
 - Slice: F6-6, third bounded slice (M0-09–M0-10 evidence collection only;
   M0-11 is an operator-run manual demonstration — this slice prepares its
-  checklist at `docs/f6-6-m0-11-checklist.md` and does not claim it).
+  checklist at `docs/test-results/f6/f6-6-m0-11-checklist.md` and does not claim it).
 - Candidate HEAD: `c069bedffbbd8e930663ec050dde7386c5d93ae5`
   (branch `feat/f6-integration-recovery`).
 - Criteria source: `docs/first-deliverable-pack/development-plan.md` § Acceptance
@@ -38,7 +38,7 @@ tests/integration/metrics-api.test.ts tests/unit/metrics-adapter.test.ts`
 ## Known gaps carried forward (not claimed)
 
 1. M0-11 offline Windows manual demonstration — operator-run; checklist
-   prepared at `docs/f6-6-m0-11-checklist.md`; not collected by this slice.
+   prepared at `docs/test-results/f6/f6-6-m0-11-checklist.md`; not collected by this slice.
 2. M0-03 real configured Windows LiteLLM demonstration (Gap D,
    `docs/dev/f6-human-gaps.md`); M0-06/M0-07/M0-08 browser E2E gaps from the
    earlier slices; three-platform CI; whole-PR release review.

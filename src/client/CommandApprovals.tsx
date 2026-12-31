@@ -25,7 +25,7 @@
  * Execution (the post-grant `execute` step) is intentionally NOT here: a
  * grant moves the run back to `executing` and resolves the pending
  * approval, so execution is driven by the worker loop / a separate
- * post-grant surface (see docs/dev/f4-worker-command-flow.md).
+ * post-grant surface.
  *
  * Interaction contracts (the board's K/A patterns, as RunsPanel):
  * - K6: semantic <button> controls;

@@ -13,7 +13,7 @@
   concurrent-runner re-check inside the write transaction.
 
 - Capability probes (filesystem/process/tool) with fail-closed semantics and
-  a committed per-platform capability matrix (docs/f0-capability-matrix.md).
+  a committed per-platform capability matrix (docs/acceptance/f0-capability-matrix.md).
 
 - Same-origin client serving with a React shell; UI spike decisions recorded
   against the pinned upstream revision; Playwright E2E smoke suite

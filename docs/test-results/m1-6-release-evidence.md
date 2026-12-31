@@ -3,7 +3,7 @@
 Candidate: branch `feat/m1-5-team-integration`, HEAD
 `5e21c00f4b543945b2bb7ff6055fe47017515ccb` (tested code `d769b3a` — docs-only successor; see CI below), PR
 [#33](https://github.com/bormoley1983/ai-command-center-port/pull/33)
-merged into `develop` at `1d60f11`. **Handoff done.** [Release checks](overall-development-plan.md#1-close-the-m1-6-gaps) remain open.
+merged into `develop` at `1d60f11`. **Handoff done.** [Release checks](../dev/overall-development-plan.md#1-close-the-m1-6-gaps) remain open.
 
 ## Candidate, lockfile, tools, providers
 
@@ -30,10 +30,10 @@ merged into `develop` at `1d60f11`. **Handoff done.** [Release checks](overall-d
 | ADR 0014 fixtures            | `npx vitest run tests/integration/f6-adr0014-platform-backends.test.ts tests/integration/f6-adr0014-identity-probe.test.ts`                                                                                                                                                                                                                                                                                                               | PASS, 19/19                                                                                                                                                                                                                                                                                                                                          |
 
 Linux (WSL Ubuntu) full-suite coverage at the pre-rebase HEAD is recorded in
-`docs/dev/m1-5-coverage-evidence.md` (3663 passed, 97.57% lines / 93.64%
+`docs/test-results/m1-5-coverage-evidence.md` (3663 passed, 97.57% lines / 93.64%
 branches, all 202 modules ≥90%); the committed CI command runs unmodified
 on `ubuntu-latest` (see CI links above). Full detail and pre-existing-failure
-baselineing: `docs/dev/m1-5-coverage-evidence.md`.
+baselineing: `docs/test-results/m1-5-coverage-evidence.md`.
 
 ## Migration path
 
@@ -70,7 +70,7 @@ Disabled-capability causes: ADR 0014 §3 obligations (1)–(3) are not yet
 proven — Windows replacement/move remain pathname-bound (`MoveFileExW`)
 and POSIX `RENAME_EXCHANGE` is not identity-conditional with a
 verify-to-unlink window. See `docs/decisions/0014-f6-os-primitive-selection-and-proof.md`
-and `docs/dev/m1-5-coverage-evidence.md` (macOS disposition). `fs.symlinks`
+and `docs/test-results/m1-5-coverage-evidence.md` (macOS disposition). `fs.symlinks`
 was probed unsupported on the developer's Windows system
 (`npm run capabilities:report`), so link-aware protections stay disabled
 there.
@@ -138,7 +138,7 @@ there.
 - Live HTTPS/SSH clone with credential rejection / collision /
   cancellation / interrupted-publish recovery: **not demonstrated**
   (no live remote); deterministic tests only.
-- M1-A09 / M0-11: `docs/f6-6-m0-11-checklist.md` requires an operator
+- M1-A09 / M0-11: `docs/test-results/f6/f6-6-m0-11-checklist.md` requires an operator
   run on Windows with internet disabled against a local LiteLLM/model.
   **Not performed** (disabling internet mid-session is not safe to
   automate here); `f6-6-m0-09-10-evidence.test.ts` only checks document
@@ -173,7 +173,7 @@ candidate.
   `5e21c00f4b543945b2bb7ff6055fe47017515ccb` (0 findings). Prior failed
   reviews and their verified dispositions are recorded in the
   `m1-5-coverage-typecheck` handoff and in
-  `docs/dev/m1-5-coverage-evidence.md`.
+  `docs/test-results/m1-5-coverage-evidence.md`.
 - Live-demo iteration: review `476fcaf735fc4c72a840a8c1e59ee19e`
   REVIEW_PASSED (after remediation of `74294b038987442e9ccac525a1a8ef1f`).
 - ADR 0014 iteration: review `e5b126a1-4874-4bbe-a039-a0e05dead191`
@@ -211,7 +211,7 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
 - Unresolved operations: startup reconciliation (`f6-4`) probes
   `intent`/`started`/`recovery_required` operations once, reconciles
   reservations/workspaces, and pauses the affected capability if
-  ownership cannot be established ([F6-4 startup reconciliation](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-4-startup-reconciliation.md)).
+  ownership cannot be established.
 
 - Invocation (entry points in `src/server/db/database.ts`): stop all
   writers first, then `backupDatabase(app, backupPath)` (VACUUM INTO)
@@ -247,7 +247,7 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
   artefacts); the gate prints global metrics and the 202-module
   inventory result. The two Linux-gated modules
   (`identity-probe.ts`, `posix-apply-backend.ts`) are reported in
-  `docs/dev/m1-5-coverage-evidence.md` (Linux: 97.95%/96.42% and
+  `docs/test-results/m1-5-coverage-evidence.md` (Linux: 97.95%/96.42% and
   100%/95.45% lines/branches).
 - `npm ci` blocks `koffi@3.5.1` install scripts by npm policy; ADR 0014
   fixtures still pass 19/19 on Windows (prebuilt bindings present).

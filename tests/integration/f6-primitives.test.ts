@@ -13,8 +13,7 @@
  *   pathname operations re-resolve the path after verification, and no
  *   identity-bound mutation primitive (handle-based) is selected or proven
  *   yet. That requirement is carried forward under disabled modes and
- *   recorded in docs/dev/f6-0-baseline-fault-model.md §3.1 (round 3
- *   finding 1). Skips are recorded, never counted as passes.
+ *   tracked under ADR 0014. Skips are recorded, never counted as passes.
  *
  * - C2 safe replacement: same-volume temp file + rename-over
  *   (`fs.renameSync`), verified by exact content digest comparison.

@@ -1,6 +1,6 @@
 # Manual and YOLO | When a card starts work
 
-**User direction for W05, W06 and W18.** Add a Manual/YOLO switch and contextual **Start** and **Proceed** controls on the card. The proposed defaults are Manual on first use, one setting per project and Queued as the deliberate launch target. Keep the existing decisions from the [owner answers](../first-deliverable-qa.md). The setting governs when an agent starts, including movement into the queue. Its effect is separate from the file access and approval settings.
+**User direction for W05, W06 and W18.** Add a Manual/YOLO switch and contextual **Start** and **Proceed** controls on the card. The proposed defaults are Manual on first use, one setting per project and Queued as the deliberate launch target. Keep the existing decisions from the [owner answers](../first-deliverable-pack/first-deliverable-qa.md). The setting governs when an agent starts, including movement into the queue. Its effect is separate from the file access and approval settings.
 
 [Board and keyboard behavior](screens.md#board) / [Run controls](first-task.md#launch) / [Launch contract](contracts.md#launch-transaction)
 

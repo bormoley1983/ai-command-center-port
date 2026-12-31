@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../..');
-const doc = readFileSync(join(root, 'docs/f6-6-m0-06-08-evidence.md'), 'utf8');
+const doc = readFileSync(join(root, 'docs/test-results/f6/f6-6-m0-06-08-evidence.md'), 'utf8');
 
 describe('F6-6 slice 2 evidence matrix (M0-06..M0-08)', () => {
   it('covers M0-06, M0-07 and M0-08 and pins a full candidate HEAD', () => {

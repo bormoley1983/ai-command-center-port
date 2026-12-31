@@ -11,7 +11,7 @@
 
 ## 1. Context
 
-The [F6-0 baseline](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-0-baseline-fault-model.md) (§3) recorded the
+The platform probes established the
 capability matrix C1–C10. C2 (identity-preserving content replacement), C3
 (safe deletion) and C6 (absent-marker semantics) were **missing** and the
 baseline required this ADR before any of those modes could be considered
@@ -260,7 +260,7 @@ and exact metadata evidence. Remediation:
 
 ## 5. Evidence references
 
-- Baseline capability matrix + state model: [F6-0 baseline](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-0-baseline-fault-model.md) §3 (C1–C10 rows), §4 (blocking predicate, verified-release condition, release/reclaim rule).
+- [Capability matrix](../acceptance/f0-capability-matrix.md) and [Windows probe results](../test-results/f6/f6-6-m0-01-05-evidence.md) for M0-04.
 - Runtime gate: `src/server/progress-log/mutation-backend.ts` (`getMutationCapability()` ⇒ `available: false`; `requireMutationBackend()` ⇒ typed `mutation-backend-unavailable`).
 - Staged mechanism: `src/server/progress-log/safe-write.ts` (`safeWriteFileVerified`, `pinDirectoryIdentity`, hooks `beforeTemp`/`beforeRename`).
 - Behavior fixtures (F6-0): `tests/integration/f6-primitives.test.ts`; workspace fixtures (F6-0/F6-1): `tests/fixtures/f6-workspace.ts` (`createF6GitFixture`, `createF6NonGitFixture`, `plantSymlink`, `createFaultInjector`) — F6-2 extends, does not replace.

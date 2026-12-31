@@ -6,10 +6,10 @@
   below describe that revision exactly. Re-run before any merge decision.
 - Criteria: `docs/first-deliverable-pack/development-plan.md` § Acceptance matrix
   (M0-01–M0-11) and F6-6 in `docs/first-deliverable-pack/f6-development-plan.md`.
-- Prior slices reconciled: `docs/f6-6-m0-01-05-evidence.md` (candidate
-  `c81cddfc`), `docs/f6-6-m0-06-08-evidence.md` (candidate `1298200a`),
-  `docs/f6-6-m0-09-10-evidence.md` (candidate `c069bedf`),
-  `docs/f6-6-m0-11-checklist.md`. Their test-file evidence remains the mapping;
+- Prior slices reconciled: `docs/test-results/f6/f6-6-m0-01-05-evidence.md` (candidate
+  `c81cddfc`), `docs/test-results/f6/f6-6-m0-06-08-evidence.md` (candidate `1298200a`),
+  `docs/test-results/f6/f6-6-m0-09-10-evidence.md` (candidate `c069bedf`),
+  `docs/test-results/f6/f6-6-m0-11-checklist.md`. Their test-file evidence remains the mapping;
   this checkpoint re-pins execution at the closeout candidate and does not
   re-claim any GAP they recorded.
 
@@ -59,7 +59,7 @@ Linux/macOS probes: **not collected at this candidate** — GAP.
 | M0-08 | PARTIAL             | Fault-injection/digest tests verified; standalone recovered-path report GAP.                                                                                                                                                      |
 | M0-09 | PARTIAL             | Windows classification/idempotency + durable-store reopen verified (148 targeted tests in prior slice, re-covered by full suite); executing a supported continuation exactly once after a real crash and Linux/macOS restart GAP. |
 | M0-10 | PARTIAL             | Event-projection and retention API evidence verified; browser UI dashboard assertions and restore/deletion run at this candidate GAP.                                                                                             |
-| M0-11 | OPEN                | Checklist only (`docs/f6-6-m0-11-checklist.md`). **Offline Windows operator demo not performed**; deterministic CI substitute does not replace it.                                                                                |
+| M0-11 | OPEN                | Checklist only (`docs/test-results/f6/f6-6-m0-11-checklist.md`). **Offline Windows operator demo not performed**; deterministic CI substitute does not replace it.                                                                                |
 
 No M0 case is claimed complete. The passing browser E2E at this candidate
 improves confidence for M0-01/M0-07-adjacent flows but does not close any row
@@ -74,8 +74,8 @@ licenses (verified from their `LICENSE` files in `node_modules` at this
 revision): `@fastify/cookie` 11.1.5, `@fastify/static` 11.0.0, `fastify`
 5.12.8, `pino` 9.14.0, `pino-pretty` 13.2.0, `react` 19.3.1, `react-dom`
 19.3.1, `zod` 4.6.7. Dev-tooling advisories are triaged in `docs/backlog.md`.
-Upstream source provenance remains in `docs/source-reference.md` /
-`docs/port-map.md` / `docs/source-comparison.md` / `docs/source-reuse.md`.
+Upstream source provenance remains in `docs/source-analysis/source-reference.md` /
+`docs/source-analysis/port-map.md` / `docs/source-analysis/source-comparison.md` / `docs/source-analysis/source-reuse.md`.
 
 ## Open items (not claimed)
 

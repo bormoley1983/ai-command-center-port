@@ -37,10 +37,9 @@ The backlog is not one implementation queue. It contains:
 4. Use one implementation branch/PR per independently reviewable milestone slice.
 5. Record exact SHAs, commands, platform reports, coverage and capability limits.
 6. Never mark a backlog checkbox until the implementation and evidence are merged.
-7. Move only completed task logs and delivery handoffs to `docs/dev/done/`.
-8. Keep plans, specifications, open acceptance records and source-reuse evidence
+7. Keep plans, specifications, open acceptance records and source-reuse evidence
    in their durable active locations.
-9. If independent review is unavailable, mark the task awaiting review and leave
+8. If independent review is unavailable, mark the task awaiting review and leave
    its backlog checkbox open.
 
 ## Work packages
@@ -68,7 +67,7 @@ reviewed.
 
 PR prerequisites:
 
-- **Done.** PR #27 merged the documentation rules and PR #25 merged the F6 implementation. See the [task records](status.md#completed-implementation-tasks).
+- **Done.** PR #27 merged the documentation rules and PR #25 merged the F6 implementation.
 
 Deliver separately reviewable F6 slices:
 
@@ -94,7 +93,7 @@ Required closing outputs:
 
 | Backlog scope     | Work package                                      | Evidence                                                                                                                                               |
 | ----------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| V1                | Independent F0 verification                       | Independent reviewer verifies the pinned final commit against `docs/f0-acceptance-checklist.md`                                                        |
+| V1                | Independent F0 verification                       | Independent reviewer verifies the pinned final commit against `docs/acceptance/f0-acceptance-checklist.md`                                                        |
 | V3, P6            | Real Windows LiteLLM demonstration                | Genuine configured endpoint/model, credential isolation, capability evidence and operator transcript                                                   |
 | V5/P4 follow-up 1 | Provider-backed review lifecycle browser evidence | Correction, outage, fallback, cancellation and restart using a provider-faking browser environment                                                     |
 | V5/P4 follow-up 2 | M0-06 usable browser triggering path              | Browser can exercise the complete M0-06 review/correction flow                                                                                         |
@@ -137,7 +136,7 @@ Acceptance work:
 - Backup/restore, startup, credentials reset and retention entry points.
 - Independent review and documented support/limitations.
 
-Mark the Docker checkbox only after `docs/container-acceptance.md` is fully
+Mark the Docker checkbox only after `docs/acceptance/container-acceptance.md` is fully
 satisfied and the independent verdict is recorded.
 
 ### BC-5: Close M1
@@ -237,7 +236,7 @@ task.
 10. F6-6 - M0 release matrix and independent review.
 11. M0 independent/evidence follow-ups - V1, V2/V3 evidence and V5 deferred items.
 12. U3/U4/U5 closeout, Docker optional-flow closeout.
-13. **Done.** M1-0 through M1-6 implementation and handoff merged in #32 and #33. [Release verification](m1-6-release-evidence.md) remains open.
+13. **Done.** M1-0 through M1-6 implementation and handoff merged in #32 and #33. [Release verification](../test-results/m1-6-release-evidence.md) remains open.
 14. M2 and M3 as dependencies permit.
 15. Roadmap/tooling dispositions.
 16. Final release and board cleanup.
@@ -247,7 +246,6 @@ Each merge must update:
 - The relevant backlog checkboxes.
 - `docs/dev/status.md`.
 - The applicable evidence/ADR/specification document.
-- `docs/dev/done/` references for completed task logs.
 - The release handoff with exact SHAs and CI links.
 
 ## Final board exit criteria
@@ -262,7 +260,7 @@ means one of the following, per item:
 Before declaring the board clean:
 
 - No active work remains in `docs/dev/status.md`.
-- No active F5/F6 task record remains outside `docs/dev/done/` without a reason.
+- Active records cover outstanding work and evidence.
 - Open acceptance records cite exact commits and environment limitations.
 - All PRs target `develop`.
 - M0 and M1 acceptance matrices are revision-pinned.

@@ -55,7 +55,7 @@ backup/restore, capability probes, fixture harness.
 Unproven (acceptance open, implementation present or absent per note):
 M0-11 offline attestation (no evidence yet); M0-06 live acceptance
 leg and M0-07 browser/production-apply legs (see
-`docs/f6-6-closeout-followups.md`); M0-09 exactly-once real-crash
+`docs/test-results/f6/f6-6-closeout-followups.md`); M0-09 exactly-once real-crash
 continuation (unsupported — ADR 0020, investigation-only); M0-10
 product backup/restore route (does not exist; no feature without
 a maintainer decision).

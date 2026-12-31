@@ -3,10 +3,9 @@
  * slice 3 — review finding 3, P2).
  *
  * ADR 0008 (reviewer-outage section): "the retry window and each delay are
- * CONFIGURABLE; the values above are the shipped defaults". The task record
- * (docs/dev/f5-3-outages-retries-fallback.md, decision D1) settled the
- * storage location inside F5-3: SERVICE-WIDE, on the single revisioned
- * provider settings document — the fallback destinations
+ * CONFIGURABLE; the values above are the shipped defaults".
+ * F5-3 stores this service-wide on the single revisioned provider
+ * settings document — the fallback destinations
  * (`reviewerAlternatives`, `roleOverrides`, `models`, `endpoint`) already
  * live there, and a per-project override would create a second source of
  * truth for eligibility with no spec requirement.

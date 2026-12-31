@@ -244,9 +244,9 @@ export function createF6NonGitFixture(sandbox: Sandbox, seed = 7): F6NonGitFixtu
 }
 
 /**
- * The distinct injection points of the F6 fault model (docs/dev/
- * f6-0-baseline-fault-model.md §5): around each file mutation and its
- * checkpoint, gated child release, rollback, and startup reconciliation.
+ * The distinct injection points of the F6 fault model:
+ * around each file mutation and its checkpoint,
+ * gated child release, rollback, and startup reconciliation.
  * F6-1+ tests register faults per point; the harness fails the suite
  * deterministically when a guard is bypassed because the injected fault
  * fires (or fails to fire) exactly where registered.

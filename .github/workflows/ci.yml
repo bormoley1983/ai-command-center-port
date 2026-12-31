@@ -55,7 +55,7 @@ jobs:
       # is Windows/Linux only (libc.so.6 + renameat2), so the per-module
       # coverage gate (scripts/check-coverage.mjs) is enforced only on
       # windows-latest / ubuntu-latest. See
-      # docs/dev/m1-5-coverage-evidence.md §"macOS disposition".
+      # docs/test-results/m1-5-coverage-evidence.md §"macOS disposition".
       - name: Run test suite and enforce coverage
         if: matrix.os != 'macos-latest'
         run: npm run test:coverage

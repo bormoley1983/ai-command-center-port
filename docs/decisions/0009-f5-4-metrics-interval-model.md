@@ -3,8 +3,7 @@
 Status: ACCEPTED and IMPLEMENTED (F5-4). The interval-model mechanism recorded
 here (DERIVE the projections from the durable event stream rather than
 persisting parallel state) was implemented in F5-4 and confirmed by the F5-4
-slice reviews (the F5-4 task record, docs/dev/done/f5-4-metrics-flow-issues.md,
-declares slices 1-4 COMPLETE with this decision in force). Recovery/crash
+slice reviews. Recovery/crash
 reconciliation of events remains F6-owned (F6-4). Historical note: the status
 line remained "proposed ... implementation pending" until the F5 remediation
 slice 4 reconciled it with the F5-4 record — the original proposal status is

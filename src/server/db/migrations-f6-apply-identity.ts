@@ -2,8 +2,7 @@
  * F6-2 round-10 identity-boundary migration (version 36).
  *
  * Extends the F6-2 journal (migration 35) with the two columns the
- * review e432841b remediation needs (ADR 0014 §2;
- * docs/dev/f6-2-guarded-application-rollback.md):
+ * review e432841b remediation needs (ADR 0014 §2):
  *
  *   - `applied_identity`: the OBSERVED post-mutation target identity
  *     (JSON: dev/ino/nlink/size/modeBits/modeExact/platform), journaled

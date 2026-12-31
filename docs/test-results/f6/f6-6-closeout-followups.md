@@ -1,6 +1,6 @@
 # F6-6 closeout follow-ups — evidence addendum
 
-Supplements `docs/f6-6-candidate-evidence.md` (tested revision
+Supplements `docs/test-results/f6/f6-6-candidate-evidence.md` (tested revision
 `e1301e07553a3e517245c411114ab90e34dcc198`). This addendum records what
 was actually delivered after that checkpoint, and what remains open.
 Nothing here upgrades a PARTIAL/OPEN row to complete without the evidence
@@ -28,7 +28,7 @@ Verified via `gh run view` on 2026-12-20.
 
 ### M0-08 standalone recovered-path report — DONE (generated artifact)
 
-Pinned artifact: `docs/f6-6-m0-08-recovered-path-report.json`, generated
+Pinned artifact: `docs/test-results/f6/f6-6-m0-08-recovered-path-report.json`, generated
 2026-12-20 by the `M0-08 recovered-path report` test in
 `tests/integration/f6-2-rollback.test.ts` (set `F6_08_REPORT_OUT` to
 regenerate; `F6_08_TESTED_REVISION` records the SHA it ran against).
@@ -89,7 +89,7 @@ needed. Do not treat this as a plan-approval demonstration.
 1. **M0-03 plan approval with a real model** (above).
 2. **M0-11 offline operator demo** — internet was enabled for the M0-03
    runs and no complete project workflow with acceptance-after-restart
-   was performed. Checklist `docs/f6-6-m0-11-checklist.md` remains
+   was performed. Checklist `docs/test-results/f6/f6-6-m0-11-checklist.md` remains
    unchecked; operator sign-off still required.
 3. **M0-09 real crash continuation** — real SIGKILL DB-crash recovery and
    startup-reconciliation classification are tested (111 targeted tests
@@ -183,11 +183,11 @@ Green three-platform CI at `e826478` (run `50641836799`) and at
 `aaec15b` (runs `50642645344` CI, `50642645355` CI Fast) closes the
 macOS WebKit keyboard-operability and CI gates. Demonstrated since
 the original rollup: M0-03 real-model plan approval (CA-verified,
-`docs/f6-6-ca-verified-m0-03-evidence.md`); M0-06 plan/approval/review
+`docs/test-results/f6/f6-6-ca-verified-m0-03-evidence.md`); M0-06 plan/approval/review
 legs against a real provider; M0-07 applied-byte Git/non-Git
-assertions at the integration level (`docs/f6-6-m0-07-evidence.md`);
+assertions at the integration level (`docs/test-results/f6/f6-6-m0-07-evidence.md`);
 M0-10 file-level restore/deletion drill and dashboard persistence
-(`docs/f6-6-m0-10-evidence.md`). The following remain OPEN and must
+(`docs/test-results/f6/f6-6-m0-10-evidence.md`). The following remain OPEN and must
 not be claimed as complete:
 
 - M0-06 acceptance leg — the live lifecycle run stopped at a
@@ -202,7 +202,7 @@ not be claimed as complete:
 - M0-11 — offline operator demonstration (operator-gated, unchecked).
 - M0-09 — real crash continuation (ADR 0020 investigation-only;
   classification/idempotency/reopen recorded in
-  `docs/f6-6-m0-09-record-only-evidence.md`).
+  `docs/test-results/f6/f6-6-m0-09-record-only-evidence.md`).
 - Seeded per-path recovery browser evidence (empty/ready case only
   is covered by the green WebKit run).
 - Operator merge decision for PR #31.

@@ -1,6 +1,6 @@
 # F6 human-gap guide (operator runbook)
 
-**PR #25 merged.** Gaps A through C describe the earlier review and merge process. Use [Gap D](#gap-d--m0-03-and-m0-11-windows-manual-demonstrations-f6-6-acceptance) for outstanding Windows demonstrations.
+**PR #25 merged.** Gaps A through C describe the earlier review and merge process. Use [Gap D](#gap-d--m0-03-and-m0-11-windows-manual-demonstrations-f6-6-acceptance) for the Windows procedure and the [Windows LiteLLM evidence](../test-results/f6/f6-6-ca-verified-m0-03-evidence.md) for the subsequent run.
 
 Detailed, step-by-step guide to the **human / operator gaps** that remain on the
 F6 (Integration & recovery) epic, so the operator can follow it directly. The
@@ -10,14 +10,9 @@ the items below are the ones that need a **human** (the operator / a maintainer
 boundaries, or manual demonstrations that automated CI cannot substitute for.
 
 Recorded 2026-12-19 against `feat/f6-integration-recovery` (worktree clean).
-The F6-3 **code** fix is `9decfe1`, its task record `2820b34`, and this guide +
-ledger refresh `e04b490` — so the branch HEAD is
-`e04b4909a250c85338d7934fe16e92d68c05b3bc` (**3 commits ahead** of `origin`,
-all unpushed until the F6-3 verdict). The re-review is obtained at the **branch
+The F6-3 fix was recorded at `9decfe1`. The re-review is obtained at the **branch
 HEAD when it is sent** — re-read it with `git rev-parse HEAD` at send time and
-use that exact SHA. Companion records:
-[F6-3 task record](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-3-conflict-resolution-proposals.md) and the
-[status ledger](status.md).
+use that exact SHA.
 
 ---
 
@@ -36,7 +31,7 @@ use that exact SHA. Companion records:
   (`file_create`↔`file_edit`) **and refusing** the unrepresentable
   conflicting-kind case with an actionable typed conflict; three regression
   tests cover both cases through the recorded base identity and the derived
-  apply-plan kind. Task record updated in `2820b34`.
+  apply-plan kind.
 - **Verification (actual, this HEAD):**
   - F6-3 suites: **127 passed | 1 skipped** (the skip is the POSIX-only
     `O_NONBLOCK`/`O_NOFOLLOW` flag assertion, `skipIf(win32)`).
@@ -179,8 +174,7 @@ re-review is sent to the Tech Lead (reviewer pane **t20**) at the branch HEAD
 
    For a fail, `type` is `REVIEW_FAILED` and `findings` is a non-empty array of
    `{"detail": "…"}`. Set `commit_sha` to `git rev-parse HEAD` **at send time**
-   (the F6-3 code is unchanged since `9decfe1`; the HEAD now also carries the
-   task record `2820b34` and this guide `e04b490`). The request body should:
+   (the F6-3 code is unchanged since `9decfe1`). The request body should:
    name the branch (`feat/f6-integration-recovery`) and that exact commit; summarize the
    `efc9fd61` remediation (re-derived operation kind + conflicting-kind refusal,
    3 regression tests); cite the test evidence (F6-3 suites 127 passed / full
@@ -308,11 +302,10 @@ loop, dispatched by the driver.
 | Worktree                   | `D:\DEV\ai-command-center-port\workflows\f6`                                                |
 | Branch                     | `feat/f6-integration-recovery`                                                              |
 | Review HEAD                | branch HEAD at send time — `git rev-parse HEAD` (now `e04b490…`; F6-3 code `9decfe1`)       |
-| Unpushed commits           | `9decfe1` (fix), `2820b34` (F6-3 docs), `e04b490` (guide + ledger) — **3 ahead**            |
 | PR                         | #25 (`bormoley1983/ai-command-center-port`)                                                 |
 | Mailbox                    | `C:\Users\localadmin\AppData\Local\HerdrFlows\F6-mailbox`                                   |
 | Runs state                 | `C:\Users\localadmin\AppData\Local\HerdrFlows\runs\f6\state`                                |
 | Orphan (Gap A)             | `…\runs\f6\state\0004\attempt-3\started.json` (`5d08c7d9…`)                                 |
 | Developer / reviewer panes | t33 / t20                                                                                   |
 | Flow entry point           | `D:\DEV\_Tools_\herdr-flow\flow.ps1`                                                        |
-| Ledger                     | [docs/dev/status.md](status.md) · [F6-3 task record](https://github.com/bormoley1983/ai-command-center-port/blob/8f8223add6fdaf6d392f7f8a49f9d2f88208d521/docs/dev/f6-3-conflict-resolution-proposals.md) |
+| Ledger                     | [docs/dev/status.md](status.md) |

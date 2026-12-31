@@ -4,9 +4,9 @@
 - Source checkout / fork: https://github.com/bormoley1983/ai-command-center
 - Port repository: https://github.com/bormoley1983/ai-command-center-port
 - Reviewed source revision: [`91cad1c8f82579df35cc81f33a08ed49f6217dbd`](https://github.com/bormoley1983/ai-command-center/tree/91cad1c8f82579df35cc81f33a08ed49f6217dbd)
-- Original license: Apache License 2.0; see [LICENSE](../LICENSE). Retain source copyright, license and attribution notices in copied or adapted material. Check for additional notices when importing files or dependencies.
+- Original license: Apache License 2.0; see [LICENSE](../../LICENSE). Retain source copyright, license and attribution notices in copied or adapted material. Check for additional notices when importing files or dependencies.
 
-The [reference documentation](reference/README.md) is a snapshot copied from the source checkout, including its working-tree documentation. Its claims describe the reviewed revision and proposed port; they need verification against source and compatibility tests. The snapshot includes a historical handoff whose machine-specific paths, counts, and status should not be treated as current port-repository state. The latest source checkout may differ from the reviewed revision.
+The [reference documentation](../reference/README.md) is a snapshot copied from the source checkout, including its working-tree documentation. Its claims describe the reviewed revision and proposed port; they need verification against source and compatibility tests. The snapshot includes a historical handoff whose machine-specific paths, counts, and status should not be treated as current port-repository state. The latest source checkout may differ from the reviewed revision.
 
 ## Updating the reference
 

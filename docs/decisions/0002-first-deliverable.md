@@ -1,6 +1,6 @@
 # ADR 0002 — First deliverable implementation baseline
 
-Status: planned implementation baseline, awaiting independent review and validation. The [product direction](0001-project-direction.md) and [owner Q&A](../first-deliverable-qa.md) establish scope. The [technical specification](../first-deliverable-pack/technical-specification.md) contains contract details and proposed numeric defaults. The [development plan](../first-deliverable-pack/development-plan.md) defines the evidence needed to ship.
+Status: planned implementation baseline, awaiting independent review and validation. The [product direction](0001-project-direction.md) and [owner Q&A](../first-deliverable-pack/first-deliverable-qa.md) establish scope. The [technical specification](../first-deliverable-pack/technical-specification.md) contains contract details and proposed numeric defaults. The [development plan](../first-deliverable-pack/development-plan.md) defines the evidence needed to ship.
 
 | Area | Baseline choice | Validation or follow-up |
 | --- | --- | --- |

@@ -7,7 +7,7 @@
  * The provider endpoint is NOT configured in the E2E environment (the
  * deterministic fake is a test double wired in unit/integration tests;
  * a real configured LiteLLM run is M0-03's manual Windows demonstration,
- * documented in docs/f3-provider-evidence.md). That is exactly the
+ * documented in docs/test-results/f3-provider-evidence.md). That is exactly the
  * actionable precondition the panel must surface — asserted here.
  *
  * The suite shares one throwaway database across spec files and runs

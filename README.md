@@ -18,8 +18,8 @@ Open http://127.0.0.1:3000 and sign in. On Windows PowerShell, use `npm.cmd` in 
 
 ## Start here
 
-1. [Source and provenance](docs/source-reference.md) identifies the original project, reviewed revision, and documentation snapshot.
-2. [Port map](docs/port-map.md) maps source components to proposed work and acceptance evidence.
+1. [Source and provenance](docs/source-analysis/source-reference.md) identifies the original project, reviewed revision, and documentation snapshot.
+2. [Port map](docs/source-analysis/port-map.md) maps source components to proposed work and acceptance evidence.
 3. [First deliverable pack](docs/first-deliverable-pack/README.md) defines the M0 implementation contracts, patch order and acceptance evidence. The [development backlog](docs/backlog.md) tracks M0 and subsequent milestones.
 4. [Compatibility and verification](docs/compatibility.md) specifies the contract tests and security requirements.
 5. [Architecture decisions](docs/decisions/0001-project-direction.md) records what is proposed and what remains undecided.
@@ -30,7 +30,7 @@ The reference documentation describes source revision `91cad1c8f82579df35cc81f33
 
 ## Relationship to the source
 
-The original project remains independently usable. Preserve attribution and applicable Apache-2.0 notices when copying or adapting source. See [source and provenance](docs/source-reference.md) and [LICENSE](LICENSE). This repository is not represented as an official upstream project.
+The original project remains independently usable. Preserve attribution and applicable Apache-2.0 notices when copying or adapting source. See [source and provenance](docs/source-analysis/source-reference.md) and [LICENSE](LICENSE). This repository is not represented as an official upstream project.
 
 ## Development status
 

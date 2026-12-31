@@ -1,6 +1,6 @@
 /**
  * Board view (F2) — the real board that replaces the F0 spike
- * (docs/ui-spike-decisions.md is the binding input; patterns referenced
+ * (docs/ui-design/ui-spike-decisions.md is the binding input; patterns referenced
  * as K#/A# below).
  *
  * Structure (K11): one component, two screens —

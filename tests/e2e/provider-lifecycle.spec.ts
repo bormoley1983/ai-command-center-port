@@ -13,7 +13,7 @@
  * API from the browser context -> create card + run through the UI ->
  * start planning against the real model -> observe plan revision or
  * provider failure -> approve the plan if one was produced. The
- * evidence record (docs/f6-6-open-gates-evidence.md) states precisely
+ * evidence record (docs/test-results/f6/f6-6-open-gates-evidence.md) states precisely
  * how far the lifecycle got; a fail-closed provider failure is a
  * legitimate, recorded outcome, not a skipped test.
  */

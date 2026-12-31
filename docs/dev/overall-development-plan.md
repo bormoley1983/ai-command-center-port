@@ -1,6 +1,6 @@
 # Overall development plan
 
-**P01 through P09 implementation PRs have merged.** The [task archive](status.md#completed-implementation-tasks) lists the delivered scope. The browser journey still needs verification with local LiteLLM and both optional CLIs disabled.
+**P01 through P09 implementation PRs have merged.** The browser journey still needs verification with local LiteLLM and both optional CLIs disabled.
 
 [Ordered PR queue](../post-m1-design/delivery.md) / [29-workflow index](../post-m1-design/README.md#coverage-index) / [Product scope](../specification.md) / [Acceptance backlog](../backlog.md)
 
@@ -9,13 +9,13 @@
 | Item | Development status | Integration and release evidence |
 | --- | --- | --- |
 | F0-F6 and M1-0 | Merged | [Implementation checkpoint](roadmap-checkpoint.md) |
-| M1-6 | Handoff merged in [#33](https://github.com/bormoley1983/ai-command-center-port/pull/33) | [Recorded evidence](m1-6-release-evidence.md) holds M1a and production M1b pending prerequisites. |
-| H0 / P01 | **P01 complete** per project owner. Authenticated provider setup and readiness. | [PR #37](https://github.com/bormoley1983/ai-command-center-port/pull/37) and its [H0 inventory](https://github.com/bormoley1983/ai-command-center-port/blob/9e3ba27b5e120d4a811a6d8828365a9eb2a0d9ac/docs/dev/post-m1-h0-p01.md) track integration and remaining live checks. |
+| M1-6 | Handoff merged in [#33](https://github.com/bormoley1983/ai-command-center-port/pull/33) | [Recorded evidence](../test-results/m1-6-release-evidence.md) holds M1a and production M1b pending prerequisites. |
+| H0 / P01 | **P01 complete** per project owner. Authenticated provider setup and readiness. | [Release evidence](../test-results/m1-6-release-evidence.md) tracks remaining live checks. |
 | P02 | Done in #39. Card creation, assignment, launch and board mode. | [Launch transaction](../post-m1-design/contracts.md#launch-transaction) and [mode cases](../post-m1-design/start-mode.md#required-tests) |
-| P03–P09 | Implementation logs archived, including P08 D3a through D3c. | [Merged PRs and remaining checks](status.md#completed-implementation-tasks) |
+| P03–P09 | Done, including P08 D3a through D3c. | [Remaining checks](status.md#open-verification) |
 | M2 S1–S5 | Merged in #48, #51 and #54. | [Acceptance backlog](../backlog.md) |
 | D7a/D7b and D6a | Shortcuts and appearance merged in #50. Archive and restore merged in #55. | [Acceptance backlog](../backlog.md) |
-| R3 | Offline gate and fixture merged in #53. | [Operator rehearsal pending](r3-offline-rehearsal.md) |
+| R3 | Offline gate and fixture merged in #53. | [Operator rehearsal pending](../test-results/r3-offline-rehearsal.md) |
 
 Update this table when an implementation changes status. Link the integration PR and evidence separately. Keep the original acceptance item open until its checks pass on the integrated candidate. For each release record the revision, supported modes, operator evidence and independent review.
 

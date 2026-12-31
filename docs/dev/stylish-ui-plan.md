@@ -309,5 +309,4 @@ work rather than hiding it with client-only assumptions or success-shaped UI.
 
 Track implementation by adding an unchecked UI milestone item after M0 or in
 the active product backlog, and update it only after a merged PR and evidence.
-Completed UI slices must move their task logs to `docs/dev/done/`, while this
-plan remains in the active development location.
+Keep this plan active while UI work remains open.

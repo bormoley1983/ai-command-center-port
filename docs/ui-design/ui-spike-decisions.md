@@ -1,11 +1,11 @@
 # UI spike — upstream board interaction decisions (F0 / backlog U2)
 
 Date: 2026-12-05
-Upstream reference: [nvlab-pro/ai-command-center @ 91cad1c](https://github.com/nvlab-pro/ai-command-center/tree/91cad1c8f82579df35cc81f33a08ed49f6217dbd/Resources/Mobile) (`index.html`, `app.js` 513 lines, `app.css`, `manifest.webmanifest`). Reviewed revision is the snapshot named in [source reference](source-reference.md).
+Upstream reference: [nvlab-pro/ai-command-center @ 91cad1c](https://github.com/nvlab-pro/ai-command-center/tree/91cad1c8f82579df35cc81f33a08ed49f6217dbd/Resources/Mobile) (`index.html`, `app.js` 513 lines, `app.css`, `manifest.webmanifest`). Reviewed revision is the snapshot named in [source reference](../source-analysis/source-reference.md).
 
 Scope: validate upstream board and retry interaction patterns for the port's
 same-origin browser UI and record keep/adapt/reject decisions, per the
-development plan (F0) and [source reuse plan](source-reuse.md) ("Existing web
+development plan (F0) and [source reuse plan](../source-analysis/source-reuse.md) ("Existing web
 UI: adapt interaction patterns and fixtures"). No upstream code was copied;
 this is behavioral analysis. Any F1/F2 code adapted from these patterns must
 record attribution here (Apache-2.0, upstream revision above).
@@ -134,5 +134,5 @@ endpoint together; the decision table above is the binding input.
 No source files were copied or translated in this spike. If F1/F2 code
 derives from the patterns above, add entries to the attribution ledger with
 upstream URL, revision `91cad1c8f82579df35cc81f33a08ed49f6217dbd`, file
-paths and modifications, per [source reuse plan](source-reuse.md) and the
-Apache-2.0 notices in [LICENSE](../LICENSE).
+paths and modifications, per [source reuse plan](../source-analysis/source-reuse.md) and the
+Apache-2.0 notices in [LICENSE](../../LICENSE).

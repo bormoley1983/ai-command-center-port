@@ -2,7 +2,7 @@
 
 ## Scope and source
 
-Follow [the product specification](docs/specification.md), [implementation backlog](docs/backlog.md), and relevant accepted decisions in `docs/decisions/`. Use [source provenance](docs/source-reference.md), [port map](docs/port-map.md), [source comparison](docs/source-comparison.md) and [reuse plan](docs/source-reuse.md) to understand and attribute upstream behavior. The reference snapshot is historical analysis, not an overriding specification. Preserve applicable licenses and notices. Do not claim compatibility without evidence.
+Follow [the product specification](docs/specification.md), [implementation backlog](docs/backlog.md), and relevant accepted decisions in `docs/decisions/`. Use [source provenance](docs/source-analysis/source-reference.md), [port map](docs/source-analysis/port-map.md), [source comparison](docs/source-analysis/source-comparison.md) and [reuse plan](docs/source-analysis/source-reuse.md) to understand and attribute upstream behavior. The reference snapshot is historical analysis, not an overriding specification. Preserve applicable licenses and notices. Do not claim compatibility without evidence.
 
 ## Branch and pull request workflow
 

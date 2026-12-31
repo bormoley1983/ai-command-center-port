@@ -57,6 +57,6 @@ re-verified at this HEAD (not merely inherited from earlier slices).
 - Linux/macOS restart behavior is not verified (Windows only).
 
 These gaps stay open and tracked in
-`docs/f6-6-closeout-followups.md` (M0-09 real crash continuation).
+`docs/test-results/f6/f6-6-closeout-followups.md` (M0-09 real crash continuation).
 No claim of exactly-once crash recovery is made anywhere on the
 basis of this record.
