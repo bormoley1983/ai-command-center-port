@@ -145,15 +145,41 @@ describe('applyMetricsFilters — time filter (closed window over createdAt)', (
     expect(applyMetricsFilters(runs, { from: T1 }).map((r) => r.runId)).toEqual(['middle', 'late']);
   });
 
-  it('to selects the run created at-or-before the bound (inclusive)', () => {
-    expect(applyMetricsFilters(runs, { to: T1 }).map((r) => r.runId)).toEqual(['early', 'middle']);
+  it('to is EXCLUSIVE (half-open [from, to))', () => {
+    expect(applyMetricsFilters(runs, { to: T1 }).map((r) => r.runId)).toEqual(['early']);
+    expect(applyMetricsFilters(runs, { from: T0, to: T1 }).map((r) => r.runId)).toEqual(['early']);
   });
 
-  it('from+to form the closed window', () => {
-    expect(applyMetricsFilters(runs, { from: T0, to: T1 }).map((r) => r.runId)).toEqual([
-      'early',
+  it('agent/service narrow invocations, runId selects one run, bad timeZone is refused', async () => {
+    const { parseMetricsFilters } = await import('../../src/server/metrics/filters.js');
+    const withInv = runs.map((r) => ({
+      ...r,
+      invocations: [
+        {
+          invocationId: 'i1',
+          model: 'm',
+          agent: 'worker',
+          service: 'svc-1',
+          usage: {
+            status: 'missing',
+            cost: null,
+            currency: null,
+            promptTokens: null,
+            completionTokens: null,
+            totalTokens: null,
+          } as never,
+        },
+      ],
+    }));
+    const narrowed = applyMetricsFilters(withInv, { agent: 'reviewer' });
+    expect(narrowed[0]!.invocations).toEqual([]);
+    expect(applyMetricsFilters(withInv, { runId: 'middle' }).map((r) => r.runId)).toEqual([
       'middle',
     ]);
+    expect(parseMetricsFilters({ timeZone: 'America/New_York' })).toEqual({
+      timeZone: 'America/New_York',
+    });
+    expect(() => parseMetricsFilters({ timeZone: 'Nope/Zone' })).toThrow(MetricsFilterError);
   });
 
   it('a window matching nothing yields empty (never all)', () => {
@@ -300,14 +326,14 @@ describe('filterFlowIssueRows — project + time filters', () => {
     ).not.toContain('r3');
   });
 
-  it('the time window uses the opening-or-resolution evidence (inclusive)', () => {
+  it('the time window uses the opening-or-resolution evidence (half-open)', () => {
     expect(filterFlowIssueRows(rows, { from: T1 }, runProject).map((r) => r.issueId)).toEqual([
       'fi-2',
       null,
     ]);
+    // `to` is exclusive: the row opened exactly at T1 is outside [.., T1).
     expect(filterFlowIssueRows(rows, { to: T1 }, runProject).map((r) => r.issueId)).toEqual([
       'fi-1',
-      null,
     ]);
   });
 

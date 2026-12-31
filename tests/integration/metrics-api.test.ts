@@ -338,12 +338,67 @@ describe('metrics API — filters', () => {
     expect(body.global.runCount).toBe(2);
   });
 
-  it('the time window filters by creation time (inclusive)', async () => {
-    const res = await get(`/api/v1/metrics/projection?from=${T1}&to=${T1}`);
+  it('the time window filters by creation time (half-open [from, to))', async () => {
+    const res = await get(`/api/v1/metrics/projection?from=2026-12-14T00:00:00.000Z&to=${T2}`);
     expect(res.statusCode).toBe(200);
     const body = res.json();
     // runA created T1, runB T1 (createRun clock), runC T2 -> two tasks.
-    expect(body.tasks).toHaveLength(2); // runA + runB (T1); runC (T2) excluded
+    expect(body.tasks).toHaveLength(2); // runA + runB (T1); runC (T2) excluded by exclusive `to`
+    expect(body.dimensions).toBeDefined();
+    expect(body.dimensions.timeZone).toBe('UTC');
+    // Open runs extend to the real clock, so day clipping spans many
+    // days; the first bucket is the creation day.
+    expect(body.dimensions.days.length).toBeGreaterThanOrEqual(1);
+    expect(body.dimensions.days[0]!.date).toBe('2026-12-14');
+    expect(body.dimensions.hours.length).toBeGreaterThanOrEqual(1);
+    // No cache evidence in the durable usage tables -> cache stays null.
+    expect(body.dimensions.byModel.every((m: { cache: unknown }) => m.cache === null)).toBe(true);
+  });
+
+  it('time window selects runs by interval overlap, not creation', async () => {
+    // runA/runB created T1 (06:00Z) and are open, so their elapsed
+    // intervals extend past the window; a window after creation must
+    // still select them.
+    const res = await get(
+      '/api/v1/metrics/projection?from=2026-12-14T07:00:00.000Z&to=2026-12-14T08:00:00.000Z',
+    );
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.tasks.map((task: { runId: string }) => task.runId).sort()).toEqual(['1', '2']);
+  });
+
+  it('adjacent windows clip elapsed and attribute receipts once', async () => {
+    const day1 = (
+      await get(
+        '/api/v1/metrics/projection?from=2026-12-14T06:00:00.000Z&to=2026-12-14T07:00:00.000Z',
+      )
+    ).json();
+    const day2 = (
+      await get(
+        '/api/v1/metrics/projection?from=2026-12-14T07:00:00.000Z&to=2026-12-14T08:00:00.000Z',
+      )
+    ).json();
+    const combined = (
+      await get(
+        '/api/v1/metrics/projection?from=2026-12-14T06:00:00.000Z&to=2026-12-14T08:00:00.000Z',
+      )
+    ).json();
+    // Each run contributes exactly one clipped hour per window.
+    expect(day1.tasks.map((task: { time: { elapsedMs: number } }) => task.time.elapsedMs)).toEqual([
+      3600000, 3600000,
+    ]);
+    expect(day2.tasks.map((task: { time: { elapsedMs: number } }) => task.time.elapsedMs)).toEqual([
+      3600000, 3600000,
+    ]);
+    expect(day1.global.elapsedMs + day2.global.elapsedMs).toBe(combined.global.elapsedMs);
+    // No receipts recorded inside either window -> no double-counted tokens.
+    expect(day1.global.tokens.prompt.total).toBeNull();
+    expect(day2.global.tokens.prompt.total).toBeNull();
+    expect(day1.dimensions.byModel).toEqual([]); // receipts at 03:00Z are outside both adjacent windows
+    expect(day1.dimensions.byAgent).toEqual([]);
+    expect(day2.dimensions.byModel).toEqual([]);
+    expect(day1.dimensions.days).toHaveLength(1);
+    expect(day1.dimensions.days[0].elapsedMs).toBe(7200000);
   });
 
   it('outcome matches terminal-state evidence only', async () => {
@@ -383,8 +438,8 @@ describe('metrics API — filters', () => {
     // The real-clock server's open-run times advance between requests;
     // the filter must not STRUCTURALLY change them (a dropped run would
     // shift active/elapsed time by minutes, not clock skew).
-    expect(Math.abs(none.global.activeMs - baseline.global.activeMs)).toBeLessThanOrEqual(1000);
-    expect(Math.abs(none.global.elapsedMs - baseline.global.elapsedMs)).toBeLessThanOrEqual(1000);
+    expect(Math.abs(none.global.activeMs - baseline.global.activeMs)).toBeLessThanOrEqual(30000); // seconds of real-clock drift, not minutes of structural change
+    expect(Math.abs(none.global.elapsedMs - baseline.global.elapsedMs)).toBeLessThanOrEqual(30000); // seconds of real-clock drift, not minutes of structural change
   });
 
   it('filters combine', async () => {

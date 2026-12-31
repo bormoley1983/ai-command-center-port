@@ -37,12 +37,14 @@ import { requireSession } from './auth.js';
 import type { SessionDeps } from '../auth/sessions.js';
 import { readFlowIssueSnapshot, readMetricsInputs } from '../metrics/adapter.js';
 import { projectMetrics } from '../metrics/projection.js';
+import { buildDimensions } from '../metrics/dimensions.js';
 import { buildFlowIssueView } from '../metrics/flow-issues.js';
 import {
   applyMetricsFilters,
   filterFlowIssueRows,
   parseFlowIssueFilters,
   parseMetricsFilters,
+  taskOverlapsWindow,
 } from '../metrics/filters.js';
 
 export interface MetricsRoutesOptions {
@@ -61,8 +63,31 @@ export async function metricsRoutes(
 
   server.get('/api/v1/metrics/projection', { preHandler: guard }, async (request) => {
     const filters = parseMetricsFilters(request.query);
-    const inputs = applyMetricsFilters(readMetricsInputs(options.db), filters);
-    return projectMetrics(inputs, nowIso());
+    // Window selection happens on projected INTERVALS (a run crossing
+    // midnight is selected by both adjacent days), not on creation time.
+    const { from, to, ...rest } = filters;
+    const inputs = applyMetricsFilters(readMetricsInputs(options.db), rest);
+    const first = projectMetrics(inputs, nowIso());
+    const selectedTasks =
+      from === undefined && to === undefined
+        ? first.tasks
+        : first.tasks.filter((task) => taskOverlapsWindow(task, from, to));
+    const selectedIds = new Set(selectedTasks.map((task) => task.runId));
+    const selectedInputs = inputs.filter((input) => selectedIds.has(input.runId));
+    // Re-project the selected subset WITH the window so elapsed/active
+    // clip and receipts attribute once by recordedAt.
+    const window = from === undefined && to === undefined ? undefined : { from, to };
+    const projection = projectMetrics(selectedInputs, nowIso(), window);
+    return {
+      ...projection,
+      dimensions: buildDimensions(
+        selectedInputs,
+        projection.tasks,
+        filters.timeZone ?? 'UTC',
+        nowIso(),
+        window,
+      ),
+    };
   });
 
   server.get('/api/v1/metrics/flow-issues', { preHandler: guard }, async (request) => {

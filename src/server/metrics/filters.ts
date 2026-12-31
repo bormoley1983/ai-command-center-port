@@ -29,8 +29,9 @@
  * values and unparseable date bounds — each with the typed 400
  * {@link MetricsFilterError} the F0 error contract maps.
  */
-import type { ProjectedRunInput } from './projection.js';
+import type { ProjectedRunInput, TaskMetrics } from './projection.js';
 import type { FlowIssueViewRow } from './flow-issues.js';
+import { validateTimeZone } from './dimensions.js';
 
 /** The typed 400 the filter layer throws (the F0 error contract maps it). */
 export class MetricsFilterError extends Error {
@@ -48,16 +49,34 @@ export interface MetricsFilters {
   projectId?: string;
   /** Inclusive lower bound over the run's creation time (ISO). */
   from?: string;
-  /** Inclusive upper bound over the run's creation time (ISO). */
+  /** EXCLUSIVE upper bound over the run's creation time (half-open [from, to)). */
   to?: string;
   /** Invocation route model (narrows invocations, never runs). */
   model?: string;
   /** Exact run-outcome match (terminal-state evidence only). */
   outcome?: string;
+  /** D6b: invocation agent/role (narrows invocations, never runs). */
+  agent?: string;
+  /** D6b: service instance (narrows invocations, never runs). */
+  service?: string;
+  /** D6b: exact run id (task deep link). */
+  runId?: string;
+  /** D6b: IANA time zone for day/hour bucketing. */
+  timeZone?: string;
 }
 
 /** The known projection filter query parameters. */
-const PROJECTION_FILTER_KEYS = ['projectId', 'from', 'to', 'model', 'outcome'] as const;
+const PROJECTION_FILTER_KEYS = [
+  'projectId',
+  'from',
+  'to',
+  'model',
+  'outcome',
+  'agent',
+  'service',
+  'runId',
+  'timeZone',
+] as const;
 
 /** The date-bounded filter parameters (must parse as timestamps). */
 const DATE_BOUND_KEYS = new Set<string>(['from', 'to']);
@@ -92,6 +111,11 @@ export function parseMetricsFilters(query: unknown): MetricsFilters {
         `metrics filter '${key}' must be a valid date bound, got '${value}'`,
       );
     }
+    if (key === 'timeZone' && !validateTimeZone(value)) {
+      throw new MetricsFilterError(
+        `metrics filter 'timeZone' must be a valid IANA zone, got '${value}'`,
+      );
+    }
     (filters as Record<string, string>)[key] = value;
   }
   return filters;
@@ -110,8 +134,8 @@ function withinCreationWindow(
   if (from !== undefined && createdMs < Date.parse(from)) {
     return false;
   }
-  if (to !== undefined && createdMs > Date.parse(to)) {
-    return false;
+  if (to !== undefined && createdMs >= Date.parse(to)) {
+    return false; // half-open [from, to)
   }
   return true;
 }
@@ -139,11 +163,25 @@ export function applyMetricsFilters(
     // Evidence-only: `outcome` absent/null never equals the filter.
     selected = selected.filter((run) => run.outcome === filters.outcome);
   }
-  if (filters.model !== undefined) {
-    selected = selected.map((run) => ({
+  if (filters.runId !== undefined) {
+    selected = selected.filter((run) => run.runId === filters.runId);
+  }
+  const narrow = (
+    field: 'model' | 'agent' | 'service',
+    wanted: string,
+  ): readonly ProjectedRunInput[] =>
+    selected.map((run) => ({
       ...run,
-      invocations: run.invocations.filter((invocation) => invocation.model === filters.model),
+      invocations: run.invocations.filter((invocation) => invocation[field] === wanted),
     }));
+  if (filters.model !== undefined) {
+    selected = narrow('model', filters.model);
+  }
+  if (filters.agent !== undefined) {
+    selected = narrow('agent', filters.agent);
+  }
+  if (filters.service !== undefined) {
+    selected = narrow('service', filters.service);
   }
   return selected;
 }
@@ -228,8 +266,28 @@ export function filterFlowIssueRows(
         return false; // no timestamp evidence -> never matches a time filter
       }
       const atMs = Date.parse(evidence);
-      return Number.isFinite(atMs) && atMs >= fromMs && atMs <= toMs;
+      return Number.isFinite(atMs) && atMs >= fromMs && atMs < toMs; // half-open [from, to)
     });
   }
   return selected;
+}
+
+export function taskOverlapsWindow(task: TaskMetrics, from?: string, to?: string): boolean {
+  if (from === undefined && to === undefined) {
+    return true;
+  }
+  const iv = task.time.elapsedInterval;
+  const start = iv ? Date.parse(iv.startedAt) : Date.parse(task.createdAt);
+  const end = iv ? Date.parse(iv.endedAt) : start + task.time.elapsedMs;
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    return false;
+  }
+  // Half-open overlap of [start, end) with [from, to).
+  if (from !== undefined && end <= Date.parse(from)) {
+    return false;
+  }
+  if (to !== undefined && start >= Date.parse(to)) {
+    return false;
+  }
+  return true;
 }

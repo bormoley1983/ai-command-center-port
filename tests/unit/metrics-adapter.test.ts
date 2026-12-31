@@ -392,6 +392,7 @@ describe('readMetricsInputs — durable usage (version 27)', () => {
           promptTokens: null,
           completionTokens: null,
           totalTokens: null,
+          recordedAt: '2026-12-14T03:00:00.000Z',
         },
       ],
       [
@@ -414,6 +415,7 @@ describe('readMetricsInputs — durable usage (version 27)', () => {
           promptTokens: 100,
           completionTokens: 50,
           totalTokens: 150,
+          recordedAt: '2026-12-14T03:00:00.000Z',
         },
       ],
     ]);
@@ -499,6 +501,7 @@ describe('readMetricsInputs — durable usage (version 27)', () => {
         promptTokens: 7,
         completionTokens: 3,
         totalTokens: 10,
+        recordedAt: '2026-12-14T03:00:00.000Z',
       });
     } finally {
       reopened.close();
@@ -685,5 +688,45 @@ describe('readRunProjectMap — run -> project attribution', () => {
     const runId = newRun(cardId, projectId, 'map run');
     const map = readRunProjectMap(app);
     expect(map.get(String(runId))).toBe(String(projectId));
+  });
+});
+
+describe('readMetricsInputs — worker-inclusive D6b projection', () => {
+  function insertHandoff(id: string, runId: number, terminalAt: string | null): void {
+    app
+      .statement(
+        `INSERT INTO worker_handoffs (id, run_id, proposal_id, proposal_digest, plan_revision_id, role, route_alias, route_model, route_classification, operator_confirmed_local, settings_revision, status, dispatched_at, terminal_at, service_instance)
+         VALUES (?, ?, 'p-1', 'd-1', 1, 'worker', 'alias', 'worker-model', 'class', 1, 1, 'completed', '2026-12-14T01:00:00.000Z', ?, 'svc-9')`,
+      )
+      .run(id, runId, terminalAt);
+  }
+  it('projects worker handoffs with recorded/missing/invalid usage, skipping unknown runs', () => {
+    const { projectId, cardId } = insertProjectCard();
+    const runId = newRun(cardId, projectId, 'worker run');
+    insertHandoff('h-recorded', runId, '2026-12-14T02:00:00.000Z');
+    insertHandoff('h-missing', runId, null);
+    insertHandoff('h-invalid', runId, '2026-12-14T03:00:00.000Z');
+    insertHandoff('h-unknown-run', 99999, '2026-12-14T02:00:00.000Z');
+    app
+      .statement(
+        `INSERT INTO worker_handoff_usage (handoff_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency, recorded_at) VALUES ('h-recorded', 'recorded', 100, 20, 120, 0.1, 'USD', '2026-12-14T02:00:00.000Z')`,
+      )
+      .run();
+    app
+      .statement(
+        `INSERT INTO worker_handoff_usage (handoff_id, status, recorded_at) VALUES ('h-invalid', 'invalid', '2026-12-14T03:00:00.000Z')`,
+      )
+      .run();
+    const input = readMetricsInputs(app).find((r) => r.runId === String(runId))!;
+    const byId = new Map(input.invocations.map((i) => [i.invocationId, i]));
+    expect(byId.get('h-recorded')!.usage).toMatchObject({ status: 'reported', totalTokens: 120 });
+    expect(byId.get('h-recorded')).toMatchObject({
+      agent: 'worker',
+      service: 'svc-9',
+      endedAt: '2026-12-14T02:00:00.000Z',
+    });
+    expect(byId.get('h-missing')!.usage.status).toBe('missing');
+    expect(byId.get('h-invalid')!.usage.status).toBe('invalid-cost');
+    expect(byId.has('h-unknown-run')).toBe(false);
   });
 });

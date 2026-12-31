@@ -72,6 +72,62 @@ export interface MetricsProjection {
   tasks: TaskMetrics[];
   projects: ScopeMetrics[];
   global: ScopeMetrics;
+  dimensions?: Dimensions;
+}
+
+export interface DimensionGroup {
+  key: string;
+  invocationCount: number;
+  runCount: number;
+  tokenTotal: number | null;
+  knownTokenCount: number;
+  unknownTokenCount: number;
+}
+
+export interface ModelTokens {
+  model: string;
+  tokens: TokenTotals;
+  cache: { read: TokenFieldTotals; write: TokenFieldTotals } | null;
+}
+
+export interface DayBucket {
+  date: string;
+  offset: string;
+  runIds: string[];
+  runCount: number;
+  elapsedMs: number;
+  activeMs: number;
+  startUtc: string;
+  endUtc: string;
+}
+
+export interface HourBucket {
+  date: string;
+  hour: number;
+  offset: string;
+  runIds: string[];
+  runCount: number;
+  elapsedMs: number;
+  activeMs: number;
+}
+
+export interface Dimensions {
+  timeZone: string;
+  days: DayBucket[];
+  hours: HourBucket[];
+  byAgent: DimensionGroup[];
+  byService: DimensionGroup[];
+  byModel: ModelTokens[];
+  workTime: {
+    elapsedMs: number;
+    activeMs: number;
+    aggregateWorkerMs: number;
+    invocationCount: number;
+    unknownDurationCount: number;
+    partialRunCount: number;
+  };
+  topByElapsed: TaskMetrics[];
+  topByTokens: TaskMetrics[];
 }
 
 export interface FlowIssueRow {
@@ -96,6 +152,10 @@ export interface ProjectionFilters {
   to?: string;
   model?: string;
   outcome?: string;
+  agent?: string;
+  service?: string;
+  runId?: string;
+  timeZone?: string;
 }
 
 /** Flow-issue filter query. */
