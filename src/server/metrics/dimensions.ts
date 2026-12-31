@@ -422,10 +422,37 @@ export interface ModelTokens {
   cache: { read: TokenFieldTotals; write: TokenFieldTotals } | null;
 }
 
-export function tokensByModel(runs: readonly ProjectedRunInput[]): ModelTokens[] {
+export type DimensionsWindow = { from?: string; to?: string };
+
+/** Same half-open receipt rule as projection.ts: a receipt with a
+ * recordedAt outside the window is excluded; receipts without one are kept. */
+function receiptInWindow(inv: ProjectedInvocation, window?: DimensionsWindow): boolean {
+  if (!window || (window.from === undefined && window.to === undefined)) {
+    return true;
+  }
+  const recordedAt = inv.usage.recordedAt;
+  if (recordedAt === undefined) {
+    return true;
+  }
+  const ms = Date.parse(recordedAt);
+  if (window.from !== undefined && ms < Date.parse(window.from)) {
+    return false;
+  }
+  if (window.to !== undefined && ms >= Date.parse(window.to)) {
+    return false;
+  }
+  return true;
+}
+
+export function tokensByModel(
+  runs: readonly ProjectedRunInput[],
+  window?: DimensionsWindow,
+): ModelTokens[] {
   const byModel = new Map<string, ProjectedInvocation[]>();
   for (const run of runs) {
-    for (const inv of distinctInvocations(run.invocations)) {
+    for (const inv of distinctInvocations(run.invocations).filter((i) =>
+      receiptInWindow(i, window),
+    )) {
       const model = inv.model ?? 'unknown';
       const list = byModel.get(model) ?? [];
       list.push(inv);
@@ -460,10 +487,13 @@ export interface DimensionGroup {
 function groupBy(
   runs: readonly ProjectedRunInput[],
   pick: (inv: ProjectedInvocation) => string | null | undefined,
+  window?: DimensionsWindow,
 ): DimensionGroup[] {
   const byKey = new Map<string, { invocations: ProjectedInvocation[]; runIds: Set<string> }>();
   for (const run of runs) {
-    for (const inv of distinctInvocations(run.invocations)) {
+    for (const inv of distinctInvocations(run.invocations).filter((i) =>
+      receiptInWindow(i, window),
+    )) {
       const picked = pick(inv);
       const key = picked === undefined || picked === null || picked === '' ? 'unknown' : picked;
       const entry = byKey.get(key) ?? { invocations: [], runIds: new Set<string>() };
@@ -511,9 +541,9 @@ export function buildDimensions(
     timeZone,
     days: bucketByDay(tasks, timeZone),
     hours: bucketByHour(tasks, timeZone),
-    byAgent: groupBy(runs, (inv) => inv.agent),
-    byService: groupBy(runs, (inv) => inv.service),
-    byModel: tokensByModel(runs),
+    byAgent: groupBy(runs, (inv) => inv.agent, window),
+    byService: groupBy(runs, (inv) => inv.service, window),
+    byModel: tokensByModel(runs, window),
     workTime: {
       ...wt,
       elapsedMs: tasks.reduce((a, t) => a + t.time.elapsedMs, 0),

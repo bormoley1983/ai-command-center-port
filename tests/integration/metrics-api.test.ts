@@ -394,6 +394,9 @@ describe('metrics API — filters', () => {
     // No receipts recorded inside either window -> no double-counted tokens.
     expect(day1.global.tokens.prompt.total).toBeNull();
     expect(day2.global.tokens.prompt.total).toBeNull();
+    expect(day1.dimensions.byModel).toEqual([]); // receipts at 03:00Z are outside both adjacent windows
+    expect(day1.dimensions.byAgent).toEqual([]);
+    expect(day2.dimensions.byModel).toEqual([]);
     expect(day1.dimensions.days).toHaveLength(1);
     expect(day1.dimensions.days[0].elapsedMs).toBe(7200000);
   });

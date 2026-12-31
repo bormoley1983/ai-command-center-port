@@ -507,3 +507,53 @@ describe('dimensions — Lord Howe half-hour DST transitions', () => {
     ]);
   });
 });
+
+describe('dimensions — window receipt attribution in breakdowns', () => {
+  const receiptRun = run({
+    runId: 'r1',
+    createdAt: '2026-03-08T06:00:00.000Z',
+    invocations: [
+      {
+        invocationId: 'inv-b',
+        model: 'model-a',
+        agent: 'worker',
+        service: 'svc-1',
+        startedAt: '2026-03-08T06:50:00.000Z',
+        endedAt: '2026-03-08T07:10:00.000Z',
+        usage: {
+          status: 'reported',
+          cost: 1,
+          currency: 'USD',
+          promptTokens: 120,
+          completionTokens: 0,
+          totalTokens: 120,
+          recordedAt: '2026-03-08T07:00:00.000Z',
+        },
+      } as never,
+    ],
+  });
+  const receiptTask = task({
+    runId: 'r1',
+    createdAt: '2026-03-08T06:00:00.000Z',
+    time: { elapsedMs: 3600000, activeMs: 0, partial: false },
+  });
+  it('attributes a boundary receipt only to the window starting at it', () => {
+    const first = buildDimensions([receiptRun], [receiptTask], 'UTC', NOW, {
+      from: '2026-03-08T06:00:00.000Z',
+      to: '2026-03-08T07:00:00.000Z',
+    });
+    const second = buildDimensions([receiptRun], [receiptTask], 'UTC', NOW, {
+      from: '2026-03-08T07:00:00.000Z',
+      to: '2026-03-08T08:00:00.000Z',
+    });
+    expect(first.byModel).toEqual([]);
+    expect(first.byAgent).toEqual([]);
+    expect(first.byService).toEqual([]);
+    expect(second.byModel[0]?.tokens.total.total).toBe(120);
+    expect(second.byAgent[0]?.tokenTotal).toBe(120);
+    expect(second.byService[0]?.tokenTotal).toBe(120);
+    // Worker duration clips independently of receipt attribution.
+    expect(first.workTime.aggregateWorkerMs).toBe(600000);
+    expect(second.workTime.aggregateWorkerMs).toBe(600000);
+  });
+});
