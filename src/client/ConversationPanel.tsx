@@ -105,11 +105,14 @@ export function ConversationPanel({
     // composer text is replaced only by the restored draft, never by a
     // history reload ("Jump to latest preserves a typed draft").
     let cancelled = false;
+    draftGenerationRef.current += 1;
     setEntries([]);
     setStatus('idle');
     setError(null);
     setUndoValid(false);
     setInsertPreview(null);
+    setUndoStack(createUndoStack());
+    undoStackRef.current = createUndoStack();
     void (async (): Promise<void> => {
       try {
         const { draft } = await fetchDraft(projectId, cardId, purpose);
@@ -305,6 +308,8 @@ export function ConversationPanel({
           setStatus('unsaved');
           setUndoValid(false);
           setInsertPreview(null);
+          setUndoStack(createUndoStack());
+          undoStackRef.current = createUndoStack();
         }}
       />
       <p>Revision {String(revision)}</p>
@@ -333,10 +338,6 @@ export function ConversationPanel({
           )
             .then(async (result) => {
               setConfirmationNeeded(result.requiresConfirmation === true);
-              setUndoValid(false);
-              setInsertPreview(null);
-              setUndoStack(createUndoStack());
-              undoStackRef.current = createUndoStack();
               setAttachments([]);
               // Only clear if the user has not typed a newer draft while
               // the enqueue was pending; newer text owns the composer.
@@ -344,6 +345,10 @@ export function ConversationPanel({
                 textRef.current === submittedBody &&
                 draftGenerationRef.current === submissionGeneration
               ) {
+                setUndoValid(false);
+                setInsertPreview(null);
+                setUndoStack(createUndoStack());
+                undoStackRef.current = createUndoStack();
                 setText('');
                 textRef.current = '';
                 setRevision(0);
