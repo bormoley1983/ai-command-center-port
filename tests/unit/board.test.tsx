@@ -3371,3 +3371,33 @@ describe('toErrorInfo fallback (mock-driven)', () => {
     expect(text('error-strip')).toContain('unexpected');
   });
 });
+
+describe('D6c shortcut events', () => {
+  it('add-project opens the registration form; create-task focuses the new-card title', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    await act(async () => {
+      window.dispatchEvent(new Event('d6c:add-project'));
+    });
+    expect(byTestId('add-project-button')).toBeNull(); // form replaced the toggle
+    await act(async () => {
+      window.dispatchEvent(new Event('d6c:create-task'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    });
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('new-title');
+    const { getBoardLifecycle } = await import('../../src/client/d6c-bridge.js');
+    const lifecycle = getBoardLifecycle();
+    expect(lifecycle).not.toBeNull();
+    expect(lifecycle?.hasUnsavedInput()).toBe(false);
+    await expect(lifecycle?.persistDraft()).resolves.toBeUndefined();
+    await expect(lifecycle?.selectedRun()).resolves.toBeNull();
+  });
+});

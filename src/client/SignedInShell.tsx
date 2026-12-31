@@ -19,6 +19,7 @@ import { MetricsDashboard } from './MetricsDashboard.js';
 import { CoordinatorPanel } from './CoordinatorPanel.js';
 import { SessionActionsPanel } from './SessionActionsPanel.js';
 import { fetchActiveWork, saveLastSafeScreen } from './lifecycle-api.js';
+import { getBoardLifecycle } from './d6c-bridge.js';
 
 type ApiStatus =
   | { state: 'connecting' }
@@ -52,22 +53,40 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         ? 'metrics'
         : 'board',
   );
-  // D6c: reopen at the last safe screen; persist the current view.
+  // D6c: restore the last safe screen first; only persist view changes
+  // after restoration completes, so the default 'board' write cannot
+  // race and overwrite the saved screen, and a late response cannot
+  // override navigation the user already made.
+  const [restored, setRestored] = useState(false);
   useEffect(() => {
+    let cancelled = false;
     void fetchActiveWork()
       .then((r) => {
+        if (cancelled) {
+          return;
+        }
         if (
           r.lastSafeScreen &&
           ['board', 'metrics', 'provider', 'operations', 'preferences'].includes(r.lastSafeScreen)
         ) {
           setView(r.lastSafeScreen as typeof view);
         }
+        setRestored(true);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled) {
+          setRestored(true);
+        }
+      });
+    return (): void => {
+      cancelled = true;
+    };
   }, []);
   useEffect(() => {
-    void saveLastSafeScreen(view);
-  }, [view]);
+    if (restored) {
+      void saveLastSafeScreen(view);
+    }
+  }, [restored, view]);
 
   useEffect(() => {
     let cancelled = false;
@@ -156,8 +175,19 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         <SessionActionsPanel
           username={username}
           onSignedOut={onSignedOut}
-          onCreateTask={() => setView('board')}
-          onAddProject={() => setView('board')}
+          onCreateTask={() => {
+            setView('board');
+            window.dispatchEvent(new Event('d6c:create-task'));
+          }}
+          onAddProject={() => {
+            setView('board');
+            window.dispatchEvent(new Event('d6c:add-project'));
+          }}
+          selectedRunPromise={() => getBoardLifecycle()?.selectedRun() ?? Promise.resolve(null)}
+          hasUnsavedInput={() => getBoardLifecycle()?.hasUnsavedInput() ?? false}
+          onPersistDraftBeforeNavigation={() =>
+            getBoardLifecycle()?.persistDraft() ?? Promise.resolve()
+          }
         />
       </header>
       <p

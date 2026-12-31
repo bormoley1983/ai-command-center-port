@@ -61,6 +61,8 @@ import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
 import { LaunchModePanel } from './LaunchModePanel.js';
 import { getRun } from './runs-api.js';
+import { fetchDraft, saveDraft } from './conversation-api.js';
+import { draftHasUnsavedText, registerBoardLifecycle } from './d6c-bridge.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { ArchivePanel } from './ArchivePanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
@@ -595,6 +597,66 @@ export function Board(): JSX.Element {
     }
   };
 
+  // D6c: expose live draft/selection state to the shell's session
+  // actions, and honour Create task / Add project shortcut events.
+  useEffect(() => {
+    const onCreateTask = (): void => {
+      setView({ name: 'board' });
+      window.setTimeout(() => {
+        document.getElementById('new-title')?.focus();
+      }, 0);
+    };
+    const onAddProject = (): void => {
+      setAddProjectOpen(true);
+    };
+    window.addEventListener('d6c:create-task', onCreateTask);
+    window.addEventListener('d6c:add-project', onAddProject);
+    return (): void => {
+      window.removeEventListener('d6c:create-task', onCreateTask);
+      window.removeEventListener('d6c:add-project', onAddProject);
+    };
+  }, []);
+  useEffect(() => {
+    const unregister = registerBoardLifecycle({
+      hasUnsavedInput: () => [...draftsRef.current.values()].some(draftHasUnsavedText),
+      persistDraft: async () => {
+        const last = [...draftsRef.current.entries()].at(-1);
+        if (!last) {
+          return;
+        }
+        const [cardId, draft] = last;
+        const projectId = cardDetail?.card.projectId ?? selectedProjectId;
+        if (projectId === null || projectId === undefined) {
+          return;
+        }
+        try {
+          const { draft: existing } = await fetchDraft(projectId, cardId, 'd6c-board');
+          await saveDraft(
+            projectId,
+            cardId,
+            'd6c-board',
+            JSON.stringify(draft),
+            existing?.revision ?? 0,
+          );
+        } catch {
+          // Best effort only: navigation proceeds; the mounted board
+          // preserves the in-memory draft until sign-out.
+        }
+      },
+      selectedRun: async () => {
+        if (focusedRun?.runId === null || focusedRun?.runId === undefined) {
+          return null;
+        }
+        try {
+          const detail = await getRun(focusedRun.runId);
+          return { id: detail.run.id, stateVersion: detail.run.stateVersion };
+        } catch {
+          return null;
+        }
+      },
+    });
+    return unregister;
+  }, [cardDetail, focusedRun, selectedProjectId]);
   // Registration form state.
   const registrationForm = useRef<HTMLElement>(null);
   const [regPath, setRegPath] = useState('');

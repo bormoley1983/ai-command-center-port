@@ -19,6 +19,7 @@
  */
 import { resolve } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
+import { isDraining } from '../lifecycle/store.js';
 import { pathsEqual } from '../workspace/identity.js';
 import {
   checkApproval,
@@ -66,6 +67,10 @@ export async function schedulerTick(
   teamId: number,
   deps: SchedulerDeps,
 ): Promise<void> {
+  // D6c: a persisted host drain stops new claims at the entry point.
+  if (isDraining(app)) {
+    return;
+  }
   validatePlan(plan, deps.projectRoot);
   const team = getTeamAttempt(app, teamId);
   if (team === undefined) {

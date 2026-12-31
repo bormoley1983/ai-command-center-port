@@ -62,6 +62,9 @@ function stubFetch(): void {
       ) {
         return new Response(JSON.stringify({ drain }), { status: 201 });
       }
+      if (url.includes('/drain/') && init?.method !== 'POST') {
+        return new Response(JSON.stringify({ drain }), { status: 200 });
+      }
       if (url.includes('/reconcile')) {
         return new Response(JSON.stringify({ drain: { ...drain, status: 'reconciled' } }), {
           status: 200,
@@ -116,7 +119,7 @@ describe('SessionActionsPanel', () => {
           onSignedOut: () => undefined,
           onCreateTask: () => undefined,
           onAddProject: () => undefined,
-          selectedRun: { id: 3, stateVersion: 2 },
+          selectedRunPromise: async () => ({ id: 3, stateVersion: 2 }),
         }),
       );
     });
@@ -154,8 +157,8 @@ describe('SessionActionsPanel', () => {
           onSignedOut: signedOut,
           onCreateTask: () => undefined,
           onAddProject: () => undefined,
-          selectedRun: { id: 3, stateVersion: 2 },
-          hasUnsavedInput: true,
+          selectedRunPromise: async () => ({ id: 3, stateVersion: 2 }),
+          hasUnsavedInput: () => true,
         }),
       );
     });
@@ -202,8 +205,8 @@ describe('SessionActionsPanel branches', () => {
           onSignedOut: () => undefined,
           onCreateTask: created,
           onAddProject: () => undefined,
-          selectedRun: { id: 1, stateVersion: 1 },
-          hasUnsavedInput: false,
+          selectedRunPromise: async () => ({ id: 1, stateVersion: 1 }),
+          hasUnsavedInput: () => false,
         }),
       );
     });
@@ -361,6 +364,15 @@ describe('SignedInShell last-safe-screen', () => {
     await act(async () => {
       (c.querySelector('[data-testid="shortcut-create-task"]') as HTMLElement).click();
     });
+    await act(async () => {
+      (c.querySelector('[data-testid="shortcut-add-project"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (c.querySelector('[data-testid="stop-task"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (c.querySelector('[data-testid="close-tab"]') as HTMLElement).click();
+    });
     act(() => {
       r.unmount();
     });
@@ -382,7 +394,7 @@ describe('SessionActionsPanel remaining branches', () => {
           onSignedOut: () => undefined,
           onCreateTask: () => undefined,
           onAddProject: () => undefined,
-          hasUnsavedInput: true,
+          hasUnsavedInput: () => true,
           onPersistDraftBeforeNavigation: persist,
         }),
       );
@@ -423,13 +435,18 @@ describe('SessionActionsPanel remaining branches', () => {
   it('uncertain drain message and active-work fetch failure', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (url: string) => {
+      vi.fn(async (url: string, init?: RequestInit) => {
         if (url.includes('/active-work')) {
-          throw new Error('down');
+          return new Response(JSON.stringify(work), { status: 200 });
         }
-        if (url.includes('/drain')) {
+        if (url.includes('/drain') && init?.method === 'POST') {
           return new Response(JSON.stringify({ drain: { ...drain, status: 'uncertain' } }), {
             status: 201,
+          });
+        }
+        if (url.includes('/drain/')) {
+          return new Response(JSON.stringify({ drain: { ...drain, status: 'uncertain' } }), {
+            status: 200,
           });
         }
         return new Response('{}', { status: 200 });
@@ -544,7 +561,7 @@ describe('SessionActionsPanel sign-out branches', () => {
             onSignedOut: signedOut,
             onCreateTask: () => undefined,
             onAddProject: () => undefined,
-            hasUnsavedInput: true,
+            hasUnsavedInput: () => true,
           }),
         );
       });
@@ -596,6 +613,110 @@ describe('errMessage helper', () => {
       (container.querySelector('[data-testid="shortcut-add-project"]') as HTMLElement).click();
     });
     expect(added).toHaveBeenCalled();
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('d6c-bridge lifecycle', () => {
+  it('unregister only clears the currently registered handler', async () => {
+    const { registerBoardLifecycle, getBoardLifecycle } =
+      await import('../../src/client/d6c-bridge.js');
+    const first = {
+      persistDraft: async (): Promise<void> => undefined,
+      hasUnsavedInput: (): boolean => false,
+      selectedRun: async (): Promise<null> => null,
+    };
+    const second = {
+      persistDraft: async (): Promise<void> => undefined,
+      hasUnsavedInput: (): boolean => true,
+      selectedRun: async (): Promise<null> => null,
+    };
+    const unFirst = registerBoardLifecycle(first);
+    registerBoardLifecycle(second);
+    unFirst();
+    expect(getBoardLifecycle()).toBe(second);
+    expect((await getBoardLifecycle()?.selectedRun()) ?? null).toBeNull();
+  });
+});
+
+describe('draftHasUnsavedText', () => {
+  it('detects goal and answer text, ignoring whitespace', async () => {
+    const { draftHasUnsavedText } = await import('../../src/client/d6c-bridge.js');
+    expect(draftHasUnsavedText({ newGoal: '', answers: {} })).toBe(false);
+    expect(draftHasUnsavedText({ newGoal: '  ', answers: { q: ' ' } })).toBe(false);
+    expect(draftHasUnsavedText({ newGoal: 'goal', answers: {} })).toBe(true);
+    expect(draftHasUnsavedText({ newGoal: '', answers: { q: 'answer' } })).toBe(true);
+  });
+});
+
+describe('SessionActionsPanel preview gating', () => {
+  it('stop-task without a selection and stop-and-exit without a preview do nothing harmful', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/active-work')) {
+          throw new Error('down');
+        }
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch,
+    );
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+        }),
+      );
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="stop-task"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="shut-down-host"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="stop-and-exit"]') as HTMLElement).click();
+    });
+    expect(container.querySelector('[data-testid="session-action-message"]')?.textContent).toMatch(
+      /Refresh the active-work preview/,
+    );
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+  it('dirty close with a declined native warning does not close the tab', async () => {
+    stubFetch();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+          hasUnsavedInput: () => true,
+        }),
+      );
+    });
+    vi.spyOn(window, 'confirm').mockReturnValue(false);
+    vi.spyOn(window, 'close').mockImplementation(() => undefined);
+    await act(async () => {
+      (container.querySelector('[data-testid="close-tab"]') as HTMLElement).click();
+    });
+    expect(window.close).not.toHaveBeenCalled();
+    vi.mocked(window.confirm).mockRestore();
+    vi.mocked(window.close).mockRestore();
     act(() => {
       root?.unmount();
     });

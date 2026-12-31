@@ -65,6 +65,9 @@ describe('D6c lifecycle store', () => {
     const expired = refreshDrainProof(db, drain.id, new Date('2026-01-01T00:01:00.000Z'));
     expect(expired?.status).toBe('uncertain');
     expect(expired?.recoveryInstructions).toMatch(/Do not launch a replacement/);
+    // Confirming directly from uncertain is refused; reconcile first.
+    expect(() => confirmShutdown(db, drain.id)).toThrow(/reconcile active work first/);
+    expect(reconcileDrain(db, drain.id)?.status).toBe('reconciled');
     expect(confirmShutdown(db, drain.id)?.status).toBe('confirmed');
     expect(isDraining(db)).toBe(false);
     saveLastSafeScreen(db, 'owner', 'metrics');

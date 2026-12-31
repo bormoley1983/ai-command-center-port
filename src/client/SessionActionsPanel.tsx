@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState, type JSX } from 'react';
 import { logout } from './auth.js';
 import { cancelRun } from './runs-api.js';
-import { detachViewer, fetchActiveWork, requestDrain, type ActiveWork } from './lifecycle-api.js';
+import {
+  detachViewer,
+  fetchActiveWork,
+  getDrain,
+  requestDrain,
+  type ActiveWork,
+} from './lifecycle-api.js';
 import { handleShortcutKeyDown, SHORTCUTS } from './shortcuts.js';
 
 /**
@@ -24,10 +30,10 @@ export interface SessionActionsProps {
   onSignedOut: () => void;
   onCreateTask: () => void;
   onAddProject: () => void;
-  /** Run to stop, if one is selected. */
-  selectedRun?: { id: number; stateVersion: number } | null;
-  /** True when the user has unsaved input somewhere. */
-  hasUnsavedInput?: boolean;
+  /** Resolves the run the operator is looking at, if any. */
+  selectedRunPromise?: () => Promise<{ id: number; stateVersion: number } | null>;
+  /** True when the board holds unsaved input. */
+  hasUnsavedInput?: () => boolean;
   /** Best-effort server-draft persistence before navigation. */
   onPersistDraftBeforeNavigation?: () => Promise<void> | void;
 }
@@ -36,13 +42,18 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
   const [activeWork, setActiveWork] = useState<ActiveWork | null>(null);
   const [confirmShutdown, setConfirmShutdown] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  // Stop and exit is only available after a fresh, successful preview
+  // of affected work (tasks, releases, external operations).
+  const [previewOk, setPreviewOk] = useState(false);
 
   const refreshActiveWork = useCallback(async (): Promise<void> => {
     try {
       const { activeWork: work } = await fetchActiveWork();
       setActiveWork(work);
+      setPreviewOk(true);
     } catch {
       setActiveWork(null);
+      setPreviewOk(false);
     }
   }, []);
 
@@ -64,16 +75,16 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
   useEffect(() => {
     const onUnload = (): void => {
       // Only a plain detach here; shutdown requires the explicit drain.
-      if (!props.hasUnsavedInput) {
+      if (!(props.hasUnsavedInput?.() ?? false)) {
         void detachViewer();
       }
     };
     window.addEventListener('beforeunload', onUnload);
     return (): void => window.removeEventListener('beforeunload', onUnload);
-  }, [props.hasUnsavedInput]);
+  }, []);
 
   const handleCloseTab = async (): Promise<void> => {
-    if (props.hasUnsavedInput) {
+    if (props.hasUnsavedInput?.() ?? false) {
       await props.onPersistDraftBeforeNavigation?.();
       // Native unsaved-change warning where supported.
       if (!window.confirm('You have unsaved input. Close this tab anyway?')) {
@@ -99,30 +110,34 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
   };
 
   const handleStopTask = async (): Promise<void> => {
-    if (!props.selectedRun) {
+    const selectedRun = (await props.selectedRunPromise?.()) ?? null;
+    if (!selectedRun) {
       return;
     }
     try {
-      await cancelRun(
-        `stop-${String(props.selectedRun.id)}-${String(Date.now())}`,
-        props.selectedRun.id,
-        {
-          expectedStateVersion: props.selectedRun.stateVersion,
-          reason: 'stopped from session actions',
-        },
-      );
-      setMessage(`Task ${String(props.selectedRun.id)} stop requested.`);
+      await cancelRun(`stop-${String(selectedRun.id)}-${String(Date.now())}`, selectedRun.id, {
+        expectedStateVersion: selectedRun.stateVersion,
+        reason: 'stopped from session actions',
+      });
+      setMessage(`Task ${String(selectedRun.id)} stop requested.`);
     } catch (err) {
       setMessage(errMessage(err, 'Stop task failed'));
     }
   };
 
   const handleStopAndExit = async (): Promise<void> => {
+    if (!previewOk) {
+      setMessage('Refresh the active-work preview before stopping the host.');
+      return;
+    }
     try {
       const drain = await requestDrain('launcher stop');
+      // Poll the persisted drain so proof expiry (uncertain) is surfaced
+      // on this session instead of only on the initial response.
+      const refreshed = await getDrain(drain.id).catch(() => drain);
       setMessage(
-        drain.status === 'uncertain'
-          ? `Shutdown uncertain: ${drain.recoveryInstructions}`
+        refreshed.status === 'uncertain'
+          ? `Shutdown uncertain: ${refreshed.recoveryInstructions}`
           : 'Drain requested. New claims are stopped; reconcile active work before exit.',
       );
       setConfirmShutdown(false);
@@ -148,12 +163,7 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
             {s.label}
           </button>
         ))}
-        <button
-          type="button"
-          onClick={() => void handleStopTask()}
-          disabled={!props.selectedRun}
-          data-testid="stop-task"
-        >
+        <button type="button" onClick={() => void handleStopTask()} data-testid="stop-task">
           Stop task
         </button>
         <button type="button" onClick={() => void handleSignOut()} data-testid="sign-out">

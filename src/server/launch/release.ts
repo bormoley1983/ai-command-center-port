@@ -11,6 +11,7 @@
 import { lstatSync } from 'node:fs';
 
 import type { AppDatabase } from '../db/database.js';
+import { assertClaimsAllowed } from '../lifecycle/store.js';
 
 /** Device/inode identity of a directory, or null when it cannot be
  *  observed (absent, unreadable). Used to bind a reservation to the
@@ -570,6 +571,8 @@ function doRelease(
   expectedRunVersion: number,
   deps: RunDeps,
 ): { run: RunRecord; duplicate: boolean } {
+  // D6c: a persisted host drain stops new release claims before any write.
+  assertClaimsAllowed(app);
   const run = getRun(app, release.runId);
   if (run === undefined) {
     throw new Error(`run ${release.runId} not found`);

@@ -74,7 +74,9 @@ export function isDraining(db: AppDatabase): boolean {
 
 export function assertClaimsAllowed(db: AppDatabase): void {
   if (isDraining(db)) {
-    throw new Error('Host drain in progress: new claims are stopped until reconciliation.');
+    const err = new Error('Host drain in progress: new claims are stopped until reconciliation.');
+    (err as Error & { statusCode?: number }).statusCode = 409;
+    throw err;
   }
 }
 
@@ -137,10 +139,25 @@ export function refreshDrainProof(
   return drain;
 }
 
+function drainBlockedError(message: string): Error {
+  const err = new Error(message);
+  (err as Error & { statusCode?: number }).statusCode = 409;
+  return err;
+}
+
+/** Reconcile only against actual current work: active runs or live
+ *  leases block reconciliation so the claim gate stays closed while
+ *  ownership is unresolved. */
 export function reconcileDrain(db: AppDatabase, id: number, now = new Date()): DrainRequest | null {
   const drain = refreshDrainProof(db, id, now);
   if (!drain || drain.status === 'confirmed') {
     return drain;
+  }
+  const work = collectActiveWork(db);
+  if (work.activeRuns > 0 || work.activeLeases > 0) {
+    throw drainBlockedError(
+      `Cannot reconcile drain ${String(id)}: ${String(work.activeRuns)} active runs and ${String(work.activeLeases)} live leases remain.`,
+    );
   }
   db.prepare("UPDATE host_drain_requests SET status='reconciled', resolved_at=? WHERE id=?").run(
     now.toISOString(),
@@ -149,6 +166,8 @@ export function reconcileDrain(db: AppDatabase, id: number, now = new Date()): D
   return getDrainRequest(db, id);
 }
 
+/** Shutdown may only be confirmed after a successful reconciliation;
+ *  confirming directly (or from uncertain) never releases the gate. */
 export function confirmShutdown(
   db: AppDatabase,
   id: number,
@@ -158,11 +177,29 @@ export function confirmShutdown(
   if (!drain || drain.status === 'confirmed') {
     return drain;
   }
+  if (drain.status !== 'reconciled') {
+    throw drainBlockedError(
+      `Cannot confirm shutdown for drain ${String(id)} in status '${drain.status}': reconcile active work first.`,
+    );
+  }
   db.prepare("UPDATE host_drain_requests SET status='confirmed', resolved_at=? WHERE id=?").run(
     now.toISOString(),
     id,
   );
   return getDrainRequest(db, id);
+}
+
+/** The newest unresolved drain, with proof expiry refreshed/persisted. */
+export function refreshLatestDrain(db: AppDatabase, now = new Date()): DrainRequest | null {
+  const row = db
+    .prepare(
+      "SELECT id FROM host_drain_requests WHERE status IN ('draining','uncertain') ORDER BY id DESC LIMIT 1",
+    )
+    .get() as { id?: number } | undefined;
+  if (row?.id === undefined) {
+    return null;
+  }
+  return refreshDrainProof(db, row.id, now);
 }
 
 export function recordViewerDetach(db: AppDatabase, username: string, now = new Date()): void {

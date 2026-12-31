@@ -13,6 +13,7 @@ import {
   getLastSafeScreen,
   isDraining,
   reconcileDrain,
+  refreshLatestDrain,
   recordViewerDetach,
   refreshDrainProof,
   saveLastSafeScreen,
@@ -77,11 +78,16 @@ export async function lifecycleRoutes(
   };
   const now = (): Date => options.now?.() ?? new Date();
 
-  server.get('/api/v1/host/active-work', { preHandler: guard }, async (request) => ({
-    activeWork: collectActiveWork(db),
-    draining: isDraining(db),
-    lastSafeScreen: getLastSafeScreen(db, actor(request)),
-  }));
+  server.get('/api/v1/host/active-work', { preHandler: guard }, async (request) => {
+    // Surface overdue uncertainty on reconnect, not only on drain reads.
+    const latest = refreshLatestDrain(db, now());
+    return {
+      activeWork: collectActiveWork(db),
+      draining: isDraining(db),
+      latestDrain: latest,
+      lastSafeScreen: getLastSafeScreen(db, actor(request)),
+    };
+  });
 
   server.post('/api/v1/host/drain', { preHandler: guard }, async (request, reply) => {
     csrf(request);

@@ -40,10 +40,15 @@ async function requestJson(url: string, init: RequestInit): Promise<unknown> {
   return payload;
 }
 
-const mutationHeaders: Record<string, string> = {
-  'Content-Type': 'application/json',
-  'X-CSRF-Token': readCsrfToken() ?? '',
-};
+/** Read the CSRF token fresh for every mutation: the initial session
+ *  probe sets the cookie only after first login, so a module-load
+ *  capture would send a stale/empty token on first-login mutations. */
+function mutationHeaders(): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    'X-CSRF-Token': readCsrfToken() ?? '',
+  };
+}
 
 export async function fetchActiveWork(): Promise<{
   activeWork: ActiveWork;
@@ -57,8 +62,15 @@ export async function requestDrain(reason: string): Promise<DrainRequest> {
   const payload = (await requestJson('/api/v1/host/drain', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: mutationHeaders,
+    headers: mutationHeaders(),
     body: JSON.stringify({ confirm: true, reason }),
+  })) as { drain: DrainRequest };
+  return payload.drain;
+}
+
+export async function getDrain(id: number): Promise<DrainRequest> {
+  const payload = (await requestJson(`/api/v1/host/drain/${String(id)}`, {
+    credentials: 'same-origin',
   })) as { drain: DrainRequest };
   return payload.drain;
 }
@@ -67,7 +79,7 @@ export async function reconcileDrain(id: number): Promise<DrainRequest> {
   const payload = (await requestJson(`/api/v1/host/drain/${String(id)}/reconcile`, {
     method: 'POST',
     credentials: 'same-origin',
-    headers: mutationHeaders,
+    headers: mutationHeaders(),
     body: JSON.stringify({}),
   })) as { drain: DrainRequest };
   return payload.drain;
@@ -78,7 +90,7 @@ export async function detachViewer(): Promise<void> {
   await fetch('/api/v1/host/viewer-detach', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: mutationHeaders,
+    headers: mutationHeaders(),
     body: JSON.stringify({}),
     keepalive: true,
   }).catch(() => undefined);
@@ -88,7 +100,7 @@ export async function saveLastSafeScreen(screen: string): Promise<void> {
   await requestJson('/api/v1/host/last-safe-screen', {
     method: 'PUT',
     credentials: 'same-origin',
-    headers: mutationHeaders,
+    headers: mutationHeaders(),
     body: JSON.stringify({ screen }),
   }).catch(() => undefined);
 }
