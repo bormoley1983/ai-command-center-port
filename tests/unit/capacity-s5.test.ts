@@ -605,6 +605,45 @@ describe('M2 S5 capacity', () => {
     expect(seg.end_elapsed_ms).toBe(700);
   });
 
+  it('legacy uncertain without pending boundary requires an explicit accounting decision before liveness', () => {
+    app
+      .statement(
+        "INSERT INTO capacity_intervals (invocation_id, scheduler_id, kind, idempotency_key, project_key, state, started_at_ms, ended_at_ms, checkpoint_at_ms, owner_pid, elapsed_total_ms, elapsed_anchor_mono_ms, elapsed_checkpoint_ms, created_at) VALUES (?, 's', 'admit', ?, 'project:1', 'uncertain', 0, NULL, 1_000, 99, 400, NULL, 700, '2026-12-30T00:00:00.000Z')",
+      )
+      .run('legacy-gap', 'k-legacy-gap');
+    app
+      .statement(
+        'INSERT INTO capacity_segments (invocation_id, start_ms, end_ms) VALUES (?, 0, NULL)',
+      )
+      .run('legacy-gap');
+    app
+      .statement(
+        'INSERT INTO capacity_unverified_gap_claims (invocation_id, episode, gap_ms, detected_wall_ms, scope_type, scope_key, resolved_at_ms) VALUES (?, 1, 10000, 1000, ?, ?, NULL)',
+      )
+      .run('legacy-gap', 'project', 'project:1');
+    // Even with a live (recycled) owner PID, the retained hold surfaces
+    // the explicit-accounting-decision error, not the ownership error.
+    expect(() =>
+      closeCapacityInterval(app, 'legacy-gap', {
+        now: () => new Date(60_000),
+        isProcessAlive: () => true,
+      }),
+    ).toThrow('explicit accounting decision');
+    // An explicit decision permits the close at confirmed values.
+    closeCapacityInterval(app, 'legacy-gap', {
+      now: () => new Date(60_000),
+      isProcessAlive: () => false,
+      acceptUnverifiedGap: true,
+    });
+    expect(
+      app
+        .statement<{ state: string }>(
+          "SELECT state FROM capacity_intervals WHERE invocation_id = 'legacy-gap'",
+        )
+        .get()!.state,
+    ).toBe('closed');
+  });
+
   it('restart without an open segment keeps confirmed lifetime and backfills pending coordinates', () => {
     app
       .statement(
