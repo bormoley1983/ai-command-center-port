@@ -39,6 +39,8 @@ export interface S3S4RoutesOptions {
   budgetReader?: (planSegment: string) => number | undefined;
   /** Host-drain gate: when true, assistance claims are refused. */
   drainBlocked?: () => boolean;
+  /** Lifecycle store for in-flight assistance call accounting. */
+  db?: import('../db/database.js').AppDatabase;
 }
 
 export function createS3S4Services(options: S3S4RoutesOptions): {
@@ -63,6 +65,7 @@ export function createS3S4Services(options: S3S4RoutesOptions): {
         ...(options.budgetReader ? { budgetReader: options.budgetReader } : {}),
       },
       options.drainBlocked,
+      options.db,
     ),
   };
 }

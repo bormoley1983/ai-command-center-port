@@ -37,7 +37,7 @@ export interface SessionActionsProps {
   /** True when the board holds unsaved input. */
   hasUnsavedInput?: () => boolean;
   /** Best-effort server-draft persistence before navigation. */
-  onPersistDraftBeforeNavigation?: () => Promise<void> | void;
+  onPersistDraftBeforeNavigation?: () => Promise<boolean> | boolean | void;
 }
 
 export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
@@ -128,7 +128,11 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
 
   const handleCloseTab = async (): Promise<void> => {
     if (props.hasUnsavedInput?.() ?? false) {
-      await props.onPersistDraftBeforeNavigation?.();
+      const saved = await props.onPersistDraftBeforeNavigation?.();
+      if (saved === false) {
+        setMessage('Unsaved input could not be saved. Keep this tab open to retry.');
+        return;
+      }
       // Native unsaved-change warning where supported.
       if (!window.confirm('You have unsaved input. Close this tab anyway?')) {
         return;
@@ -140,7 +144,11 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
 
   const handleSignOut = async (): Promise<void> => {
     try {
-      await props.onPersistDraftBeforeNavigation?.();
+      const saved = await props.onPersistDraftBeforeNavigation?.();
+      if (saved === false) {
+        setMessage('Unsaved input could not be saved. Sign-out aborted so the draft is not lost.');
+        return;
+      }
       const result = await logout();
       if (result.ok) {
         props.onSignedOut();

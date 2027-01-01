@@ -837,7 +837,7 @@ describe('SessionActionsPanel stale preview guard', () => {
 describe('SessionActionsPanel remaining branches', () => {
   it('dirty close persists draft and closes; sign-out failure; uncertain drain', async () => {
     stubFetch();
-    const persist = vi.fn(async () => undefined);
+    const persist = vi.fn(async () => true);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1080,12 +1080,12 @@ describe('d6c-bridge lifecycle', () => {
     const { registerBoardLifecycle, getBoardLifecycle } =
       await import('../../src/client/d6c-bridge.js');
     const first = {
-      persistDraft: async (): Promise<void> => undefined,
+      persistDraft: async (): Promise<boolean> => true,
       hasUnsavedInput: (): boolean => false,
       selectedRun: async (): Promise<null> => null,
     };
     const second = {
-      persistDraft: async (): Promise<void> => undefined,
+      persistDraft: async (): Promise<boolean> => true,
       hasUnsavedInput: (): boolean => true,
       selectedRun: async (): Promise<null> => null,
     };
@@ -1223,6 +1223,52 @@ describe('SessionActionsPanel drain poll branches', () => {
     expect(container.querySelector('[data-testid="drain-recovery"]')?.textContent).toMatch(
       /A host drain is reconciled \(drain 7\)/,
     );
+    act(() => {
+      root?.unmount();
+    });
+    container.remove();
+  });
+
+  it('aborts sign-out when draft persistence fails (409)', async () => {
+    const persist = vi.fn(async () => false);
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/active-work')) {
+        return new Response(JSON.stringify(work), { status: 200 });
+      }
+      if (url === '/api/v1/session' && init?.method === 'DELETE') {
+        return new Response('', { status: 204 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(SessionActionsPanel, {
+          username: 'owner',
+          onSignedOut: () => undefined,
+          onCreateTask: () => undefined,
+          onAddProject: () => undefined,
+          hasUnsavedInput: () => true,
+          onPersistDraftBeforeNavigation: persist,
+        }),
+      );
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="sign-out"]') as HTMLElement).click();
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(persist).toHaveBeenCalled();
+    expect(
+      fetchMock.mock.calls.some(
+        (args) =>
+          args[0] === '/api/v1/session' &&
+          (args[1] as RequestInit | undefined)?.method === 'DELETE',
+      ),
+    ).toBe(false);
+    expect(message()).toMatch(/Unsaved input could not be saved\. Sign-out aborted/);
     act(() => {
       root?.unmount();
     });

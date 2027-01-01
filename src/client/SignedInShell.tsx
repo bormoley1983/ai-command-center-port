@@ -216,7 +216,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           selectedRunPromise={() => getBoardLifecycle()?.selectedRun() ?? Promise.resolve(null)}
           hasUnsavedInput={() => getBoardLifecycle()?.hasUnsavedInput() ?? false}
           onPersistDraftBeforeNavigation={() =>
-            getBoardLifecycle()?.persistDraft() ?? Promise.resolve()
+            getBoardLifecycle()?.persistDraft?.() ?? Promise.resolve(true)
           }
         />
       </header>

@@ -624,9 +624,12 @@ export function Board(): JSX.Element {
   useEffect(() => {
     const unregister = registerBoardLifecycle({
       hasUnsavedInput: () => [...draftsRef.current.values()].some(draftHasUnsavedText),
-      persistDraft: async () => {
+      persistDraft: async (): Promise<boolean> => {
         // Persist every dirty draft under its own project/card, not
         // just the last one under the currently selected project.
+        // Report failure so callers can keep the local copy instead
+        // of signing out or closing with unsaved input discarded.
+        let allSaved = true;
         for (const cardId of [...dirtyDraftsRef.current]) {
           const draft = draftsRef.current.get(cardId);
           const projectId = draftProjectsRef.current.get(cardId);
@@ -648,9 +651,11 @@ export function Board(): JSX.Element {
             dirtyDraftsRef.current.delete(cardId);
           } catch {
             // Conflict or transient failure: keep the draft dirty and
-            // in memory; navigation proceeds.
+            // in memory and report failure to the caller.
+            allSaved = false;
           }
         }
+        return allSaved;
       },
       selectedRun: async () => {
         if (focusedRun?.runId === null || focusedRun?.runId === undefined) {

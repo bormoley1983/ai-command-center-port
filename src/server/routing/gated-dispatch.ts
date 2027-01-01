@@ -76,6 +76,15 @@ export async function dispatchAssistance(
     // lost reply or a crash mid-call keeps the lease, so no automatic
     // retry can disclose a second time. If this write fails, the
     // provider is never called and the lease is released below.
+    // Final gate before external I/O: a drain created after the
+    // claim must still stop the provider call.
+    if (deps.assistance.isDrainBlocked()) {
+      // A drain created after the claim still stops the provider call:
+      // release the reservation and report a clean pause.
+      deps.assistance.releaseDispatch(req.id, leaseId);
+      deps.assistance.clearDispatchCall(req.id);
+      return { status: 'paused', reason: 'host drain in progress' };
+    }
     deps.assistance.markDispatchSending(req.id, leaseId);
     sending = true;
     let result: string;
@@ -129,6 +138,12 @@ export async function dispatchAssistance(
     // retries pause instead of disclosing twice.
     if (!sending || completed || provenUnsent) {
       deps.assistance.releaseDispatch(req.id, leaseId);
+    }
+    // Settle the lifecycle-store accounting last: a completed or
+    // released claim is no longer an in-flight external call. An
+    // ambiguous claim keeps its lease, so its accounting stays.
+    if (!sending || completed || provenUnsent) {
+      deps.assistance.clearDispatchCall(req.id);
     }
   }
 }

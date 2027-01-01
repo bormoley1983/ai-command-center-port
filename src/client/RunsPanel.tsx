@@ -154,21 +154,47 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // consent, so a stale checkmark can never authorize a new revision.
   const draftRef = useRef(initialDraft);
   const userEditedRef = useRef(false);
-  // Hydrate untouched inputs when a delayed server draft arrives via
-  // initialDraft after first mount; local edits always win.
+  const goalEditedRef = useRef(false);
+  const editedAnswerKeysRef = useRef(new Set<string>());
+  // Hydrate from a delayed server draft: the goal when untouched, and
+  // every answer key the user has not edited locally. Local edits
+  // always win per-field, so a goal typed before the GET resolves
+  // still receives the draft's answers.
   useEffect(() => {
-    if (userEditedRef.current || initialDraft === undefined) {
+    if (initialDraft === undefined) {
       return;
     }
-    if (initialDraft.newGoal !== '' && initialDraft.newGoal !== newGoal) {
-      setNewGoal(initialDraft.newGoal);
-      draftRef.current = initialDraft;
+    const local = draftRef.current;
+    const mergedAnswers = { ...initialDraft.answers };
+    for (const key of editedAnswerKeysRef.current) {
+      if (local?.answers?.[key] !== undefined) {
+        mergedAnswers[key] = local.answers[key]!;
+      }
     }
-  }, [initialDraft]);
+    const next = {
+      newGoal: goalEditedRef.current
+        ? (local?.newGoal ?? initialDraft.newGoal)
+        : initialDraft.newGoal,
+      answers: mergedAnswers,
+    };
+    if (JSON.stringify(next) !== JSON.stringify(local)) {
+      draftRef.current = next;
+      if (!goalEditedRef.current && initialDraft.newGoal !== newGoal) {
+        setNewGoal(initialDraft.newGoal);
+      }
+      onDraftChange?.(next);
+    }
+  }, [initialDraft, newGoal, onDraftChange]);
 
   const reportDraft = useCallback(
     (goal: string, answerKey: string | null, answer: string): void => {
       userEditedRef.current = true;
+      if (goal !== (draftRef.current?.newGoal ?? '')) {
+        goalEditedRef.current = true;
+      }
+      if (answerKey) {
+        editedAnswerKeysRef.current.add(answerKey);
+      }
       const next = {
         newGoal: goal,
         answers: {
@@ -631,16 +657,16 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   const activeAnswerKey = openQuestion !== null ? `${run!.id}:${openQuestion.id}` : null;
   // Restore before the input is interactive. A passive effect can overwrite
   // the first edit when a question arrives during keyboard navigation.
+  // A delayed draft arriving after the question mounted also restores,
+  // unless the user has already edited this answer.
   useLayoutEffect(() => {
-    if (activeAnswerKey === null) {
+    if (activeAnswerKey === null || editedAnswerKeysRef.current.has(activeAnswerKey)) {
       return;
     }
-    const saved = initialDraft?.answers?.[activeAnswerKey];
-    setAnswerText(saved ?? '');
-    // Restore once per detail/question load; typing reports through reportDraft.
-    // initialDraft is intentionally read at load time (the parent draft map
-    // is the source of truth and is updated on every keystroke).
-  }, [activeAnswerKey]);
+    setAnswerText(initialDraft?.answers?.[activeAnswerKey] ?? '');
+    // Restore on question change and when the draft arrives; typing
+    // reports through reportDraft and marks the key edited.
+  }, [activeAnswerKey, initialDraft]);
   // F3 review P3 (gap 12): the failed-run reason comes from the SERVER
   // detail (persisted on the failed-transition event), not component
   // state — so reopening a failed run recovers the actionable reason.

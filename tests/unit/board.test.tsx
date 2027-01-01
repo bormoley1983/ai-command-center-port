@@ -3397,7 +3397,7 @@ describe('D6c shortcut events', () => {
     const lifecycle = getBoardLifecycle();
     expect(lifecycle).not.toBeNull();
     expect(lifecycle?.hasUnsavedInput()).toBe(false);
-    await expect(lifecycle?.persistDraft()).resolves.toBeUndefined();
+    await expect(lifecycle?.persistDraft()).resolves.toBe(true);
     await expect(lifecycle?.selectedRun()).resolves.toBeNull();
   });
 

@@ -7,7 +7,10 @@
  */
 export interface BoardLifecycle {
   /** Persist the most recent server draft, if any; best effort. */
-  persistDraft: () => Promise<void>;
+  /** Persist local drafts; resolves false when any draft failed
+   *  (conflict or transient error) so navigation can be blocked
+   *  instead of discarding the only local copy. */
+  persistDraft: () => Promise<boolean>;
   /** True when the board holds unsaved draft input. */
   hasUnsavedInput: () => boolean;
   /** The run the operator is currently looking at, if any. */

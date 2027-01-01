@@ -55,3 +55,22 @@ export const drainReleaseMigration: Migration = {
     `UPDATE app_meta SET value = '104' WHERE key = 'schema_version'`,
   ],
 };
+
+/** D6c drain restart proof (version 105): record the host boot id that
+ *  confirmed a shutdown, so the claim gate can only be released by a
+ *  restarted instance; and account for in-flight assistance dispatch
+ *  calls so confirmation cannot race an external provider call.
+ *  Additive only. */
+export const drainRestartProofMigration: Migration = {
+  version: 105,
+  name: 'host_drain_restart_proof',
+  sql: [
+    `ALTER TABLE host_drain_requests ADD COLUMN confirmed_boot_id TEXT`,
+    `CREATE TABLE IF NOT EXISTS host_assistance_calls (
+       call_key TEXT PRIMARY KEY,
+       destination TEXT NOT NULL,
+       created_at TEXT NOT NULL
+     )`,
+    `UPDATE app_meta SET value = '105' WHERE key = 'schema_version'`,
+  ],
+};

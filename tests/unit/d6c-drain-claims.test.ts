@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
@@ -7,15 +7,17 @@ import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   confirmShutdown,
+  setBootId,
+  refreshDrainProof,
   createDrainRequest,
   isDraining,
   reconcileDrain,
   releaseDrainGate,
 } from '../../src/server/lifecycle/store.js';
 import { claimPlanningIntent } from '../../src/server/launch/store.js';
+import { AssistanceService } from '../../src/server/routing/assistance.js';
 import { transitionRun } from '../../src/server/runs/store.js';
 import { claimRetrySchedule, scheduleRetry } from '../../src/server/review/retry-schedule.js';
-import { AssistanceService } from '../../src/server/routing/assistance.js';
 
 function removeDir(dir: string): void {
   for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -203,5 +205,140 @@ describe('D6c drain: concurrent claim versus confirmation on two connections', (
     } finally {
       removeDir(dir);
     }
+  });
+});
+
+describe('D6c drain recovery and restart proof', () => {
+  it('refuses release from the confirming instance and allows it after restart', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    setBootId(db, 'boot-1');
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const drain = createDrainRequest(db, { requestedBy: 'owner', reason: 'r', now: t0 });
+    expect(reconcileDrain(db, drain.id, new Date(t0.getTime() + 1000))?.status).toBe('reconciled');
+    expect(confirmShutdown(db, drain.id, new Date(t0.getTime() + 2000))?.status).toBe('confirmed');
+    // Same instance cannot release the gate it just confirmed.
+    expect(() => releaseDrainGate(db, drain.id, new Date(t0.getTime() + 3000))).toThrow(/restart/i);
+    // A restarted instance (new boot id) can.
+    setBootId(db, 'boot-2');
+    expect(releaseDrainGate(db, drain.id, new Date(t0.getTime() + 4000))?.status).toBe('released');
+    // Replay of reconcile on a released ID is a no-op returning the
+    // released row, never rewriting it to reconciled.
+    expect(reconcileDrain(db, drain.id, new Date(t0.getTime() + 5000))?.status).toBe('released');
+    expect(
+      claimPlanningIntent(db, 42, { actor: 'owner', now: () => new Date(t0.getTime() + 6000) }),
+    ).toBeNull();
+    db.close();
+  });
+
+  it('reconcile from uncertain restarts the proof window and allows a claim after release', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    setBootId(db, 'boot-1');
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const drain = createDrainRequest(db, { requestedBy: 'owner', reason: 'r', now: t0 });
+    expect(refreshDrainProof(db, drain.id, new Date(t0.getTime() + 31_000))?.status).toBe(
+      'uncertain',
+    );
+    // Manual reconcile from uncertain restarts the proof deadline.
+    const recovered = reconcileDrain(db, drain.id, new Date(t0.getTime() + 31_000));
+    expect(recovered?.status).toBe('reconciled');
+    expect(new Date(recovered!.proofDeadline).getTime()).toBeGreaterThan(t0.getTime() + 31_000);
+    expect(confirmShutdown(db, drain.id, new Date(t0.getTime() + 32_000))?.status).toBe(
+      'confirmed',
+    );
+    setBootId(db, 'boot-2');
+    expect(releaseDrainGate(db, drain.id, new Date(t0.getTime() + 33_000))?.status).toBe(
+      'released',
+    );
+    expect(
+      claimPlanningIntent(db, 42, { actor: 'owner', now: () => new Date(t0.getTime() + 34_000) }),
+    ).toBeNull();
+    db.close();
+  });
+
+  it('pauses an assistance claim when a drain is created before the lock is taken', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'd6c-drain-assistance-'));
+    const db = openDatabase({ path: join(dir, 'app.sqlite') });
+    runMigrations(db, allMigrations);
+    let blocked = false;
+    const svc = new AssistanceService(
+      join(dir, 'assistance.json'),
+      { assistanceEnabled: false },
+      () => blocked,
+      db,
+    );
+    // Claim succeeds while no drain exists.
+    expect(svc.claimDispatchAttempt('h1', 'local', Date.now())).toMatchObject({ status: 'leased' });
+    // A drain created between the fast check and the lock must refuse
+    // the next claim: flip the gate, then claim again.
+    createDrainRequest(db, {
+      requestedBy: 'owner',
+      reason: 'r',
+      now: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    blocked = true;
+    expect(svc.claimDispatchAttempt('h2', 'local', Date.now())).toMatchObject({
+      status: 'not-due',
+    });
+    // The in-flight h1 is accounted in the lifecycle store.
+    expect(
+      db.prepare('SELECT COUNT(*) AS n FROM host_assistance_calls').get() as { n: number },
+    ).toMatchObject({ n: 1 });
+    svc.clearDispatchCall('h1');
+    expect(
+      db.prepare('SELECT COUNT(*) AS n FROM host_assistance_calls').get() as { n: number },
+    ).toMatchObject({ n: 0 });
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('blocks confirmation while a provider call is in flight', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const drain = createDrainRequest(db, { requestedBy: 'owner', reason: 'r', now: t0 });
+    // Simulate a leased assistance call whose provider is still running.
+    db.prepare(
+      "INSERT INTO host_assistance_calls (call_key, destination, created_at) VALUES ('live-1', 'local', ?)",
+    ).run(t0.toISOString());
+    expect(() => reconcileDrain(db, drain.id, new Date(t0.getTime() + 1000))).toThrow(/assistance/);
+    db.prepare("DELETE FROM host_assistance_calls WHERE call_key='live-1'").run();
+    expect(reconcileDrain(db, drain.id, new Date(t0.getTime() + 1000))?.status).toBe('reconciled');
+    expect(confirmShutdown(db, drain.id, new Date(t0.getTime() + 2000))?.status).toBe('confirmed');
+    db.close();
+  });
+
+  it('a second drain supersedes an old uncertain row so claims can proceed after release', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations);
+    setBootId(db, 'boot-1');
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const first = createDrainRequest(db, { requestedBy: 'owner', reason: 'r1', now: t0 });
+    expect(refreshDrainProof(db, first.id, new Date(t0.getTime() + 31_000))?.status).toBe(
+      'uncertain',
+    );
+    // Operator retries: the new drain supersedes the expired one.
+    const second = createDrainRequest(db, {
+      requestedBy: 'owner',
+      reason: 'r2',
+      now: new Date(t0.getTime() + 32_000),
+    });
+    expect(isDraining(db)).toBe(true);
+    expect(reconcileDrain(db, second.id, new Date(t0.getTime() + 33_000))?.status).toBe(
+      'reconciled',
+    );
+    expect(confirmShutdown(db, second.id, new Date(t0.getTime() + 34_000))?.status).toBe(
+      'confirmed',
+    );
+    setBootId(db, 'boot-2');
+    expect(releaseDrainGate(db, second.id, new Date(t0.getTime() + 35_000))?.status).toBe(
+      'released',
+    );
+    expect(isDraining(db)).toBe(false);
+    expect(
+      claimPlanningIntent(db, 42, { actor: 'owner', now: () => new Date(t0.getTime() + 36_000) }),
+    ).toBeNull();
+    db.close();
   });
 });
