@@ -727,15 +727,18 @@ export function Board(): JSX.Element {
   const selectionRef = useRef({ view, selectedProjectId });
   selectionRef.current = { view, selectedProjectId };
 
-  /** S10: selected project returned 404 (removed/unauthorised). Clear
-   *  all stale content (including unsaved new-card input, which must
-   *  not leak into the replacement project), then route from a fresh
-   *  server-authoritative list only. A list failure never falls back
-   *  to the cached list: stale content stays cleared, a retryable
-   *  error is shown, and focus moves to registration. */
-  const recoverMissingProject = useCallback(async (projectId: number): Promise<void> => {
+  /** S10: selected project returned 404 (removed/unauthorised), or an
+   *  authoritative project list dropped it. Clear all stale content
+   *  (including unsaved new-card input, which must not leak into the
+   *  replacement project), then route from a fresh server-authoritative
+   *  list only. Returns false on list failure: stale content stays
+   *  cleared, the selection is kept on the missing project so refreshes
+   *  retry, a retryable error is shown, and the recovery banner offers
+   *  a retry. The replacement notice is announced only after a
+   *  selection is actually made. */
+  const recoverMissingProject = useCallback(async (projectId: number): Promise<boolean> => {
     if (selectionRef.current.selectedProjectId !== projectId) {
-      return;
+      return false;
     }
     setDetail(null);
     setCards(null);
@@ -744,27 +747,27 @@ export function Board(): JSX.Element {
     setLoadError(null);
     setNewTitle('');
     setNewDetails('');
-    setMissingProjectRecovery(
-      'The selected project is no longer available. Showing the next available project.',
-    );
     let remaining: ProjectRecord[];
     try {
       remaining = (await listProjects()).projects.filter((p) => p.id !== projectId);
     } catch (error) {
       if (selectionRef.current.selectedProjectId !== projectId) {
-        return;
+        return false;
       }
-      setProjects([]);
-      setSelectedProjectId(null);
-      pendingFocusRef.current = 'reg-path';
+      setMissingProjectRecovery(
+        'The selected project is no longer available, but the project list could not be refreshed. Use Retry to find the next available project.',
+      );
       setLoadError(toErrorInfo(error));
-      return;
+      return false;
     }
     if (selectionRef.current.selectedProjectId !== projectId) {
-      return;
+      return false;
     }
     setProjects(remaining);
     if (remaining.length > 0) {
+      setMissingProjectRecovery(
+        'The selected project is no longer available. Showing the next available project.',
+      );
       pendingFocusRef.current = 'project-select';
       setSelectedProjectId(remaining[0]!.id);
     } else {
@@ -774,7 +777,30 @@ export function Board(): JSX.Element {
       pendingFocusRef.current = 'reg-path';
       setSelectedProjectId(null);
     }
+    return true;
   }, []);
+
+  /** Apply a fresh authoritative project list. If it drops the current
+   *  selection, run the same cleanup as a 404 (drafts, card view, notice)
+   *  instead of silently repointing at another project. Returns true
+   *  when recovery handled the switch. */
+  const applyAuthoritativeList = useCallback(
+    async (list: ProjectRecord[]): Promise<boolean> => {
+      setProjects(list);
+      const current = selectionRef.current.selectedProjectId;
+      if (current !== null && !list.some((project) => project.id === current)) {
+        return recoverMissingProject(current);
+      }
+      setSelectedProjectId((previous) => {
+        if (previous !== null && list.some((project) => project.id === previous)) {
+          return previous;
+        }
+        return list.length > 0 ? list[0]!.id : null;
+      });
+      return false;
+    },
+    [recoverMissingProject],
+  );
 
   const loadProjects = useCallback(async (): Promise<void> => {
     const gen = ++genRef.current;
@@ -783,20 +809,16 @@ export function Board(): JSX.Element {
       if (genRef.current !== gen) {
         return;
       }
-      setProjects(list);
-      setSelectedProjectId((current) => {
-        if (current !== null && list.some((project) => project.id === current)) {
-          return current;
-        }
-        return list.length > 0 ? list[0]!.id : null;
-      });
-      setLoadError(null);
+      const recovered = await applyAuthoritativeList(list);
+      if (!recovered && genRef.current === gen) {
+        setLoadError(null);
+      }
     } catch (error) {
       if (genRef.current === gen) {
         setLoadError(toErrorInfo(error));
       }
     }
-  }, []);
+  }, [applyAuthoritativeList]);
 
   useEffect(() => {
     void loadProjects();
@@ -897,11 +919,14 @@ export function Board(): JSX.Element {
         setRunsTick((tick) => tick + 1);
       } catch (error) {
         if (error instanceof BoardApiError && error.status === 404) {
-          // S10: an already-displayed project disappeared. Recover
-          // instead of propagating, so polling does not hold stale
-          // root/cards under "Live" forever.
-          await recoverMissingProject(projectId);
-          return;
+          // S10: an already-displayed project disappeared. Recover;
+          // if the replacement list cannot be fetched, propagate so
+          // the poller holds the cursor and re-delivers for retry
+          // instead of advancing past the failure.
+          if (await recoverMissingProject(projectId)) {
+            return;
+          }
+          throw error;
         }
         throw error;
       }
@@ -929,18 +954,16 @@ export function Board(): JSX.Element {
     async (events: EventRecord[]): Promise<void> => {
       if (events.some((event) => event.type === 'project.registered')) {
         const { projects: list } = await listProjects();
-        setProjects(list);
-        setSelectedProjectId((current) => {
-          if (current !== null && list.some((project) => project.id === current)) {
-            return current;
-          }
-          return list.length > 0 ? list[0]!.id : null;
-        });
+        if (await applyAuthoritativeList(list)) {
+          // Recovery already cleared stale content and selected a
+          // replacement; the selection effect loads it.
+          return;
+        }
       }
       await refreshCurrentViewStrict();
       setRecoveryRefresh((current) => current + 1);
     },
-    [refreshCurrentViewStrict],
+    [applyAuthoritativeList, refreshCurrentViewStrict],
   );
 
   // F2 review (P2): a failed INITIAL project-list load used to strand
@@ -1195,6 +1218,20 @@ export function Board(): JSX.Element {
       {missingProjectRecovery !== null && (
         <p role="status" data-testid="missing-project-recovery">
           {missingProjectRecovery}
+          {selectedProjectId !== null && (
+            <button
+              type="button"
+              data-testid="recovery-retry"
+              onClick={() => {
+                const current = selectionRef.current.selectedProjectId;
+                if (current !== null) {
+                  void recoverMissingProject(current);
+                }
+              }}
+            >
+              Retry
+            </button>
+          )}
         </p>
       )}
       {readiness?.litellm !== undefined && !readiness.litellm.available && (
@@ -1508,159 +1545,162 @@ export function Board(): JSX.Element {
             </p>
           )}
 
-          {view.name === 'card' && cardDetail !== null && cardDetail.card.id === view.cardId && (
-            <section aria-label="Card details" data-testid="card-detail">
-              <button
-                type="button"
-                onClick={() => {
-                  openRunSeqRef.current++;
-                  setFocusedRun(null);
-                  setCardDetail(null);
-                  pendingFocusRef.current = `card-${String(view.cardId)}`;
-                  setView({ name: 'board' });
-                }}
-                data-testid="back-to-board"
-              >
-                ← Back to board
-              </button>
-              <h3 data-testid="card-detail-title">{cardDetail.card.title}</h3>
-              <p className="card-details-text" data-testid="card-detail-details">
-                {cardDetail.card.details === '' ? '(no details)' : cardDetail.card.details}
-              </p>
-              <span
-                className={`badge status-${cardDetail.card.status}`}
-                role="status"
-                data-testid="card-detail-status"
-              >
-                {STATUS_LABELS[cardDetail.card.status]}
-              </span>
-              <ConversationPanel
-                projectId={cardDetail.card.projectId}
-                cardId={cardDetail.card.id}
-              />
-
-              <div className="lifecycle-actions">
-                {NEXT_STATUSES[cardDetail.card.status].map((status) => (
-                  <button
-                    key={status}
-                    type="button"
-                    disabled={mutation.busy}
-                    onClick={() => void handleStatusChange(cardDetail.card, status)}
-                    data-testid={`move-${status}`}
-                  >
-                    {mutation.busy ? 'Working…' : `Move to ${STATUS_LABELS[status]}`}
-                  </button>
-                ))}
-                {NEXT_STATUSES[cardDetail.card.status].length === 0 && (
-                  <span className="empty-hint">This card is done.</span>
-                )}
-              </div>
-
-              <section aria-label="Attempts" data-testid="attempts-section">
-                <h4>Attempts</h4>
-                {cardDetail.attempts.length === 0 && (
-                  <p className="empty-hint" data-testid="no-attempts">
-                    No attempts yet.
-                  </p>
-                )}
-                <ul className="attempt-list" aria-live="polite" aria-relevant="additions text">
-                  {cardDetail.attempts.map((attempt) => (
-                    <li key={attempt.id} data-testid={`attempt-${attempt.id}`}>
-                      <span className={`badge attempt-${attempt.status}`}>{attempt.status}</span>{' '}
-                      started {attempt.startedAt}
-                      {attempt.finishedAt === undefined ? '' : `, finished ${attempt.finishedAt}`}
-                      {attempt.resultSummary === undefined ? '' : ` — ${attempt.resultSummary}`}
-                    </li>
-                  ))}
-                </ul>
+          {view.name === 'card' &&
+            cardDetail !== null &&
+            cardDetail.card.id === view.cardId &&
+            cardDetail.card.projectId === selectedProjectId && (
+              <section aria-label="Card details" data-testid="card-detail">
                 <button
                   type="button"
-                  disabled={mutation.busy}
-                  onClick={() => void handleStartAttempt(cardDetail.card.id)}
-                  data-testid="start-attempt"
+                  onClick={() => {
+                    openRunSeqRef.current++;
+                    setFocusedRun(null);
+                    setCardDetail(null);
+                    pendingFocusRef.current = `card-${String(view.cardId)}`;
+                    setView({ name: 'board' });
+                  }}
+                  data-testid="back-to-board"
                 >
-                  {mutation.busy ? 'Starting…' : 'Start attempt'}
+                  ← Back to board
                 </button>
-                {cardDetail.attempts.some((attempt) => attempt.status === 'running') && (
-                  <div className="finish-controls" data-testid="finish-controls">
-                    <label htmlFor="finish-summary">Result summary</label>
-                    <input
-                      id="finish-summary"
-                      type="text"
-                      value={finishSummary}
-                      onChange={(event) => setFinishSummary(event.target.value)}
-                      data-testid="finish-summary"
-                    />
-                    {cardDetail.attempts
-                      .filter((attempt) => attempt.status === 'running')
-                      .map((attempt) => (
-                        <span key={attempt.id} className="finish-buttons">
-                          <button
-                            type="button"
-                            disabled={mutation.busy}
-                            onClick={() => void handleFinishAttempt(attempt.id, 'succeeded')}
-                            data-testid={`finish-succeeded-${attempt.id}`}
-                          >
-                            Mark succeeded
-                          </button>
-                          <button
-                            type="button"
-                            disabled={mutation.busy}
-                            onClick={() => void handleFinishAttempt(attempt.id, 'failed')}
-                            data-testid={`finish-failed-${attempt.id}`}
-                          >
-                            Mark failed
-                          </button>
-                        </span>
-                      ))}
-                  </div>
-                )}
-              </section>
+                <h3 data-testid="card-detail-title">{cardDetail.card.title}</h3>
+                <p className="card-details-text" data-testid="card-detail-details">
+                  {cardDetail.card.details === '' ? '(no details)' : cardDetail.card.details}
+                </p>
+                <span
+                  className={`badge status-${cardDetail.card.status}`}
+                  role="status"
+                  data-testid="card-detail-status"
+                >
+                  {STATUS_LABELS[cardDetail.card.status]}
+                </span>
+                <ConversationPanel
+                  projectId={cardDetail.card.projectId}
+                  cardId={cardDetail.card.id}
+                />
 
-              {/* F3.5: the runs panel (approval & replan UI) lives on the
+                <div className="lifecycle-actions">
+                  {NEXT_STATUSES[cardDetail.card.status].map((status) => (
+                    <button
+                      key={status}
+                      type="button"
+                      disabled={mutation.busy}
+                      onClick={() => void handleStatusChange(cardDetail.card, status)}
+                      data-testid={`move-${status}`}
+                    >
+                      {mutation.busy ? 'Working…' : `Move to ${STATUS_LABELS[status]}`}
+                    </button>
+                  ))}
+                  {NEXT_STATUSES[cardDetail.card.status].length === 0 && (
+                    <span className="empty-hint">This card is done.</span>
+                  )}
+                </div>
+
+                <section aria-label="Attempts" data-testid="attempts-section">
+                  <h4>Attempts</h4>
+                  {cardDetail.attempts.length === 0 && (
+                    <p className="empty-hint" data-testid="no-attempts">
+                      No attempts yet.
+                    </p>
+                  )}
+                  <ul className="attempt-list" aria-live="polite" aria-relevant="additions text">
+                    {cardDetail.attempts.map((attempt) => (
+                      <li key={attempt.id} data-testid={`attempt-${attempt.id}`}>
+                        <span className={`badge attempt-${attempt.status}`}>{attempt.status}</span>{' '}
+                        started {attempt.startedAt}
+                        {attempt.finishedAt === undefined ? '' : `, finished ${attempt.finishedAt}`}
+                        {attempt.resultSummary === undefined ? '' : ` — ${attempt.resultSummary}`}
+                      </li>
+                    ))}
+                  </ul>
+                  <button
+                    type="button"
+                    disabled={mutation.busy}
+                    onClick={() => void handleStartAttempt(cardDetail.card.id)}
+                    data-testid="start-attempt"
+                  >
+                    {mutation.busy ? 'Starting…' : 'Start attempt'}
+                  </button>
+                  {cardDetail.attempts.some((attempt) => attempt.status === 'running') && (
+                    <div className="finish-controls" data-testid="finish-controls">
+                      <label htmlFor="finish-summary">Result summary</label>
+                      <input
+                        id="finish-summary"
+                        type="text"
+                        value={finishSummary}
+                        onChange={(event) => setFinishSummary(event.target.value)}
+                        data-testid="finish-summary"
+                      />
+                      {cardDetail.attempts
+                        .filter((attempt) => attempt.status === 'running')
+                        .map((attempt) => (
+                          <span key={attempt.id} className="finish-buttons">
+                            <button
+                              type="button"
+                              disabled={mutation.busy}
+                              onClick={() => void handleFinishAttempt(attempt.id, 'succeeded')}
+                              data-testid={`finish-succeeded-${attempt.id}`}
+                            >
+                              Mark succeeded
+                            </button>
+                            <button
+                              type="button"
+                              disabled={mutation.busy}
+                              onClick={() => void handleFinishAttempt(attempt.id, 'failed')}
+                              data-testid={`finish-failed-${attempt.id}`}
+                            >
+                              Mark failed
+                            </button>
+                          </span>
+                        ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* F3.5: the runs panel (approval & replan UI) lives on the
                   card screen — runs belong to their card (identities stay
                   separate; the panel owns its own load/generation state). */}
-              <RunsPanel
-                key={cardDetail.card.id}
-                initialDraft={draftsRef.current.get(cardDetail.card.id)}
-                onDraftChange={(draft) => {
-                  draftsRef.current.set(cardDetail.card.id, draft);
-                  draftProjectsRef.current.set(cardDetail.card.id, cardDetail.card.projectId);
-                  dirtyDraftsRef.current.add(cardDetail.card.id);
-                }}
-                cardId={cardDetail.card.id}
-                projectId={cardDetail.card.projectId}
-                busy={mutation.busy}
-                onSubmit={submitMutation}
-                refreshTick={runsTick}
-                onSelectedRunChange={(runId) => {
-                  if (
-                    focusedRun !== null &&
-                    focusedRun.cardId === cardDetail.card.id &&
-                    runId === focusedRun.runId
-                  ) {
-                    return; // same run: keep any attention actionRef/revision
+                <RunsPanel
+                  key={cardDetail.card.id}
+                  initialDraft={draftsRef.current.get(cardDetail.card.id)}
+                  onDraftChange={(draft) => {
+                    draftsRef.current.set(cardDetail.card.id, draft);
+                    draftProjectsRef.current.set(cardDetail.card.id, cardDetail.card.projectId);
+                    dirtyDraftsRef.current.add(cardDetail.card.id);
+                  }}
+                  cardId={cardDetail.card.id}
+                  projectId={cardDetail.card.projectId}
+                  busy={mutation.busy}
+                  onSubmit={submitMutation}
+                  refreshTick={runsTick}
+                  onSelectedRunChange={(runId) => {
+                    if (
+                      focusedRun !== null &&
+                      focusedRun.cardId === cardDetail.card.id &&
+                      runId === focusedRun.runId
+                    ) {
+                      return; // same run: keep any attention actionRef/revision
+                    }
+                    setFocusedRun({ cardId: cardDetail.card.id, runId });
+                  }}
+                  focusedRunId={
+                    focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                      ? focusedRun.runId
+                      : null
                   }
-                  setFocusedRun({ cardId: cardDetail.card.id, runId });
-                }}
-                focusedRunId={
-                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
-                    ? focusedRun.runId
-                    : null
-                }
-                focusedActionRef={
-                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
-                    ? (focusedRun.actionRef ?? null)
-                    : null
-                }
-                focusedRevision={
-                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
-                    ? (focusedRun.revision ?? null)
-                    : null
-                }
-              />
-            </section>
-          )}
+                  focusedActionRef={
+                    focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                      ? (focusedRun.actionRef ?? null)
+                      : null
+                  }
+                  focusedRevision={
+                    focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                      ? (focusedRun.revision ?? null)
+                      : null
+                  }
+                />
+              </section>
+            )}
         </>
       )}
     </section>

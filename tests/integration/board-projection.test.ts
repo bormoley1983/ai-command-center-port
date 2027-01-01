@@ -186,18 +186,20 @@ describe('P07 projections', () => {
     const search = await s.inject({
       method: 'POST',
       url: '/api/v1/attention/search',
-      payload: { q: 'Which label' },
+      payload: { q: 'Which label', reason: 'answer' },
       headers: headers(jar),
     });
     expect(search.statusCode).toBe(200);
     expect((search.json() as any).items.length).toBe(2);
     // S10 parity: search and the attention projection agree on the
-    // same scope — identical item identities for the matching query.
+    // same scope — identical item identities AND counts.pending.
     const attAll = await s.inject({
       method: 'GET',
       url: '/api/v1/attention?reason=answer',
       headers: headers(jar),
     });
+    expect((search.json() as any).counts.pending).toBe(2);
+    expect((attAll.json() as any).counts.pending).toBe(2);
     const key = (i: any): string => `${String(i.cardId)}:${String(i.actionRef)}`;
     const searched = ((search.json() as any).items as any[]).map(key).sort();
     const inAttention = ((attAll.json() as any).items as any[])
@@ -206,6 +208,41 @@ describe('P07 projections', () => {
       .sort();
     expect(searched).toEqual(inAttention);
     expect(searched).toHaveLength(2);
+    // Answer one question; both reads must drop to 1 with the same
+    // surviving identity.
+    const csrf = jar.get(CSRF_COOKIE_NAME);
+    const answered = await s.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${waiting.run.id}/questions/${waiting.question.id}/answer`,
+      headers: headers(jar, {
+        'x-csrf-token': csrf ?? '',
+        'content-type': 'application/json',
+        'idempotency-key': 's10-parity-answer-1',
+      }),
+      payload: { answer: 'Use label X', expectedStateVersion: waiting.run.stateVersion },
+    });
+    expect(answered.statusCode).toBe(200);
+    const search2 = await s.inject({
+      method: 'POST',
+      url: '/api/v1/attention/search',
+      payload: { q: 'Which label', reason: 'answer' },
+      headers: headers(jar),
+    });
+    const att2 = await s.inject({
+      method: 'GET',
+      url: '/api/v1/attention?reason=answer',
+      headers: headers(jar),
+    });
+    expect((search2.json() as any).counts.pending).toBe(1);
+    expect((att2.json() as any).counts.pending).toBe(1);
+    const searched2 = ((search2.json() as any).items as any[]).map(key).sort();
+    const inAttention2 = ((att2.json() as any).items as any[])
+      .filter((i: any) => String(i.summary ?? '').includes('Which label'))
+      .map(key)
+      .sort();
+    expect(searched2).toEqual(inAttention2);
+    expect(searched2).toHaveLength(1);
+    expect(searched2).not.toContain(`${waiting.card.id}:question-${waiting.question.id}`);
     const unauth = await s.inject({ method: 'GET', url: '/api/v1/attention' });
     expect(unauth.statusCode).toBe(401);
     expect(
