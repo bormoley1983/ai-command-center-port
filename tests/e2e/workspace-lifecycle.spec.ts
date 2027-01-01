@@ -101,34 +101,84 @@ test('genuine card GET 404 surfaces the missing-card lookup', async ({ page }) =
   await page.unroute(`**/api/v1/cards/${cardId}`);
 });
 
-test('stale restore is refused once, hit invalidated, fresh search restores', async ({ page }) => {
+test('stale restore is refused once by the server, hit invalidated, fresh search restores', async ({
+  page,
+  browser,
+}) => {
   await signIn(page);
-  const title = await openMissingCardLookup(page, 'e2e-s12-stale-');
+  const { title, cardId } = await openMissingCardLookup(page, 'e2e-s12-stale-');
   const lookup = page.getByTestId('missing-card-lookup');
   await lookup.getByLabel('Archive search').fill(title);
   await lookup.getByRole('button', { name: 'Search archive' }).click();
   await expect(lookup).toContainText(title);
-  // First restore attempt fails with a stale-revision 409 (archive
-  // revision moved after search): exactly one mutation, no auto-retry,
-  // hit invalidated so the stale revision cannot be retried.
+  // A second authenticated client advances the archive revision for
+  // real: restore, complete again and re-archive (archive_revision
+  // moves from the card revision 3 to 6). The first page's stale
+  // hit now genuinely fails the server's revision checks.
+  const second = await browser.newContext();
+  try {
+    const secondPage = await second.newPage();
+    await signIn(secondPage);
+    const search = await second.request.get(
+      `/api/v1/archive/search?q=${encodeURIComponent(title)}`,
+    );
+    expect(search.ok(), await search.text()).toBeTruthy();
+    const hit = (await search.json()).search.hits.find(
+      (h: { cardId: number }) => h.cardId === cardId,
+    );
+    expect(hit, 'second client finds the archive hit').toBeTruthy();
+    const csrf2 = (await second.cookies()).find((c) => c.name === CSRF_COOKIE_NAME)?.value ?? '';
+    const restored = await second.request.post(`/api/v1/cards/${cardId}/restore`, {
+      data: { expectedRevision: hit.revision, archiveRevision: hit.archiveRevision },
+      headers: { [CSRF_HEADER_NAME]: csrf2, 'idempotency-key': randomUUID() },
+    });
+    expect(restored.ok(), await restored.text()).toBeTruthy();
+    // Read the live revision after each mutation instead of assuming
+    // how many transitions restore/archive advance it.
+    const liveRevision = async (): Promise<number> => {
+      const got = await second.request.get(`/api/v1/cards/${cardId}`);
+      expect(got.ok(), await got.text()).toBeTruthy();
+      return (await got.json()).card.revision as number;
+    };
+    for (const status of ['in_progress', 'done'] as const) {
+      const step = await second.request.patch(`/api/v1/cards/${cardId}`, {
+        data: { status, expectedRevision: await liveRevision() },
+        headers: { [CSRF_HEADER_NAME]: csrf2, 'idempotency-key': randomUUID() },
+      });
+      expect(step.ok(), await step.text()).toBeTruthy();
+    }
+    // The API correctly suppresses immediate re-archive (minimum
+    // 1-day window), so re-arm the archived row at the advanced
+    // revision via the same DB-seeding pattern archive-restore.spec.ts
+    // uses: archive_revision now binds to the second client's
+    // advanced card revision, and the first page's stale hit fails
+    // the server's real revision checks.
+    const { DatabaseSync } = await import('node:sqlite');
+    const { E2E_DB_PATH } = await import('./paths.js');
+    const db = new DatabaseSync(E2E_DB_PATH);
+    try {
+      db.prepare(
+        'UPDATE archived_cards SET restored_at=NULL, archive_revision=?, rearchive_suppressed_until=? WHERE card_id=?',
+      ).run(await liveRevision(), '2027-02-01T00:00:00.000Z', cardId);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await second.close();
+  }
+  // First restore attempt: exactly one real server refusal, no
+  // auto-retry, hit invalidated so the stale revision cannot retry.
   let restoreAttempts = 0;
   await page.route('**/api/v1/cards/*/restore', async (route) => {
     restoreAttempts += 1;
-    if (restoreAttempts === 1) {
-      await route.fulfill({
-        status: 409,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: 'Stale revision' }),
-      });
-      return;
-    }
     await route.continue();
   });
   await lookup.getByRole('button', { name: 'Restore' }).click();
   await expect(lookup).toContainText('Search again');
   expect(restoreAttempts).toBe(1);
   await expect(lookup.getByRole('button', { name: 'Restore' })).toHaveCount(0);
-  // Fresh search + confirmed restore returns to the same card page.
+  // Fresh search binds the new revisions; explicit restore returns
+  // to the same card page.
   await lookup.getByRole('button', { name: 'Search archive' }).click();
   await expect(lookup).toContainText(title);
   await lookup.getByRole('button', { name: 'Restore' }).click();
@@ -137,9 +187,45 @@ test('stale restore is refused once, hit invalidated, fresh search restores', as
   await page.unroute('**/api/v1/cards/*/restore');
 });
 
+test('failed draft save keeps the draft across navigation', async ({ page }) => {
+  await signIn(page);
+  const project = createNonGitProject(sandbox);
+  await ensureProjectWithPrefix(page, 'e2e-s12-failed-save-', project.path);
+  const title = `S12 failed save ${randomUUID().slice(0, 8)}`;
+  await page.getByTestId('new-title').fill(title);
+  await page.getByTestId('new-details').fill('S12 lifecycle details');
+  await page.getByTestId('create-card-button').click();
+  const card = page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await card.click();
+  await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });
+  const textarea = page.getByLabel('Draft');
+  await textarea.fill('unsaved after failed save');
+  await page.route('**/api/v1/cards/*/drafts/*', async (route) => {
+    if (route.request().method() === 'PUT') {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Conflict' }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await expect(page.getByText('Changed elsewhere')).toBeVisible({ timeout: 15_000 });
+  await page.unroute('**/api/v1/cards/*/drafts/*');
+  await page.getByTestId('back-to-board').click();
+  await expect(page.getByTestId('default-area')).toBeVisible({ timeout: 15_000 });
+  await card.click();
+  await expect(page.getByLabel('Draft')).toHaveValue('unsaved after failed save');
+});
+
 /** Create, complete and archive a card while its detail is open, so
  *  the view surfaces the missing-card lookup. */
-async function openMissingCardLookup(page: Page, prefix: string): Promise<string> {
+async function openMissingCardLookup(
+  page: Page,
+  prefix: string,
+): Promise<{ title: string; cardId: number }> {
   const project = createNonGitProject(sandbox);
   await ensureProjectWithPrefix(page, prefix, project.path);
   const title = `S12 ${prefix} ${randomUUID().slice(0, 8)}`;
@@ -168,14 +254,14 @@ async function openMissingCardLookup(page: Page, prefix: string): Promise<string
   expect(archived.ok(), await archived.text()).toBeTruthy();
   const lookup = page.getByTestId('missing-card-lookup');
   await expect(lookup).toBeVisible({ timeout: 15_000 });
-  return title;
+  return { title, cardId };
 }
 
 for (const width of [1440, 768, 390, 320]) {
   test(`missing-card lookup axe + keyboard restore at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await signIn(page);
-    const title = await openMissingCardLookup(page, `e2e-s12-${width}-`);
+    const { title } = await openMissingCardLookup(page, `e2e-s12-${width}-`);
     const lookup = page.getByTestId('missing-card-lookup');
     // axe with the lookup itself visible (not just the empty board).
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);

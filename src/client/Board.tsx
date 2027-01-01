@@ -137,6 +137,23 @@ interface MutationState {
 
 const IDLE_MUTATION: MutationState = { busy: false, error: null, pending: null };
 
+export function retirePendingConversationDraft(
+  pending: Map<number, { text: string; revision: number }>,
+  cardId: number,
+  text: string,
+  revision: number,
+): void {
+  // Retire only the acknowledged version; a dependent newer pending
+  // edit survives but advances to the acknowledged revision instead
+  // of its stale base.
+  const current = pending.get(cardId);
+  if (current?.text === text) {
+    pending.delete(cardId);
+  } else if (current !== undefined) {
+    pending.set(cardId, { text: current.text, revision });
+  }
+}
+
 export function Board(): JSX.Element {
   const [projects, setProjects] = useState<ProjectRecord[] | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
@@ -1668,15 +1685,14 @@ export function Board(): JSX.Element {
                       revision,
                     });
                   }}
-                  onDraftSaved={(text) => {
-                    // Retire only the acknowledged version; newer typing
-                    // stored after the save must survive.
-                    if (
-                      pendingConversationDraftsRef.current.get(cardDetail.card.id)?.text === text
-                    ) {
-                      pendingConversationDraftsRef.current.delete(cardDetail.card.id);
-                    }
-                  }}
+                  onDraftSaved={(text, revision) =>
+                    retirePendingConversationDraft(
+                      pendingConversationDraftsRef.current,
+                      cardDetail.card.id,
+                      text,
+                      revision,
+                    )
+                  }
                 />
 
                 <div className="lifecycle-actions">

@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { Board } from '../../src/client/Board.js';
+import { Board, retirePendingConversationDraft } from '../../src/client/Board.js';
 import { registerProject } from '../../src/client/board-api.js';
 import type {
   AttemptRecord,
@@ -508,6 +508,21 @@ afterEach(() => {
 });
 
 // --- tests ---------------------------------------------------------------------
+
+describe('retirePendingConversationDraft', () => {
+  it('deletes an exact acknowledgement and advances a dependent newer edit', () => {
+    const pending = new Map([
+      [1, { text: 'newer', revision: 3 }],
+      [2, { text: 'exact', revision: 3 }],
+    ]);
+    retirePendingConversationDraft(pending, 1, 'acknowledged', 4);
+    expect(pending.get(1)).toEqual({ text: 'newer', revision: 4 });
+    retirePendingConversationDraft(pending, 2, 'exact', 4);
+    expect(pending.has(2)).toBe(false);
+    retirePendingConversationDraft(pending, 99, 'none', 1);
+    expect(pending.has(99)).toBe(false);
+  });
+});
 
 describe('empty state + registration', () => {
   it('shows the registration panel when no project exists and registers via the API', async () => {

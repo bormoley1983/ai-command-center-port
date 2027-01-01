@@ -40,8 +40,10 @@ interface Props {
   initialDraftRevision?: number;
   onDraftChange?: (text: string, revision: number) => void;
   /** Fired when a draft version is acknowledged (autosave success or
-   *  queue) so Board can retire only that exact pending version. */
-  onDraftSaved?: (text: string) => void;
+   *  queue) so Board can retire only that exact pending version; a
+   *  dependent newer pending edit keeps its text but advances to the
+   *  acknowledged revision. */
+  onDraftSaved?: (text: string, revision: number) => void;
 }
 
 export function ConversationPanel({
@@ -72,6 +74,15 @@ export function ConversationPanel({
     undoStackRef.current = undoStack;
   }, [undoStack]);
   const revisionRef = useRef(0);
+  // Base revision the composer text was typed against (the durable
+  // revision on a clean load, the Board-held pending revision on a
+  // pending restore). Saves must use this base, never the newer
+  // durable revision discovered on a mismatch.
+  const localBaseRef = useRef(0);
+  // True when a pending draft was restored over a newer durable
+  // revision: all mutations are gated until explicit reconciliation.
+  const conflictedRef = useRef(false);
+  const durableRef = useRef<{ body: string; revision: number }>({ body: '', revision: 0 });
   const textRef = useRef('');
   // Bumped when a queue submission takes ownership of the composer: any
   // autosave timer or in-flight save started before the bump must not
@@ -148,22 +159,37 @@ export function ConversationPanel({
         // on mismatch keep the text but surface a conflict and do not
         // submit against the newer durable revision.
         const body = pendingDraft ?? restored?.body ?? '';
+        const durableRevision = restored?.revision ?? 0;
+        durableRef.current = { body: restored?.body ?? '', revision: durableRevision };
         setText(body);
         textRef.current = body;
-        setRevision(restored?.revision ?? 0);
-        revisionRef.current = restored?.revision ?? 0;
+        setRevision(durableRevision);
         if (
           pendingDraft !== undefined &&
           pendingRevision !== undefined &&
-          pendingRevision === (restored?.revision ?? 0)
+          pendingRevision === durableRevision
         ) {
+          conflictedRef.current = false;
+          localBaseRef.current = pendingRevision;
+          revisionRef.current = pendingRevision;
           setStatus('unsaved');
         } else if (
           pendingDraft !== undefined &&
           pendingRevision !== undefined &&
-          pendingRevision !== (restored?.revision ?? 0)
+          pendingRevision !== durableRevision
         ) {
+          // Preserve the local base: keep reporting pendingRevision so
+          // a remount still mismatches instead of overwriting the newer
+          // durable revision, and keep the status gated until the user
+          // explicitly reconciles.
+          conflictedRef.current = true;
+          localBaseRef.current = pendingRevision;
+          revisionRef.current = pendingRevision;
           setStatus('changed-elsewhere');
+        } else {
+          conflictedRef.current = false;
+          localBaseRef.current = durableRevision;
+          revisionRef.current = durableRevision;
         }
         setDraftReady(true);
       } catch {
@@ -186,6 +212,9 @@ export function ConversationPanel({
     })();
     return (): void => {
       cancelled = true;
+      // Invalidate any in-flight autosave acknowledgement from this
+      // mount so it cannot retire a newer pending edit after remount.
+      draftGenerationRef.current += 1;
     };
   }, [projectId, cardId, purpose, loadHistory, loadQueued, loadAttachments]);
 
@@ -203,10 +232,12 @@ export function ConversationPanel({
             return;
           }
           revisionRef.current = draft.revision;
+          localBaseRef.current = draft.revision;
           setRevision(draft.revision);
-          if (textRef.current === submittedBody) {
-            onDraftSaved?.(submittedBody);
-          }
+          // Always report acknowledgement with the new durable revision:
+          // Board retires an exact match and advances a dependent newer
+          // pending edit to this revision instead of its stale base.
+          onDraftSaved?.(submittedBody, draft.revision);
           // A stale success must not mark newer edits (insert/undo/manual)
           // as saved: advance the revision but stay dirty so a new
           // autosave timer fires for the latest body.
@@ -242,7 +273,9 @@ export function ConversationPanel({
     textRef.current = next.text;
     setText(next.text);
     onDraftChange?.(next.text, revisionRef.current);
-    setStatus('unsaved');
+    if (!conflictedRef.current) {
+      setStatus('unsaved');
+    }
     setUndoValid(true);
     setInsertPreview(
       `Inserted (not sent): "${reply.text}" into project ${String(projectId)}, card ${String(cardId)} (${purpose}). It does not authorize a command or remote destination.`,
@@ -259,7 +292,9 @@ export function ConversationPanel({
     textRef.current = prev.text;
     setText(prev.text);
     onDraftChange?.(prev.text, revisionRef.current);
-    setStatus('unsaved');
+    if (!conflictedRef.current) {
+      setStatus('unsaved');
+    }
     setInsertPreview('Insertion undone.');
     requestAnimationFrame(() => textareaRef.current?.setSelectionRange(prev.cursor, prev.cursor));
   };
@@ -352,7 +387,9 @@ export function ConversationPanel({
           textRef.current = ev.target.value;
           onDraftChange?.(ev.target.value, revisionRef.current);
           setText(ev.target.value);
-          setStatus('unsaved');
+          if (!conflictedRef.current) {
+            setStatus('unsaved');
+          }
           setUndoValid(false);
           setInsertPreview(null);
           setUndoStack(createUndoStack());
@@ -361,9 +398,35 @@ export function ConversationPanel({
         }}
       />
       <p>Revision {String(revision)}</p>
+      {status === 'changed-elsewhere' && (
+        <button
+          type="button"
+          onClick={() => {
+            void fetchDraft(projectId, cardId, purpose)
+              .then(({ draft }) => {
+                const durable = draft ?? durableRef.current;
+                conflictedRef.current = false;
+                localBaseRef.current = durable.revision;
+                revisionRef.current = durable.revision;
+                setRevision(durable.revision);
+                setText(durable.body);
+                textRef.current = durable.body;
+                setStatus('idle');
+                onDraftChange?.(durable.body, durable.revision);
+                onDraftSaved?.(durable.body, durable.revision);
+              })
+              .catch(() => setError('Could not load the latest draft.'));
+          }}
+        >
+          Use latest draft
+        </button>
+      )}
       <button
         type="button"
         onClick={() => {
+          if (conflictedRef.current) {
+            return;
+          }
           submissionMarkRef.current = undoStackRef.current.previous.length;
           const submittedBody = textRef.current;
           const submittedRevision = revisionRef.current;
@@ -417,7 +480,18 @@ export function ConversationPanel({
                 setRevision(0);
                 revisionRef.current = 0;
                 setStatus('idle');
-                onDraftSaved?.(submittedBody);
+                onDraftSaved?.(submittedBody, 0);
+              } else if (
+                textRef.current !== submittedBody &&
+                draftGenerationRef.current === submissionGeneration
+              ) {
+                // The durable draft was discarded by the queue: newer
+                // typing starts from revision 0, not the deleted base.
+                setRevision(0);
+                revisionRef.current = 0;
+                localBaseRef.current = 0;
+                setStatus('unsaved');
+                onDraftSaved?.(submittedBody, 0);
               }
               // Reconcile: a draft save that landed after the enqueue
               // transaction would have recreated the queued text; discard
@@ -446,7 +520,10 @@ export function ConversationPanel({
               setError('Could not queue message.');
             });
         }}
-        disabled={text.trim().length === 0 && attachments.every((a) => a.uploadState !== 'ready')}
+        disabled={
+          status === 'changed-elsewhere' ||
+          (text.trim().length === 0 && attachments.every((a) => a.uploadState !== 'ready'))
+        }
       >
         Queue follow-up
       </button>

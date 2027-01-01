@@ -1483,7 +1483,7 @@ describe('ConversationPanel typing while enqueue pending', () => {
       await new Promise((r) => setTimeout(r, 650));
     });
     expect(api.saveDraft).toHaveBeenCalledWith(1, 2, 'follow-up', 'typed-in-window', 3);
-    expect(onDraftSaved).toHaveBeenCalledWith('typed-in-window');
+    expect(onDraftSaved).toHaveBeenCalledWith('typed-in-window', 4);
   });
   it('S12: mismatched pending revision keeps text, shows conflict, never autosaves', async () => {
     vi.mocked(api.saveDraft).mockClear();
@@ -1505,5 +1505,179 @@ describe('ConversationPanel typing while enqueue pending', () => {
       await new Promise((r) => setTimeout(r, 650));
     });
     expect(api.saveDraft).not.toHaveBeenCalled();
+  });
+  it('S12: after a mismatch, typing/insert/queue never save against the newer revision', async () => {
+    vi.mocked(api.saveDraft).mockClear();
+    vi.mocked(prefsApi.listSavedReplies).mockResolvedValue([
+      {
+        id: 1,
+        name: 'thanks',
+        text: 'Thanks!',
+        buttonLabel: 'Thanks',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    const onDraftChange = vi.fn();
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        createElement(ConversationPanel, {
+          projectId: 1,
+          cardId: 2,
+          initialDraft: 'typed-in-window',
+          initialDraftRevision: 4,
+          onDraftChange,
+        }),
+      );
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!;
+    await act(async () => {
+      setter.call(textarea, 'typed-in-window!');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-insert-1"]')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(api.saveDraft).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('Changed elsewhere');
+    // Queue is gated too, and pending reports keep the local base 4.
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find((b) => b.textContent === 'Queue follow-up')!
+        .click();
+    });
+    expect(api.enqueueMessage).not.toHaveBeenCalled();
+    expect(onDraftChange).toHaveBeenLastCalledWith(expect.stringContaining('typed-in-window!'), 4);
+    // Undo of an insertion made while conflicted stays conflicted.
+    await act(async () => {
+      container
+        .querySelector('[data-testid="composer-undo-insert"]')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Changed elsewhere');
+    expect(api.saveDraft).not.toHaveBeenCalled();
+    // Explicit reconciliation adopts the durable draft.
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find((b) => b.textContent === 'Use latest draft')!
+        .click();
+    });
+    await flush();
+    expect(textarea.value).toBe('saved');
+  });
+  it('S12: dependent edit during a deferred save is re-saved at the acknowledged revision', async () => {
+    let resolveSave!: (v: Awaited<ReturnType<typeof api.saveDraft>>) => void;
+    vi.mocked(api.saveDraft).mockImplementationOnce(
+      () =>
+        new Promise<Awaited<ReturnType<typeof api.saveDraft>>>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onDraftSaved = vi.fn();
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2, onDraftSaved }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!;
+    await act(async () => {
+      setter.call(textarea, 'first');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(api.saveDraft).toHaveBeenLastCalledWith(1, 2, 'follow-up', 'first', 3);
+    await act(async () => {
+      setter.call(textarea, 'first + newer');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      resolveSave({
+        draft: {
+          user: 'owner',
+          projectId: 1,
+          cardId: 2,
+          purpose: 'follow-up',
+          body: 'first',
+          revision: 4,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(onDraftSaved).toHaveBeenCalledWith('first', 4);
+    expect(api.saveDraft).toHaveBeenLastCalledWith(1, 2, 'follow-up', 'first + newer', 4);
+  });
+  it('S12: typing during a deferred queue restarts from revision 0', async () => {
+    let resolveEnqueue!: (v: Awaited<ReturnType<typeof api.enqueueMessage>>) => void;
+    vi.mocked(api.enqueueMessage).mockImplementationOnce(
+      () =>
+        new Promise<Awaited<ReturnType<typeof api.enqueueMessage>>>((resolve) => {
+          resolveEnqueue = resolve;
+        }),
+    );
+    const onDraftSaved = vi.fn();
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2, onDraftSaved }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!;
+    await act(async () => {
+      setter.call(textarea, 'queued');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find((b) => b.textContent === 'Queue follow-up')!
+        .click();
+    });
+    await act(async () => {
+      setter.call(textarea, 'queued + newer');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      resolveEnqueue({
+        message: {
+          id: 1,
+          cardId: 2,
+          projectId: 1,
+          seq: 1,
+          status: 'queued',
+          body: 'queued',
+          purpose: 'follow-up',
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      } as unknown as Awaited<ReturnType<typeof api.enqueueMessage>>);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await flush();
+    expect(onDraftSaved).toHaveBeenCalledWith('queued', 0);
+    expect(textarea.value).toBe('queued + newer');
+    expect(container.textContent).toContain('Revision 0');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(api.saveDraft).toHaveBeenLastCalledWith(1, 2, 'follow-up', 'queued + newer', 0);
   });
 });
