@@ -43,6 +43,8 @@ export function PreferencesPanel({
   const [draftStack, setDraftStack] = useState(() => createUndoStack());
   const [preview, setPreview] = useState<string | null>(null);
   const [portrait, setPortrait] = useState('');
+  const [savingReply, setSavingReply] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
 
   const refresh = async (): Promise<void> => {
     try {
@@ -74,6 +76,8 @@ export function PreferencesPanel({
   }, [projectId]);
 
   const saveReply = async (): Promise<void> => {
+    if (savingReply) return;
+    setSavingReply(true);
     setError(null);
     try {
       const body = { name, text, buttonLabel: buttonLabel || null };
@@ -89,9 +93,13 @@ export function PreferencesPanel({
       await refresh();
     } catch {
       setError('Could not save reply. A duplicate label needs a different name.');
+    } finally {
+      setSavingReply(false);
     }
   };
   const saveProfile = async (): Promise<void> => {
+    if (savingProfile) return;
+    setSavingProfile(true);
     try {
       const body: Record<string, unknown> = { displayName, colorChoice, reducedMotion };
       if (portrait !== (profile?.portrait ?? '')) {
@@ -100,6 +108,8 @@ export function PreferencesPanel({
       setProfile(await updateProfile(body));
     } catch {
       setError('Could not save profile. Check portrait size/type and color contrast.');
+    } finally {
+      setSavingProfile(false);
     }
   };
   const insertReply = (reply: SavedReply): void => {
@@ -169,7 +179,7 @@ export function PreferencesPanel({
             onChange={(e) => setPortrait(e.target.value)}
           />
         </label>
-        <button type="submit" data-testid="save-profile">
+        <button type="submit" data-testid="save-profile" disabled={savingProfile}>
           Save profile
         </button>
         <button
@@ -236,7 +246,7 @@ export function PreferencesPanel({
             onChange={(e) => setText(e.target.value)}
           />
         </label>
-        <button type="submit" data-testid="save-reply">
+        <button type="submit" data-testid="save-reply" disabled={savingReply}>
           {editingId === null ? 'Add reply' : 'Save changes'}
         </button>
       </form>
