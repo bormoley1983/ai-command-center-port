@@ -1,4 +1,4 @@
-import { useRef, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { restoreCard, searchArchive, type ArchiveSearchHitRecord } from './board-api.js';
 
 /**
@@ -21,7 +21,7 @@ export function MissingCardLookup({
 }: {
   cardId: number;
   projectId: number;
-  onRestored: (cardId: number) => void;
+  onRestored: (cardId: number, projectId: number) => void;
   onDismiss: () => void;
 }): JSX.Element {
   const [query, setQuery] = useState('');
@@ -30,8 +30,21 @@ export function MissingCardLookup({
   const [error, setError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const genRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect((): void | (() => void) => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      genRef.current += 1;
+    };
+  }, []);
 
   async function search(): Promise<void> {
+    // Serialize against an in-flight restore: searching mid-restore
+    // would supersede the mutation and strand it in restoring state.
+    if (restoring) {
+      return;
+    }
     if (query.trim() === '') {
       setError('Enter a title or detail to search the archive.');
       return;
@@ -44,7 +57,7 @@ export function MissingCardLookup({
       let cursor: string | undefined;
       for (;;) {
         const res = await searchArchive(query.trim(), projectId, cursor);
-        if (genRef.current !== gen) {
+        if (!mountedRef.current || genRef.current !== gen) {
           return;
         }
         const exact = res.search.hits.find((h) => h.cardId === cardId) ?? null;
@@ -61,7 +74,7 @@ export function MissingCardLookup({
         cursor = res.search.nextCursor;
       }
     } catch (e) {
-      if (genRef.current === gen) {
+      if (mountedRef.current && genRef.current === gen) {
         setError(e instanceof Error ? e.message : 'Archive lookup failed');
       }
     }
@@ -81,13 +94,13 @@ export function MissingCardLookup({
         archiveRevision: target.archiveRevision,
         proposedArea: target.area,
       });
-      if (genRef.current !== gen) {
+      if (!mountedRef.current || genRef.current !== gen) {
         return;
       }
       setRestoring(false);
-      onRestored(cardId);
+      onRestored(cardId, projectId);
     } catch (e) {
-      if (genRef.current !== gen) {
+      if (!mountedRef.current || genRef.current !== gen) {
         return;
       }
       setRestoring(false);
@@ -110,7 +123,7 @@ export function MissingCardLookup({
       <label>
         Archive search <input value={query} onChange={(e) => setQuery(e.target.value)} />
       </label>
-      <button type="button" onClick={() => void search()}>
+      <button type="button" disabled={restoring} onClick={() => void search()}>
         Search archive
       </button>
       <button type="button" onClick={onDismiss}>

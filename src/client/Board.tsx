@@ -137,6 +137,23 @@ interface MutationState {
 
 const IDLE_MUTATION: MutationState = { busy: false, error: null, pending: null };
 
+export function retirePendingConversationDraft(
+  pending: Map<number, { text: string; revision: number }>,
+  cardId: number,
+  text: string,
+  revision: number,
+): void {
+  // Retire only the acknowledged version; a dependent newer pending
+  // edit survives but advances to the acknowledged revision instead
+  // of its stale base.
+  const current = pending.get(cardId);
+  if (current?.text === text) {
+    pending.delete(cardId);
+  } else if (current !== undefined) {
+    pending.set(cardId, { text: current.text, revision });
+  }
+}
+
 export function Board(): JSX.Element {
   const [projects, setProjects] = useState<ProjectRecord[] | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
@@ -212,6 +229,12 @@ export function Board(): JSX.Element {
   // Project each dirty draft belongs to, so persistence never saves a
   // card's draft under whichever project happens to be selected.
   const draftProjectsRef = useRef(new Map<number, number>());
+  // S12: pending ConversationPanel drafts held in Board so an archived
+  // refresh unmounting the panel inside the 500ms autosave window
+  // cannot lose typed text; restored via initialDraft on remount.
+  const pendingConversationDraftsRef = useRef(
+    new Map<number, { text: string; revision: number }>(),
+  );
   const draftRevisionsRef = useRef(new Map<number, number>());
   const dirtyDraftsRef = useRef(new Set<number>());
 
@@ -924,6 +947,9 @@ export function Board(): JSX.Element {
           setMissingCardId(current.view.cardId);
           return;
         }
+        // Authoritative active detail (e.g. restored by another tab):
+        // clear any stale missing-card lookup for this view.
+        setMissingCardId(null);
         setCardDetail(detailPage);
       } catch (error) {
         // S12: card archived/removed under the open view (e.g. another
@@ -1576,24 +1602,38 @@ export function Board(): JSX.Element {
               </>
             )}
 
-          {view.name === 'card' && missingCardId !== null && selectedProjectId !== null && (
-            <MissingCardLookup
-              key={`${String(missingCardId)}:${String(selectedProjectId)}`}
-              cardId={missingCardId}
-              projectId={selectedProjectId}
-              onRestored={() => {
-                // Return to the same card/result page: re-enter the view;
-                // the load effect refetches server-authoritative detail
-                // and restores the preserved draft.
-                setMissingCardId(null);
-                setView({ name: 'card', cardId: missingCardId });
-              }}
-              onDismiss={() => {
-                setMissingCardId(null);
-                setView({ name: 'board' });
-              }}
-            />
-          )}
+          {view.name === 'card' &&
+            missingCardId !== null &&
+            view.cardId === missingCardId &&
+            selectedProjectId !== null && (
+              <MissingCardLookup
+                key={`${String(missingCardId)}:${String(selectedProjectId)}`}
+                cardId={missingCardId}
+                projectId={selectedProjectId}
+                onRestored={(restoredCardId, restoredProjectId) => {
+                  // Guard against an obsolete view: only re-enter the
+                  // card if it is still the current selection.
+                  const current = selectionRef.current;
+                  if (
+                    current.view.name !== 'card' ||
+                    current.view.cardId !== restoredCardId ||
+                    current.selectedProjectId !== restoredProjectId
+                  ) {
+                    return;
+                  }
+                  // Return to the same card/result page: re-enter the view;
+                  // the load effect refetches server-authoritative detail
+                  // and restores the preserved draft.
+                  setMissingCardId(null);
+                  pendingFocusRef.current = 'back-to-board';
+                  setView({ name: 'card', cardId: restoredCardId });
+                }}
+                onDismiss={() => {
+                  setMissingCardId(null);
+                  setView({ name: 'board' });
+                }}
+              />
+            )}
           {view.name === 'card' &&
             missingCardId === null &&
             loadError === null &&
@@ -1635,6 +1675,24 @@ export function Board(): JSX.Element {
                 <ConversationPanel
                   projectId={cardDetail.card.projectId}
                   cardId={cardDetail.card.id}
+                  initialDraft={pendingConversationDraftsRef.current.get(cardDetail.card.id)?.text}
+                  initialDraftRevision={
+                    pendingConversationDraftsRef.current.get(cardDetail.card.id)?.revision
+                  }
+                  onDraftChange={(text, revision) => {
+                    pendingConversationDraftsRef.current.set(cardDetail.card.id, {
+                      text,
+                      revision,
+                    });
+                  }}
+                  onDraftSaved={(text, revision) =>
+                    retirePendingConversationDraft(
+                      pendingConversationDraftsRef.current,
+                      cardDetail.card.id,
+                      text,
+                      revision,
+                    )
+                  }
                 />
 
                 <div className="lifecycle-actions">
@@ -1655,7 +1713,7 @@ export function Board(): JSX.Element {
                 </div>
 
                 <section aria-label="Attempts" data-testid="attempts-section">
-                  <h4>Attempts</h4>
+                  <h3>Attempts</h3>
                   {cardDetail.attempts.length === 0 && (
                     <p className="empty-hint" data-testid="no-attempts">
                       No attempts yet.

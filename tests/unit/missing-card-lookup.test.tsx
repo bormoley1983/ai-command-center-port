@@ -100,7 +100,7 @@ describe('MissingCardLookup (S12)', () => {
     expect(typeof key).toBe('string');
     expect(id).toBe(7);
     expect(input).toEqual({ expectedRevision: 4, archiveRevision: 4, proposedArea: 'default' });
-    expect(onRestored).toHaveBeenCalledWith(7);
+    expect(onRestored).toHaveBeenCalledWith(7, 1);
   });
   it('failed restore keeps lookup and shows error (no auto-apply / no onRestored)', async () => {
     mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
@@ -219,6 +219,67 @@ describe('MissingCardLookup (S12)', () => {
     expect(container.textContent).toContain('Old work');
     expect(container.textContent).not.toContain('Search again');
     expect(onRestored).not.toHaveBeenCalled();
+  });
+  it('does not call onRestored when unmounted mid-restore', async () => {
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    let resolveRestore!: (v: { restored: unknown; duplicate: boolean }) => void;
+    mockedRestore.mockReturnValue(
+      new Promise((res) => {
+        resolveRestore = res;
+      }),
+    );
+    const onRestored = vi.fn();
+    await act(async () => {
+      root.render(
+        createElement(MissingCardLookup, {
+          cardId: 7,
+          projectId: 1,
+          onRestored,
+          onDismiss: vi.fn(),
+        }),
+      );
+    });
+    setValue(container.querySelector('input')!, 'Old');
+    click('Search archive');
+    await flush();
+    click('Restore');
+    act(() => root.unmount());
+    await act(async () => {
+      resolveRestore({ restored: {}, duplicate: false });
+    });
+    expect(onRestored).not.toHaveBeenCalled();
+  });
+  it('disables search while a restore is in flight', async () => {
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    let resolveRestore!: (v: { restored: unknown; duplicate: boolean }) => void;
+    mockedRestore.mockReturnValue(
+      new Promise((res) => {
+        resolveRestore = res;
+      }),
+    );
+    await act(async () => {
+      root.render(
+        createElement(MissingCardLookup, {
+          cardId: 7,
+          projectId: 1,
+          onRestored: vi.fn(),
+          onDismiss: vi.fn(),
+        }),
+      );
+    });
+    setValue(container.querySelector('input')!, 'Old');
+    click('Search archive');
+    await flush();
+    click('Restore');
+    await flush();
+    const searchBtn = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Search archive',
+    )!;
+    expect(searchBtn.disabled).toBe(true);
+    await act(async () => {
+      resolveRestore({ restored: {}, duplicate: false });
+    });
+    await flush();
   });
   it('follows pagination to a second-page hit', async () => {
     mockedSearch

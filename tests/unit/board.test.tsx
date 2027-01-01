@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { Board } from '../../src/client/Board.js';
+import { Board, retirePendingConversationDraft } from '../../src/client/Board.js';
 import { registerProject } from '../../src/client/board-api.js';
 import type {
   AttemptRecord,
@@ -208,6 +208,20 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       return ok({ entries: [], hasMore: false, nextBeforeSeq: null });
     }
     if (url.includes('/drafts/')) {
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { body?: string };
+        return ok({
+          draft: {
+            user: 'owner',
+            projectId: 1,
+            cardId: 11,
+            purpose: 'follow-up',
+            body: body.body ?? '',
+            revision: 1,
+            updatedAt: '2026-06-01T12:00:00.000Z',
+          },
+        });
+      }
       return ok({ draft: null });
     }
 
@@ -494,6 +508,21 @@ afterEach(() => {
 });
 
 // --- tests ---------------------------------------------------------------------
+
+describe('retirePendingConversationDraft', () => {
+  it('deletes an exact acknowledgement and advances a dependent newer edit', () => {
+    const pending = new Map([
+      [1, { text: 'newer', revision: 3 }],
+      [2, { text: 'exact', revision: 3 }],
+    ]);
+    retirePendingConversationDraft(pending, 1, 'acknowledged', 4);
+    expect(pending.get(1)).toEqual({ text: 'newer', revision: 4 });
+    retirePendingConversationDraft(pending, 2, 'exact', 4);
+    expect(pending.has(2)).toBe(false);
+    retirePendingConversationDraft(pending, 99, 'none', 1);
+    expect(pending.has(99)).toBe(false);
+  });
+});
 
 describe('empty state + registration', () => {
   it('shows the registration panel when no project exists and registers via the API', async () => {
@@ -2367,6 +2396,41 @@ describe('card screen (K11)', () => {
     await settle();
     expect(container.textContent).toContain('Conversation');
     expect(container.querySelector('textarea[aria-label="Draft"]')).not.toBeNull();
+  });
+
+  it('S12: pending draft autosaves with its revision and is retired on acknowledgement', async () => {
+    renderBoard();
+    await settle();
+    click('card-11');
+    await settle();
+    const textarea = container.querySelector('textarea[aria-label="Draft"]')!;
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )!.set!;
+    act(() => {
+      setter.call(textarea, 'typed-pending');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(
+      calls.some(
+        (call) =>
+          call.url.includes('/cards/11/drafts/follow-up') &&
+          call.init?.method === 'PUT' &&
+          String(call.init.body).includes('typed-pending'),
+      ),
+    ).toBe(true);
+    // Acknowledged version retired: reopening shows no durable draft.
+    click('back-to-board');
+    await settle();
+    click('card-11');
+    await settle();
+    expect(
+      (container.querySelector('textarea[aria-label="Draft"]') as HTMLTextAreaElement).value,
+    ).toBe('');
   });
 
   it('offers exactly the allowed lifecycle transitions per status', async () => {
