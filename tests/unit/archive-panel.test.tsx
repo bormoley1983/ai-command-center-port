@@ -321,3 +321,46 @@ describe('ArchivePanel non-Error manual and preview', () => {
     expect(container.textContent).toContain('Preview failed');
   });
 });
+
+describe('ArchivePanel S16 return-to-result and hold route', () => {
+  it('returns to the same result page after restore, re-running the current page search and moving focus to results', async () => {
+    mockedSearch
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'cur-2', total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 1 } })
+      .mockResolvedValueOnce({ search: { hits: [], nextCursor: null, total: 1 } });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockResolvedValue({ restored: {}, duplicate: false });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    setInput('[data-testid="archive-search-input"]', 'zebra-42');
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Next page'));
+    await act(async () => clickByText('Open'));
+    await act(async () => clickByText('Restore'));
+    await flush();
+    // Same page (cursor cur-2) re-queried after restore, not reset to page 1.
+    expect(mockedSearch).toHaveBeenLastCalledWith('zebra-42', 1, 'cur-2');
+    expect(
+      container.querySelector('[data-testid="archive-results"]')?.contains(document.activeElement),
+    ).toBe(true);
+  });
+
+  it('explains a retention hold on restore and routes to the hold instead of a generic error', async () => {
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockRejectedValue(
+      new Error('Project 1 has an active retention hold; restore is blocked.'),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Open'));
+    await act(async () => clickByText('Restore'));
+    await flush();
+    expect(container.textContent).toContain('retention hold');
+    const link = container.querySelector(
+      '[data-testid="archive-hold-link"]',
+    ) as HTMLAnchorElement | null;
+    expect(link).not.toBeNull();
+    expect(link?.getAttribute('href')).toContain('retention');
+    expect(link?.textContent).toMatch(/hold/i);
+  });
+});

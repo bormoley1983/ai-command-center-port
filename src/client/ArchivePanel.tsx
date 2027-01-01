@@ -1,4 +1,4 @@
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import {
   archiveCard,
   getArchiveSettings,
@@ -27,6 +27,9 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
   const [previewCount, setPreviewCount] = useState<number | null>(null);
   const [manualId, setManualId] = useState('');
   const [manualRevision, setManualRevision] = useState('');
+  const [currentCursor, setCurrentCursor] = useState<string | undefined>(undefined);
+  const [hold, setHold] = useState(false);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
   const [selected, setSelected] = useState<ArchiveSearchHitRecord | null>(null);
   const [attempts, setAttempts] = useState<AttemptRecord[]>([]);
   const [proposedArea, setProposedArea] = useState('');
@@ -45,6 +48,7 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
     setError(null);
     try {
       const res = await searchArchive(query, projectId, cursor);
+      setCurrentCursor(cursor);
       setHits(res.search.hits);
       setNextCursor(res.search.nextCursor);
     } catch (e) {
@@ -85,9 +89,18 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
       });
       setMessage(`Restored card ${String(selected.cardId)}`);
       setSelected(null);
-      setHits((h) => h.filter((x) => x.cardId !== selected.cardId));
+      setHold(false);
+      // S16: return to the same result page (same query + cursor),
+      // re-running the search server-side rather than filtering locally,
+      // and move focus to the results so keyboard users land back there.
+      await runSearch(currentCursor);
+      resultsRef.current?.focus();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Restore failed');
+      const msg = e instanceof Error ? e.message : 'Restore failed';
+      // Protected record: a retention hold blocks restore. Explain the
+      // hold and route to it instead of showing only a generic error.
+      setHold(/retention hold/i.test(msg));
+      setError(msg);
     }
   }
   async function manualArchive(): Promise<void> {
@@ -136,7 +149,7 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
   }
 
   return (
-    <section aria-label="Archive">
+    <section aria-label="Archive" data-testid="archive-panel">
       <h2>Archive</h2>
       {settings !== null && (
         <p>
@@ -162,7 +175,12 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
         Archive card
       </button>
       <label>
-        Search archived work <input value={query} onChange={(e) => setQuery(e.target.value)} />
+        Search archived work{' '}
+        <input
+          data-testid="archive-search-input"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
       </label>
       <button type="button" onClick={() => void runSearch(undefined)}>
         Search archive
@@ -174,20 +192,38 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
         Next page
       </button>
       {error !== null && <p role="alert">{error}</p>}
-      {message !== null && <p>{message}</p>}
-      <ul>
-        {hits.map((h) => (
-          <li key={h.cardId}>
-            <span>
-              {h.title} — {h.matchedIn}
-              {h.turnSeq !== null ? ` turn ${String(h.turnSeq)}` : ''}: {h.snippet}
-            </span>
-            <button type="button" onClick={() => void openHit(h)}>
-              Open
-            </button>
-          </li>
-        ))}
-      </ul>
+      {hold && (
+        <p role="alert" data-testid="archive-hold-notice">
+          This record is protected by an active retention hold, so it cannot be restored until the
+          hold is released.{' '}
+          <a
+            data-testid="archive-hold-link"
+            href="#retention-panel"
+            onClick={() => {
+              document.querySelector('#retention-panel')?.scrollIntoView();
+            }}
+          >
+            View the retention hold
+          </a>
+        </p>
+      )}
+      {message !== null && <p role="status">{message}</p>}
+      <div ref={resultsRef} data-testid="archive-results" tabIndex={-1}>
+        {hits.length === 0 && <p>No archived results on this page.</p>}
+        <ul>
+          {hits.map((h) => (
+            <li key={h.cardId}>
+              <span>
+                {h.title} — {h.matchedIn}
+                {h.turnSeq !== null ? ` turn ${String(h.turnSeq)}` : ''}: {h.snippet}
+              </span>
+              <button type="button" onClick={() => void openHit(h)}>
+                Open
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
       {selected !== null && (
         <div aria-label="Archive detail">
           <h3>{selected.title}</h3>

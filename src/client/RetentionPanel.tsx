@@ -309,6 +309,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
 
   return (
     <section
+      id="retention-panel"
       className="retention-panel"
       aria-label="Retention and deletion"
       data-testid="retention-panel"
