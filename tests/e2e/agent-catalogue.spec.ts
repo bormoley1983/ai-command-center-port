@@ -62,7 +62,7 @@ test.describe('S15 agent catalogue', () => {
     await page.keyboard.press('Tab');
     let focused = page.locator(':focus');
     await expect(focused).toBeVisible();
-    for (let i = 0; i < 12; i += 1) {
+    for (let i = 0; i < 30; i += 1) {
       await page.keyboard.press('Tab');
       const testId = await page
         .locator(':focus')

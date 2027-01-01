@@ -24,6 +24,11 @@ let failLoad = false;
 let failPut = false;
 let failPutString = false;
 let failEffective = false;
+let effectiveCalls = 0;
+const PROJECTS = [
+  { id: 1, alias: 'one', rootPath: '/', gitDetected: false, registeredAt: '', revision: 1 },
+  { id: 2, alias: 'two', rootPath: '/', gitDetected: false, registeredAt: '', revision: 1 },
+];
 let delayEffective = false;
 let failTransfer = false;
 let failRemove = false;
@@ -78,6 +83,7 @@ function stubFetch(): void {
       });
     }
     if (url.includes('/effective')) {
+      effectiveCalls += 1;
       return json({
         effective: {
           templateId: 1,
@@ -126,28 +132,9 @@ function stubFetch(): void {
       }
       return json({ templates });
     }
-    return json({
-      projects: emptyProjects
-        ? []
-        : [
-            {
-              id: 1,
-              alias: 'one',
-              rootPath: '/',
-              gitDetected: false,
-              registeredAt: '',
-              revision: 1,
-            },
-            {
-              id: 2,
-              alias: 'two',
-              rootPath: '/',
-              gitDetected: false,
-              registeredAt: '',
-              revision: 1,
-            },
-          ],
-    });
+    // Stable reference across calls: a refresh must not rely on
+    // projects-array identity to refire the effective effect.
+    return json({ projects: emptyProjects ? [] : PROJECTS });
   });
 }
 const byId = (id: string): HTMLElement => {
@@ -182,6 +169,7 @@ beforeEach(() => {
   failPut = false;
   failPutString = false;
   failEffective = false;
+  effectiveCalls = 0;
   delayEffective = false;
   failTransfer = false;
   failRemove = false;
@@ -439,6 +427,7 @@ describe('AgentCataloguePanel', () => {
     await flush();
     expect(byId('catalogue-error')).toBeTruthy();
     failEffective = false;
+    effectiveCalls = 0;
     delayEffective = false;
     const select = byId('effective-project') as HTMLSelectElement;
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, '2');
@@ -488,5 +477,37 @@ describe('AgentCataloguePanel', () => {
       await new Promise((r) => setTimeout(r, 60));
     });
     expect(byId('effective-settings').textContent).toContain('eff-2');
+  });
+
+  it('unsaved-save executes the stored pending action after a successful save', async () => {
+    const other = { ...template, id: 2, name: 'Other' };
+    templates = [template, other];
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    setVal('edit-guidance', 'Saved guidance');
+    await click('template-2');
+    await flush();
+    expect(byId('unsaved-dialog')).toBeTruthy();
+    await click('unsaved-save');
+    await flush();
+    expect((byId('edit-name') as HTMLInputElement).value).toBe('Other');
+  });
+  it('removing an assignment refreshes effective settings', async () => {
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    await click('assign-selected');
+    await flush();
+    expect(byId('effective-settings').textContent).toContain('assigned: true');
+    await click('remove-assignment-5');
+    await flush();
+    const before = effectiveCalls;
+    await click('confirm-action');
+    await flush();
+    expect(effectiveCalls).toBeGreaterThan(before);
+    expect(byId('effective-settings').textContent).toContain('assigned: false');
   });
 });

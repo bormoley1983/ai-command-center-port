@@ -61,6 +61,16 @@ export function AgentCataloguePanel(): JSX.Element {
   const dirty =
     selected !== null && JSON.stringify(draft) !== JSON.stringify(fromTemplate(selected));
 
+  const refreshEffective = (projectId?: number): void => {
+    if (!selected) {
+      return;
+    }
+    const pid = projectId ?? (effectiveProjectId === '' ? projects[0]?.id : effectiveProjectId);
+    if (pid !== undefined) {
+      void loadEffective(selected.id, pid);
+    }
+  };
+
   const loadEffective = async (templateId: number, projectId: number): Promise<void> => {
     const seq = ++effectiveSeq.current;
     try {
@@ -105,7 +115,7 @@ export function AgentCataloguePanel(): JSX.Element {
     if (selected && projectId !== undefined) {
       void loadEffective(selected.id, projectId);
     }
-  }, [selected?.id, effectiveProjectId, projects]);
+  }, [selected?.id, effectiveProjectId, projects[0]?.id]);
 
   const guardUnsaved = (action: () => void): void => {
     if (dirty) {
@@ -145,6 +155,8 @@ export function AgentCataloguePanel(): JSX.Element {
         setDraft(fromTemplate(updated));
       }
       setSelected(updated);
+      // Keep the ref fresh for pending actions executed right after save.
+      templatesRef.current = templatesRef.current.map((t) => (t.id === updated.id ? updated : t));
       await reload();
       return updated;
     } catch (e) {
@@ -189,10 +201,7 @@ export function AgentCataloguePanel(): JSX.Element {
         guidanceOverride: assignOverride.trim() || undefined,
       });
       await reload();
-      void loadEffective(
-        selected!.id,
-        effectiveProjectId === '' ? targetProjectId : effectiveProjectId,
-      );
+      refreshEffective();
     } catch (e) {
       setError(errMsg(e, 'Assign failed.'));
     } finally {
@@ -205,9 +214,7 @@ export function AgentCataloguePanel(): JSX.Element {
     try {
       await api.transferAssignment(a.id, to, a.revision);
       await reload();
-      if (selected) {
-        void loadEffective(selected.id, to);
-      }
+      refreshEffective(to);
     } catch (e) {
       setError(errMsg(e, 'Transfer failed.'));
     } finally {
@@ -219,6 +226,7 @@ export function AgentCataloguePanel(): JSX.Element {
     try {
       await api.removeAssignment(a.id, a.revision);
       await reload();
+      refreshEffective();
     } catch (e) {
       setError(errMsg(e, 'Removal failed.'));
     } finally {
@@ -516,10 +524,10 @@ export function AgentCataloguePanel(): JSX.Element {
             data-testid="unsaved-save"
             disabled={busy}
             onClick={async () => {
-              const saved = await save();
-              if (saved) {
+              const action = pendingAction;
+              if (await save()) {
                 setPendingAction(null);
-                applySelect(saved);
+                action?.();
               }
             }}
           >
