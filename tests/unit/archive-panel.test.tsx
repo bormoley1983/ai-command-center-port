@@ -7,6 +7,7 @@ import {
   getArchiveSettings,
   getCard,
   previewArchive,
+  previewRetentionSurfaces,
   searchArchive,
   restoreCard,
   updateArchiveSettings,
@@ -20,6 +21,7 @@ vi.mock('../../src/client/board-api.js', async (importOriginal) => {
     getArchiveSettings: vi.fn(),
     updateArchiveSettings: vi.fn(),
     previewArchive: vi.fn(),
+    previewRetentionSurfaces: vi.fn(),
     archiveCard: vi.fn(),
     searchArchive: vi.fn(),
     restoreCard: vi.fn(),
@@ -30,6 +32,7 @@ vi.mock('../../src/client/board-api.js', async (importOriginal) => {
 const mockedSettings = vi.mocked(getArchiveSettings);
 const mockedUpdate = vi.mocked(updateArchiveSettings);
 const mockedPreview = vi.mocked(previewArchive);
+const mockedSurfaces = vi.mocked(previewRetentionSurfaces);
 const mockedArchive = vi.mocked(archiveCard);
 const mockedSearch = vi.mocked(searchArchive);
 const mockedRestore = vi.mocked(restoreCard);
@@ -362,5 +365,81 @@ describe('ArchivePanel S16 return-to-result and hold route', () => {
     expect(link).not.toBeNull();
     expect(link?.getAttribute('href')).toContain('retention');
     expect(link?.textContent).toMatch(/hold/i);
+  });
+});
+
+describe('ArchivePanel S16 remediation', () => {
+  it('restore refresh uses the submitted query/cursor pair, not an unsubmitted draft edit', async () => {
+    mockedSearch
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'cur-2', total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 2 } });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockResolvedValue({ restored: {}, duplicate: false });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    setInput('[data-testid="archive-search-input"]', 'zebra-42');
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Next page'));
+    await act(async () => clickByText('Open'));
+    setInput('[data-testid="archive-search-input"]', 'unsubmitted-draft');
+    await act(async () => clickByText('Restore'));
+    await flush();
+    expect(mockedSearch).toHaveBeenLastCalledWith('zebra-42', 1, 'cur-2');
+  });
+
+  it('hold notice names the held surface and clears on a fresh search', async () => {
+    mockedSurfaces.mockResolvedValue({
+      preview: { projectId: 1, held: ['conversation_entries'], affected: {}, excluded: [] },
+    });
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockRejectedValue(
+      new Error('Project 1 has an active retention hold; restore is blocked.'),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Open'));
+    await act(async () => clickByText('Restore'));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(container.textContent).toContain('conversation_entries');
+    await act(async () => clickByText('Search archive'));
+    await flush();
+    expect(container.querySelector('[data-testid="archive-hold-notice"]')).toBeNull();
+  });
+});
+
+describe('ArchivePanel S16 remediation edge cases', () => {
+  it('removes the restored hit when the result-page refresh fails after restore', async () => {
+    mockedSearch
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 1 } })
+      .mockRejectedValueOnce(new Error('refresh exploded'));
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockResolvedValue({ restored: {}, duplicate: false });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Open'));
+    await act(async () => clickByText('Restore'));
+    await flush();
+    expect(container.textContent).toContain('Restored, but refreshing the result page failed');
+    expect(container.querySelector('button')?.textContent).not.toBe('Open');
+  });
+
+  it('keeps the hold notice when the surfaces preview fails and the link is clicked', async () => {
+    mockedSurfaces.mockRejectedValue(new Error('surfaces down'));
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockRejectedValue(
+      new Error('Project 1 has an active retention hold; restore is blocked.'),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Open'));
+    await act(async () => clickByText('Restore'));
+    await flush();
+    expect(container.textContent).toContain('This record is protected');
+    (container.querySelector('[data-testid="archive-hold-link"]') as HTMLAnchorElement).click();
   });
 });

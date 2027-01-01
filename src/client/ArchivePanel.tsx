@@ -4,6 +4,7 @@ import {
   getArchiveSettings,
   getCard,
   previewArchive,
+  previewRetentionSurfaces,
   restoreCard,
   searchArchive,
   updateArchiveSettings,
@@ -29,6 +30,9 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
   const [manualRevision, setManualRevision] = useState('');
   const [currentCursor, setCurrentCursor] = useState<string | undefined>(undefined);
   const [hold, setHold] = useState(false);
+  const [heldSurfaces, setHeldSurfaces] = useState<string[]>([]);
+  const [submittedQuery, setSubmittedQuery] = useState('');
+  const selectedRef = useRef<ArchiveSearchHitRecord | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
   const [selected, setSelected] = useState<ArchiveSearchHitRecord | null>(null);
   const [attempts, setAttempts] = useState<AttemptRecord[]>([]);
@@ -44,15 +48,20 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
       .catch(() => undefined);
   }, [projectId]);
 
-  async function runSearch(cursor?: string): Promise<void> {
+  async function runSearch(submitted = query, cursor?: string): Promise<boolean> {
     setError(null);
     try {
-      const res = await searchArchive(query, projectId, cursor);
+      const res = await searchArchive(submitted, projectId, cursor);
+      setSubmittedQuery(submitted);
       setCurrentCursor(cursor);
+      setHold(false);
+      setHeldSurfaces([]);
       setHits(res.search.hits);
       setNextCursor(res.search.nextCursor);
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Archive search failed');
+      return false;
     }
   }
   async function nextPage(): Promise<void> {
@@ -60,14 +69,17 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
       return;
     }
     setCursors((c) => [...c, nextCursor]);
-    await runSearch(nextCursor);
+    await runSearch(submittedQuery, nextCursor);
   }
   async function prevPage(): Promise<void> {
     const stack = cursors.slice(0, -1);
     setCursors(stack);
-    await runSearch(stack[stack.length - 1]);
+    await runSearch(submittedQuery, stack[stack.length - 1]);
   }
   async function openHit(hit: ArchiveSearchHitRecord): Promise<void> {
+    selectedRef.current = hit;
+    setHold(false);
+    setHeldSurfaces([]);
     setSelected(hit);
     setProposedArea(hit.area);
     try {
@@ -81,25 +93,40 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
     if (selected === null) {
       return;
     }
+    const restoredId = selected.cardId;
+    const restoreQuery = submittedQuery;
+    const restoreCursor = currentCursor;
     try {
-      await restoreCard(crypto.randomUUID(), selected.cardId, {
+      await restoreCard(crypto.randomUUID(), restoredId, {
         expectedRevision: selected.revision,
         archiveRevision: selected.archiveRevision,
         proposedArea,
       });
-      setMessage(`Restored card ${String(selected.cardId)}`);
+      setMessage(`Restored card ${String(restoredId)}`);
       setSelected(null);
+      selectedRef.current = null;
       setHold(false);
-      // S16: return to the same result page (same query + cursor),
-      // re-running the search server-side rather than filtering locally,
-      // and move focus to the results so keyboard users land back there.
-      await runSearch(currentCursor);
+      setHeldSurfaces([]);
+      if (!(await runSearch(restoreQuery, restoreCursor))) {
+        // Restore committed server-side: never leave the restored hit
+        // actionable even if the result-page refresh fails.
+        setHits((h) => h.filter((x) => x.cardId !== restoredId));
+        setError('Restored, but refreshing the result page failed. Search again.');
+      }
       resultsRef.current?.focus();
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Restore failed';
-      // Protected record: a retention hold blocks restore. Explain the
-      // hold and route to it instead of showing only a generic error.
-      setHold(/retention hold/i.test(msg));
+      if (/retention hold/i.test(msg) && selectedRef.current?.cardId === restoredId) {
+        setHold(true);
+        setHeldSurfaces([]);
+        previewRetentionSurfaces(projectId)
+          .then((r) => {
+            if (selectedRef.current?.cardId === restoredId) {
+              setHeldSurfaces(r.preview.held);
+            }
+          })
+          .catch(() => undefined);
+      }
       setError(msg);
     }
   }
@@ -196,6 +223,11 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
         <p role="alert" data-testid="archive-hold-notice">
           This record is protected by an active retention hold, so it cannot be restored until the
           hold is released.{' '}
+          {heldSurfaces.length > 0 && (
+            <span>
+              Held surface{heldSurfaces.length === 1 ? '' : 's'}: {heldSurfaces.join(', ')}.
+            </span>
+          )}{' '}
           <a
             data-testid="archive-hold-link"
             href="#retention-panel"

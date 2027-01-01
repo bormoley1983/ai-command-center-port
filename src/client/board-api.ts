@@ -406,6 +406,21 @@ export function listCleanupIntents(
   return request(`/api/v1/retention/cleanup-intents${query}`, { method: 'GET' });
 }
 
+export interface RetentionSurfacesPreviewRecord {
+  projectId: number;
+  held: string[];
+  affected: Record<string, number>;
+  excluded: { category: string; count: number; reason: string }[];
+}
+
+export function previewRetentionSurfaces(
+  projectId: ProjectId,
+): Promise<{ preview: RetentionSurfacesPreviewRecord }> {
+  return request(`/api/v1/projects/${String(projectId)}/retention/surfaces/preview`, {
+    method: 'GET',
+  });
+}
+
 export interface ArchiveSearchHitRecord {
   cardId: number;
   projectId: number;

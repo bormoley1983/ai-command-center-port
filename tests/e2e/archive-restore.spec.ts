@@ -101,10 +101,17 @@ test.describe('S16 archive preview to restore', () => {
     await page.getByRole('button', { name: 'Restore' }).click();
     await expect(page.getByTestId('archive-hold-notice')).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId('archive-hold-notice')).toContainText('retention hold');
+    await expect(page.getByTestId('archive-hold-notice')).toContainText('conversation_entries', {
+      timeout: 15_000,
+    });
     const link = page.getByTestId('archive-hold-link');
     await expect(link).toHaveAttribute('href', '#retention-panel');
     await link.click();
     await expect(page.getByTestId('retention-panel')).toBeVisible();
+    const box = await page.getByTestId('retention-panel').boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.y).toBeGreaterThanOrEqual(0);
+    expect(box!.y).toBeLessThan(page.viewportSize()!.height);
   });
 
   for (const width of [1440, 768, 390, 320]) {
