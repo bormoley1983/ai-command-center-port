@@ -26,6 +26,7 @@ import {
   getRetentionSettings,
   listCleanupIntents,
   previewRetention,
+  previewRetentionSurfaces,
   type CleanupIntentRecord,
   type RetentionDeletionRecord,
   type RetentionPreviewRecord,
@@ -70,6 +71,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   // (round-1's guard) accepted obsolete responses after A -> B -> A (the
   // project is A again); the generation makes every selection unique.
   const generationRef = useRef(0);
+  const holdReadSeqRef = useRef(0);
   const [settingsState, setSettingsState] = useState<SettingsState>({ phase: 'loading' });
   const [preview, setPreview] = useState<RetentionPreviewRecord | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -82,6 +84,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   const [idempotencyKey, setIdempotencyKey] = useState<string | null>(null);
   const [intents, setIntents] = useState<CleanupIntentRecord[] | null>(null);
   const [intentsError, setIntentsError] = useState<string | null>(null);
+  const [heldSurfaces, setHeldSurfaces] = useState<string[] | 'unavailable' | null>(null);
 
   // The intents load stamps the CURRENT selection generation; a late
   // response (the selection moved on — even back to the same project) is
@@ -103,6 +106,41 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
       });
   };
 
+  const loadHeldSurfaces = (targetProject: number, generation: number): void => {
+    const seq = holdReadSeqRef.current + 1;
+    holdReadSeqRef.current = seq;
+    setHeldSurfaces(null); // clear the prior snapshot while refreshing
+    previewRetentionSurfaces(targetProject)
+      .then((page) => {
+        if (generationRef.current !== generation || holdReadSeqRef.current !== seq) {
+          return;
+        }
+        setHeldSurfaces(
+          page.preview !== undefined && Array.isArray(page.preview.held)
+            ? page.preview.held
+            : 'unavailable',
+        );
+      })
+      .catch(() => {
+        if (generationRef.current === generation && holdReadSeqRef.current === seq) {
+          setHeldSurfaces('unavailable');
+        }
+      });
+  };
+
+  // Refresh hold information when the archive panel's hold link is followed,
+  // so a hold placed after this panel loaded is shown, not a stale snapshot.
+  useEffect(() => {
+    const onRefresh = (event: Event): void => {
+      const detail = (event as CustomEvent<number>).detail;
+      if (detail === projectId) {
+        loadHeldSurfaces(projectId, generationRef.current);
+      }
+    };
+    window.addEventListener('retention-holds-refresh', onRefresh);
+    return (): void => window.removeEventListener('retention-holds-refresh', onRefresh);
+  }, [projectId]);
+
   // (Re)load the project-scoped state when the selection changes: the
   // generation bumps FIRST (invalidating every in-flight response of the
   // previous selection), then the state resets and the loads stamp the
@@ -123,6 +161,8 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     // (while its request is pending) or its intents alongside an error.
     setIntents(null);
     setIntentsError(null);
+    setHeldSurfaces(null);
+    loadHeldSurfaces(projectId, generation);
     getRetentionSettings(projectId)
       .then((page) => {
         if (generationRef.current !== generation) {
@@ -309,6 +349,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
 
   return (
     <section
+      id="retention-panel"
       className="retention-panel"
       aria-label="Retention and deletion"
       data-testid="retention-panel"
@@ -323,6 +364,15 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
       {settingsState.phase === 'error' && (
         <p role="alert" data-testid="retention-settings-error">
           {settingsState.message}
+        </p>
+      )}
+      {heldSurfaces !== null && (
+        <p data-testid="retention-held-surfaces">
+          {heldSurfaces === 'unavailable'
+            ? 'Retention hold information is unavailable.'
+            : heldSurfaces.length > 0
+              ? `Active retention hold${heldSurfaces.length === 1 ? '' : 's'} on: ${heldSurfaces.join(', ')}`
+              : 'No active retention holds for this project.'}
         </p>
       )}
       {settingsState.phase === 'ready' && (
