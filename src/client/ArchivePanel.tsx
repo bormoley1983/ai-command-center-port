@@ -136,11 +136,19 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
         archiveRevision: selected.archiveRevision,
         proposedArea,
       });
+      // The restore committed server-side even if the user moved on:
+      // remove exactly this archive entry (id + archiveRevision) so it
+      // cannot be reopened or re-restored with obsolete revisions.
+      const committedArchiveRevision = selected.archiveRevision;
+      setHits((h) =>
+        h.filter(
+          (x) => !(x.cardId === restoredId && x.archiveRevision === committedArchiveRevision),
+        ),
+      );
       if (attemptGenRef.current !== attemptGen) {
         return; // stale success: selection/search moved on
       }
       setMessage(`Restored card ${String(restoredId)}`);
-      setHits((h) => h.filter((x) => x.cardId !== restoredId)); // remove immediately on commit
       setSelected(null);
       selectedRef.current = null;
       setHold(false);

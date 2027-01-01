@@ -561,6 +561,7 @@ describe('ArchivePanel S16 third remediation', () => {
     await flush();
     expect(container.textContent).toContain('Restore into area');
     expect(container.textContent).not.toContain('Restored card 7');
+    expect(container.textContent).not.toContain('Old � conversation'); // committed A removed
   });
 });
 
@@ -622,29 +623,52 @@ describe('ArchivePanel restore refresh invalidated by direct Open', () => {
     let restoreReject!: (e: Error) => void;
     const searchResolvers: Array<(v: unknown) => void> = [];
     mockedSearch.mockImplementation(
-      () => new Promise((res) => { searchResolvers.push(res as (v: unknown) => void); }),
+      () =>
+        new Promise((res) => {
+          searchResolvers.push(res as (v: unknown) => void);
+        }),
     );
     mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
     mockedRestore.mockImplementation(
-      () => new Promise<{ restored: unknown; duplicate: boolean }>((res, rej) => { restoreResolve = res; restoreReject = rej; }),
+      () =>
+        new Promise<{ restored: unknown; duplicate: boolean }>((res, rej) => {
+          restoreResolve = res;
+          restoreReject = rej;
+        }),
     );
     await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
     const searching = act(async () => clickByText('Search archive'));
-    await act(async () => { searchResolvers[0]({ search: { hits: [HIT, { ...HIT, cardId: 42, title: 'B hit' }], nextCursor: null, total: 2 } }); });
+    await act(async () => {
+      searchResolvers[0]({
+        search: { hits: [HIT, { ...HIT, cardId: 42, title: 'B hit' }], nextCursor: null, total: 2 },
+      });
+    });
     await searching;
     const opens = [...container.querySelectorAll('button')].filter((b) => b.textContent === 'Open');
     await act(async () => opens[0].click());
     const restoring = act(async () => clickByText('Restore'));
-    return { opens, restoring, searchResolvers, resolve: (v: unknown) => restoreResolve(v as never), reject: (e: Error) => restoreReject(e) };
+    return {
+      opens,
+      restoring,
+      searchResolvers,
+      resolve: (v: unknown) => restoreResolve(v as never),
+      reject: (e: Error) => restoreReject(e),
+    };
   }
 
   it('direct Open of B survives a late restore refresh success and A stays absent', async () => {
     const { opens, restoring, searchResolvers, resolve } = await setupDeferredRestore();
-    await act(async () => { resolve({ restored: {}, duplicate: false }); });
+    await act(async () => {
+      resolve({ restored: {}, duplicate: false });
+    });
     await act(async () => opens[1].click());
     await flush();
     expect(container.textContent).toContain('Restore into area');
-    await act(async () => { searchResolvers[1]({ search: { hits: [HIT, { ...HIT, cardId: 42, title: 'B hit' }], nextCursor: null, total: 2 } }); });
+    await act(async () => {
+      searchResolvers[1]({
+        search: { hits: [HIT, { ...HIT, cardId: 42, title: 'B hit' }], nextCursor: null, total: 2 },
+      });
+    });
     await restoring;
     await flush();
     expect(container.textContent).toContain('Restore into area');
@@ -653,12 +677,69 @@ describe('ArchivePanel restore refresh invalidated by direct Open', () => {
 
   it('direct Open of B survives a late restore refresh rejection', async () => {
     const { opens, restoring, reject } = await setupDeferredRestore();
-    await act(async () => { reject(new Error('refresh exploded')); });
+    await act(async () => {
+      reject(new Error('refresh exploded'));
+    });
     await act(async () => opens[1].click());
     await restoring;
     await flush();
     expect(container.textContent).toContain('Restore into area');
     expect(container.textContent).not.toContain('refresh exploded');
     expect(container.textContent).not.toContain('Restored, but refreshing');
+  });
+});
+
+describe('ArchivePanel late refresh rejection after direct Open', () => {
+  it('rejecting the pending restore refresh after opening B keeps B, focus, and no stale alert', async () => {
+    const searchRejects: Array<(e: Error) => void> = [];
+    let searchCalls = 0;
+    let restoreResolve!: (v: { restored: unknown; duplicate: boolean }) => void;
+    mockedSearch.mockImplementation(() => {
+      searchCalls += 1;
+      if (searchCalls === 1) {
+        return Promise.resolve({
+          search: {
+            hits: [HIT, { ...HIT, cardId: 42, title: 'B hit' }],
+            nextCursor: null,
+            total: 2,
+          },
+        });
+      }
+      return new Promise((_res, rej) => {
+        searchRejects.push(rej);
+      });
+    });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockImplementation(
+      () =>
+        new Promise((res) => {
+          restoreResolve = res;
+        }),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    const opens = [...container.querySelectorAll('button')].filter((b) => b.textContent === 'Open');
+    await act(async () => opens[0].click());
+    const restoring = act(async () => clickByText('Restore'));
+    await act(async () => {
+      restoreResolve({ restored: {}, duplicate: false });
+    });
+    await flush();
+    expect(searchCalls).toBe(2); // restore refresh is pending
+    await act(async () => opens[1].click());
+    await flush();
+    const areaInput = container.querySelector('input[value="default"]') as HTMLInputElement;
+    expect(areaInput).not.toBeNull();
+    act(() => areaInput.focus());
+    expect(document.activeElement).toBe(areaInput);
+    await act(async () => {
+      searchRejects[0](new Error('refresh exploded'));
+    });
+    await restoring;
+    await flush();
+    expect(container.textContent).toContain('Restore into area');
+    expect(document.activeElement).toBe(areaInput);
+    expect(container.textContent).not.toContain('Old — conversation');
+    expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 });
