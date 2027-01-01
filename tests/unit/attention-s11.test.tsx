@@ -120,6 +120,27 @@ describe('S11 filters', () => {
   });
 });
 
+it('Mark viewed removes the item from Unread (keyed by resultRef)', async () => {
+  fetchMock.mockResolvedValue(ok(body));
+  const { container, root } = await mount();
+  click(container.querySelector('[data-testid="attention-filter-unread"]'));
+  expect(container.textContent).toContain('Which model?');
+  const buttons = [...container.querySelectorAll('button')].filter(
+    (b) => b.textContent === 'Mark viewed',
+  );
+  await act(async () => {
+    buttons[0]?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(container.textContent).not.toContain('Which model?');
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});
+
 describe('S11 Next waiting', () => {
   it('offers Next waiting after an explicit navigate and navigates to the next item', async () => {
     fetchMock.mockResolvedValue(ok(body));

@@ -42,7 +42,7 @@ export function AttentionPanel({
     filter === 'all'
       ? true
       : filter === 'unread'
-        ? Boolean(item.resultRef) && !viewedRefs.has(item.actionRef)
+        ? Boolean(item.resultRef) && !viewedRefs.has(item.resultRef!)
         : item.reason === filter,
   );
   const captureOrigin = (): AttentionOrigin =>
@@ -294,7 +294,7 @@ export function AttentionPanel({
                     try {
                       await markViewed(item.resultRef!);
                       onViewed?.();
-                      setViewedRefs((prev) => new Set(prev).add(item.actionRef));
+                      setViewedRefs((prev) => new Set(prev).add(item.resultRef!));
                       if (visibleItems.length > 1) {
                         setNextWaiting(0);
                       }
