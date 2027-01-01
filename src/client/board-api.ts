@@ -58,6 +58,7 @@ export interface CardRecord {
   draftGoal: string | null;
   createdAt: string;
   updatedAt: string;
+  archived: boolean;
 }
 
 /** A card as listed by GET /cards: the card plus its latest attempt. */
