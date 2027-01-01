@@ -23,6 +23,8 @@ let seedTemplates: unknown[] = [template];
 let failLoad = false;
 let failPut = false;
 let failPutString = false;
+let failEffective = false;
+let delayEffective = false;
 let failTransfer = false;
 let failRemove = false;
 let emptyProjects = false;
@@ -56,6 +58,25 @@ function stubFetch(): void {
     if (failRemove && url.endsWith('/remove')) {
       throw new Error('remove failed');
     }
+    if (failEffective && url.includes('/effective')) {
+      throw new Error('effective down');
+    }
+    if (delayEffective && url.includes('/effective')) {
+      const pid = Number(new URL(url, 'http://x').searchParams.get('projectId'));
+      if (pid === 1) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return json({
+        effective: {
+          templateId: 1,
+          projectId: pid,
+          assigned: true,
+          enabled: true,
+          guidance: `eff-${pid}`,
+          settings: {},
+        },
+      });
+    }
     if (url.includes('/effective')) {
       return json({
         effective: {
@@ -78,8 +99,14 @@ function stubFetch(): void {
         return new Response(null, { status: 204 });
       }
       if (method === 'POST') {
-        assignments = [assignment];
-        return json({ assignment }, 201);
+        const body = JSON.parse(init!.body as string);
+        const created = {
+          ...assignment,
+          projectId: body.projectId ?? assignment.projectId,
+          guidanceOverride: body.guidanceOverride ?? null,
+        };
+        assignments = [created];
+        return json({ assignment: created }, 201);
       }
       return json({ assignments });
     }
@@ -138,6 +165,7 @@ const click = async (id: string): Promise<void> => {
 const flush = async (): Promise<void> => {
   await act(async () => {
     await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
   });
 };
 const setVal = (id: string, value: string): void => {
@@ -153,6 +181,8 @@ beforeEach(() => {
   failLoad = false;
   failPut = false;
   failPutString = false;
+  failEffective = false;
+  delayEffective = false;
   failTransfer = false;
   failRemove = false;
   emptyProjects = false;
@@ -214,7 +244,13 @@ describe('AgentCataloguePanel', () => {
     select.dispatchEvent(new Event('change', { bubbles: true }));
     await click('transfer-5');
     await flush();
+    expect(byId('confirm-dialog')).toBeTruthy();
+    await click('confirm-action');
+    await flush();
     await click('remove-assignment-5');
+    await flush();
+    expect(byId('confirm-dialog')).toBeTruthy();
+    await click('confirm-action');
     await flush();
     expect(container.querySelector('[data-testid="assignment-5"]')).toBeNull();
   });
@@ -238,7 +274,7 @@ describe('AgentCataloguePanel', () => {
     await click('template-1');
     await click('unsaved-save');
     await flush();
-    expect((byId('edit-guidance') as HTMLTextAreaElement).value).toBe('Changed');
+    expect((byId('edit-guidance') as HTMLTextAreaElement).value).toBe('Again');
   });
   it('shows empty state and no-recipients add focuses form', async () => {
     templates = [];
@@ -314,9 +350,13 @@ describe('AgentCataloguePanel', () => {
     sel.dispatchEvent(new Event('change', { bubbles: true }));
     await click('transfer-5');
     await flush();
+    await click('confirm-action');
+    await flush();
     failTransfer = false;
     failRemove = true;
     await click('remove-assignment-5');
+    await flush();
+    await click('confirm-action');
     await flush();
     expect(byId('catalogue-error')).toBeTruthy();
   });
@@ -348,5 +388,105 @@ describe('AgentCataloguePanel', () => {
     await click('save-template');
     await flush();
     expect(byId('catalogue-error').textContent).toBe('Save failed.');
+  });
+
+  it('failed unsaved-save keeps the editor on the edited template with the error', async () => {
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    setVal('edit-guidance', 'Bad');
+    failPut = true;
+    await click('template-1');
+    await click('unsaved-save');
+    await flush();
+    expect(byId('catalogue-error')).toBeTruthy();
+    expect((byId('edit-guidance') as HTMLTextAreaElement).value).toBe('Bad');
+    expect(byId('edit-revision')).toBeTruthy();
+  });
+  it('assigns to an explicit project with a guidance override', async () => {
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    const select = byId('assign-project') as HTMLSelectElement;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, '2');
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    setVal('assign-override', 'Project-specific guidance');
+    await click('assign-selected');
+    await flush();
+    expect(byId('assignment-5')).toBeTruthy();
+    expect(container.textContent).toContain('Project 2');
+  });
+  it('remove-template requires confirmation and cascade consent', async () => {
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    await click('remove-template');
+    await flush();
+    expect(byId('confirm-dialog')).toBeTruthy();
+    await click('cancel-action');
+    await flush();
+    expect(container.querySelector('[data-testid="template-1"]')).toBeTruthy();
+  });
+
+  it('effective lookup failure and project switching show errors / refresh', async () => {
+    failEffective = true;
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    expect(byId('catalogue-error')).toBeTruthy();
+    failEffective = false;
+    delayEffective = false;
+    const select = byId('effective-project') as HTMLSelectElement;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, '2');
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await flush();
+    expect(byId('effective-settings')).toBeTruthy();
+  });
+  it('typing during a save is preserved after the save resolves', async () => {
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    setVal('edit-guidance', 'Submitted');
+    await act(async () => {
+      byId('save-template').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    setVal('edit-guidance', 'typed-during-save');
+    await flush();
+    expect((byId('edit-guidance') as HTMLTextAreaElement).value).toBe('typed-during-save');
+  });
+  it('confirmed template removal with assignments offers cascade', async () => {
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    await click('assign-selected');
+    await flush();
+    await click('remove-template');
+    await flush();
+    expect(byId('confirm-dialog')).toBeTruthy();
+    expect(byId('cascade-remove')).toBeTruthy();
+    await click('confirm-action');
+    await flush();
+    expect(container.querySelector('[data-testid="template-1"]')).toBeNull();
+  });
+
+  it('superseded effective responses do not overwrite the current project', async () => {
+    delayEffective = true;
+    await act(async () => root!.render(createElement(AgentCataloguePanel)));
+    await flush();
+    await click('template-1');
+    await flush();
+    const select = byId('effective-project') as HTMLSelectElement;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, '2');
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    expect(byId('effective-settings').textContent).toContain('eff-2');
   });
 });

@@ -502,4 +502,103 @@ describe('agent catalogue routes', () => {
     });
     expect(removedTemplate.statusCode).toBe(204);
   });
+
+  it('removal replay returns 204 again and key cannot be reused for another payload', async () => {
+    const { server, headers } = await build();
+    const p1 = mkProj('one');
+    const t = JSON.parse(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `${B}/templates`,
+          payload: { name: 'R', role: 'r' },
+          headers: headers('rp1'),
+        })
+      ).body,
+    ).template;
+    const a = JSON.parse(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `${B}/assignments`,
+          payload: { templateId: t.id, projectId: p1.id },
+          headers: headers('rp2'),
+        })
+      ).body,
+    ).assignment;
+    const remove = {
+      method: 'POST',
+      url: `${B}/assignments/${a.id}/remove`,
+      payload: { expectedRevision: 1, confirm: true },
+    };
+    expect((await server.inject({ ...remove, headers: headers('rp3') })).statusCode).toBe(204);
+    expect((await server.inject({ ...remove, headers: headers('rp3') })).statusCode).toBe(204);
+    const reuse = await server.inject({
+      ...remove,
+      payload: { expectedRevision: 2, confirm: true },
+      headers: headers('rp3'),
+    });
+    expect(reuse.statusCode).toBe(409);
+    const removeTemplate = {
+      method: 'POST',
+      url: `${B}/templates/${t.id}/remove`,
+      payload: { expectedRevision: 1, confirm: true },
+    };
+    expect((await server.inject({ ...removeTemplate, headers: headers('rp4') })).statusCode).toBe(
+      204,
+    );
+    expect((await server.inject({ ...removeTemplate, headers: headers('rp4') })).statusCode).toBe(
+      204,
+    );
+  });
+  it('deleted ids are not reused, so stale revision-1 removal cannot hit a replacement', async () => {
+    const { server, headers } = await build();
+    const t1 = JSON.parse(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `${B}/templates`,
+          payload: { name: 'First', role: 'r' },
+          headers: headers('id1'),
+        })
+      ).body,
+    ).template;
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `${B}/templates/${t1.id}/remove`,
+          payload: { expectedRevision: 1, confirm: true },
+          headers: headers('id2'),
+        })
+      ).statusCode,
+    ).toBe(204);
+    const t2 = JSON.parse(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `${B}/templates`,
+          payload: { name: 'Second', role: 'r' },
+          headers: headers('id3'),
+        })
+      ).body,
+    ).template;
+    expect(t2.id).toBeGreaterThan(t1.id);
+    const stale = await server.inject({
+      method: 'POST',
+      url: `${B}/templates/${t2.id}/remove`,
+      payload: { expectedRevision: 1, confirm: true },
+      headers: headers('id4'),
+    });
+    // replacement is revision 1 too, but stale tab would target old id; old id must be gone
+    expect(
+      (
+        await server.inject({
+          url: `${B}/templates/${t1.id}`,
+          headers: { cookie: headers().cookie },
+        })
+      ).statusCode,
+    ).toBe(404);
+    expect(stale.statusCode).toBe(204); // explicit removal of replacement by its own id succeeds
+  });
 });

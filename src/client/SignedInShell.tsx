@@ -257,7 +257,12 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
       {view === 'operations' && <CoordinatorPanel />}
       {view === 'provider' && <ProviderSettings />}
       {view === 'preferences' && <PreferencesPanel username={username} />}
-      {view === 'catalogue' && <AgentCataloguePanel />}
+      {/* S15: the catalogue editor stays MOUNTED across view switches
+          (hidden, not unmounted) so unsaved template/create drafts
+          survive a visit to another view. */}
+      <div data-testid="catalogue-view" hidden={view !== 'catalogue'}>
+        <AgentCataloguePanel />
+      </div>
     </section>
   );
 }

@@ -8,6 +8,7 @@ import { loadCredentialByAccountId } from '../auth/account-store.js';
 import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js';
 import { catalogueConflictError, invalidCatalogueError } from '../catalogue/errors.js';
 import * as cat from '../catalogue/store.js';
+import { withWriteTransaction } from '../db/transaction.js';
 
 export interface CatalogueRoutesOptions {
   db: AppDatabase;
@@ -106,16 +107,27 @@ export async function catalogueRoutes(
     run: () => unknown,
   ): Promise<unknown> => {
     csrf(request);
-    const hit = replay(request, fingerprint);
-    if (hit) {
-      return reply.code(hit.status).send(hit.body);
-    }
-    const result = run();
-    const body = status === 204 ? '' : JSON.stringify(result);
-    if (status !== 204) {
+    // Replay check, mutation and ledger recording share one outer write
+    // transaction (store mutations join it as nested participants), so a
+    // committed change always has a receipt and 204 removals replay too.
+    const outcome = withWriteTransaction(db, () => {
+      const hit = replay(request, fingerprint);
+      if (hit) {
+        return { replayed: true as const, status: hit.status, body: hit.body };
+      }
+      const result = run();
+      const body = status === 204 ? '' : JSON.stringify(result);
       record(request, fingerprint, status, body);
+      return { replayed: false as const, status, body, result };
+    });
+    if (outcome.replayed) {
+      return outcome.status === 204
+        ? reply.code(204).send()
+        : reply.code(outcome.status).send(outcome.body);
     }
-    return status === 204 ? reply.code(204).send() : reply.code(status).send(result);
+    return outcome.status === 204
+      ? reply.code(204).send()
+      : reply.code(outcome.status).send(outcome.result);
   };
   server.get('/api/v1/agent-catalogue/templates', { preHandler: guard }, async () => ({
     templates: cat.listTemplates(db),
