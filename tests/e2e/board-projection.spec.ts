@@ -237,6 +237,8 @@ test('cross-project attention journey: open B from A, answer, second tab resolve
   const attn = page.getByTestId(`attention-question-${String(seededB.questionId)}`);
   await expect(attn).toBeVisible({ timeout: 15_000 });
   await attn.click();
+  // Explicit action offers Next waiting before navigation completes.
+  await expect(page.getByTestId('attention-next-waiting')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('card-detail-title')).toHaveText(`Seeded b-${suffix}`, {
     timeout: 15_000,
   });
@@ -290,4 +292,26 @@ test('cross-project attention journey: open B from A, answer, second tab resolve
     },
   );
   await context2.close();
+});
+
+test('S11 attention filters: Questions shows seeded question, Decisions hides it', async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  const suffix = randomUUID().slice(0, 8);
+  seedWaitingQuestion(`f-${suffix}`, pathA, `Filter question ${suffix}`);
+  await signIn(page);
+  await page.getByTestId('attention-filter-answer').click();
+  await expect(page.getByTestId('attention-filter-answer')).toHaveAttribute(
+    'aria-pressed',
+    'true',
+    { timeout: 15_000 },
+  );
+  await expect(page.locator('li', { hasText: `Filter question ${suffix}` })).toBeVisible({
+    timeout: 15_000,
+  });
+  await page.getByTestId('attention-filter-approval').click();
+  await expect(page.locator('li', { hasText: `Filter question ${suffix}` })).toHaveCount(0, {
+    timeout: 15_000,
+  });
 });
