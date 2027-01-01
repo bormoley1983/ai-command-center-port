@@ -443,3 +443,61 @@ describe('ArchivePanel S16 remediation edge cases', () => {
     (container.querySelector('[data-testid="archive-hold-link"]') as HTMLAnchorElement).click();
   });
 });
+
+describe('ArchivePanel S16 second remediation', () => {
+  it('resets the page stack for a fresh search and Previous uses the new query pair', async () => {
+    mockedSearch
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'a-2', total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'b-2', total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'b-2', total: 2 } });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    setInput('[data-testid="archive-search-input"]', 'query-a');
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Next page'));
+    setInput('[data-testid="archive-search-input"]', 'query-b');
+    await act(async () => clickByText('Search archive'));
+    // Fresh search committed: Previous must be disabled (no A pages in stack).
+    expect(
+      (
+        [...container.querySelectorAll('button')].find(
+          (b) => b.textContent === 'Previous page',
+        ) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    await act(async () => clickByText('Next page'));
+    await act(async () => clickByText('Previous page'));
+    await flush();
+    expect(mockedSearch).toHaveBeenLastCalledWith('query-b', 1, undefined);
+  });
+
+  it('a late restore rejection after opening another hit does not attach error or hold notice', async () => {
+    let rejectRestore!: (e: Error) => void;
+    mockedSearch.mockResolvedValue({
+      search: { hits: [HIT, { ...HIT, cardId: 8, title: 'Other' }], nextCursor: null, total: 2 },
+    });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockImplementation(
+      () =>
+        new Promise((_, rej) => {
+          rejectRestore = rej;
+        }),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    const openButtons = [...container.querySelectorAll('button')].filter(
+      (b) => b.textContent === 'Open',
+    );
+    await act(async () => openButtons[0].click());
+    const restorePromise = act(async () => clickByText('Restore'));
+    await act(async () => openButtons[1].click());
+    await act(async () => {
+      rejectRestore(new Error('Project 1 has an active retention hold; restore is blocked.'));
+    });
+    await restorePromise;
+    await flush();
+    expect(container.querySelector('[data-testid="archive-hold-notice"]')).toBeNull();
+    expect(container.textContent).not.toContain('retention hold');
+  });
+});

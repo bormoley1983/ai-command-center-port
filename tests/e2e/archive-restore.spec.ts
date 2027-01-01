@@ -71,6 +71,62 @@ async function openArchive(page: Page, alias: string, token: string): Promise<vo
   await expect(page.getByText(token).first()).toBeVisible({ timeout: 15_000 });
 }
 
+function seedManyArchivedCards(count: number): {
+  alias: string;
+  token: string;
+  lastCardId: number;
+} {
+  const db = new DatabaseSync(E2E_DB_PATH);
+  try {
+    db.exec('PRAGMA foreign_keys = ON');
+    db.exec('PRAGMA busy_timeout = 10000');
+    db.exec('BEGIN');
+    try {
+      const suffix = randomUUID().slice(0, 8);
+      const token = `s16many-${suffix}`;
+      const alias = `e2e-archive-many-${suffix}`;
+      const projectId = Number(
+        db
+          .prepare(
+            'INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES (?, ?, 0, ?, 1)',
+          )
+          .run(alias, `D:/e2e-archive/${suffix}`, '2026-12-14T00:00:00.000Z').lastInsertRowid,
+      );
+      let lastCardId = 0;
+      for (let i = 0; i < count; i += 1) {
+        lastCardId = Number(
+          db
+            .prepare(
+              "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', ?, ?, 'done', 1, ?, ?)",
+            )
+            .run(
+              projectId,
+              `Archived ${token} #${i}`,
+              `contains ${token}`,
+              '2026-12-14T00:00:00.000Z',
+              '2026-12-14T00:00:00.000Z',
+            ).lastInsertRowid,
+        );
+        db.prepare(
+          'INSERT INTO archived_cards (card_id, project_id, archived_at, archive_revision, restored_at, rearchive_suppressed_until) VALUES (?, ?, ?, 1, NULL, ?)',
+        ).run(
+          lastCardId,
+          projectId,
+          `2026-12-14T01:${String(i).padStart(2, '0')}:00.000Z`,
+          '2027-01-14T00:00:00.000Z',
+        );
+      }
+      db.exec('COMMIT');
+      return { alias, token, lastCardId };
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  } finally {
+    db.close();
+  }
+}
+
 test.describe('S16 archive preview to restore', () => {
   test('restore returns to the same result page from sign-in', async ({ page }) => {
     const seed = seedArchivedCard('restore', false);
@@ -93,6 +149,23 @@ test.describe('S16 archive preview to restore', () => {
     }
   });
 
+  test('restore on a later result page returns to that page with distinct results', async ({
+    page,
+  }) => {
+    const seed = seedManyArchivedCards(21);
+    await signIn(page);
+    await openArchive(page, seed.alias, seed.token);
+    await page.getByRole('button', { name: 'Next page' }).click();
+    await expect(page.getByText(`Archived ${seed.token} #20`)).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Open' }).click();
+    await page.getByRole('button', { name: 'Restore' }).click();
+    await expect(page.getByText(`Restored card ${seed.lastCardId}`)).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId('archive-results')).toBeFocused();
+    await expect(page.getByText('No archived results on this page.')).toBeVisible();
+  });
+
   test('protected record explains the retention hold with a route to it', async ({ page }) => {
     const seed = seedArchivedCard('hold', true);
     await signIn(page);
@@ -108,6 +181,10 @@ test.describe('S16 archive preview to restore', () => {
     await expect(link).toHaveAttribute('href', '#retention-panel');
     await link.click();
     await expect(page.getByTestId('retention-panel')).toBeVisible();
+    await expect(page.getByTestId('retention-held-surfaces')).toContainText(
+      'conversation_entries',
+      { timeout: 15_000 },
+    );
     const box = await page.getByTestId('retention-panel').boundingBox();
     expect(box).not.toBeNull();
     expect(box!.y).toBeGreaterThanOrEqual(0);

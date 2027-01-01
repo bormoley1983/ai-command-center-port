@@ -19,6 +19,7 @@ import {
   getRetentionSettings,
   listCleanupIntents,
   previewRetention,
+  previewRetentionSurfaces,
 } from '../../src/client/board-api.js';
 import { RetentionPanel } from '../../src/client/RetentionPanel.js';
 
@@ -30,6 +31,7 @@ vi.mock('../../src/client/board-api.js', async (importOriginal) => {
     previewRetention: vi.fn(),
     deleteRetentionHistory: vi.fn(),
     listCleanupIntents: vi.fn(),
+    previewRetentionSurfaces: vi.fn(),
   };
 });
 
@@ -37,6 +39,7 @@ const mockedSettings = vi.mocked(getRetentionSettings);
 const mockedPreview = vi.mocked(previewRetention);
 const mockedDelete = vi.mocked(deleteRetentionHistory);
 const mockedIntents = vi.mocked(listCleanupIntents);
+const mockedSurfaces = vi.mocked(previewRetentionSurfaces);
 
 const PROJECT_ID = 7;
 
@@ -84,6 +87,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockedSettings.mockResolvedValue({ retention: settingsFixture() } as never);
   mockedIntents.mockResolvedValue({ intents: [] } as never);
+  mockedSurfaces.mockResolvedValue({
+    preview: { projectId: PROJECT_ID, held: ['conversation_entries'], affected: {}, excluded: [] },
+  } as never);
 });
 
 afterEach(() => {
@@ -699,5 +705,27 @@ describe('RetentionPanel — cleanup status (partial cleanup visibility)', () =>
     expect(rows.join('\n')).toContain('Intent #6: failed (attempts: 5)');
     expect(rows.join('\n')).toContain('last error: artifact cleanup failed');
     expect(rows.join('\n')).toContain('Intent #5: pending (attempts: 1)');
+  });
+});
+
+describe('RetentionPanel active holds (S16 destination)', () => {
+  it('renders the active hold surfaces and the no-hold state', async () => {
+    await act(async () => root.render(createElement(RetentionPanel, { projectId: PROJECT_ID })));
+    await flush();
+    expect(
+      container.querySelector('[data-testid="retention-held-surfaces"]')?.textContent,
+    ).toContain('conversation_entries');
+    await act(async () => root.render(createElement(RetentionPanel, { projectId: PROJECT_ID })));
+    mockedSurfaces.mockResolvedValue({
+      preview: { projectId: PROJECT_ID, held: [], affected: {}, excluded: [] },
+    } as never);
+    // Re-render with same project does not reload; verify no-hold text via fresh mount:
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => root.render(createElement(RetentionPanel, { projectId: PROJECT_ID })));
+    await flush();
+    expect(
+      container.querySelector('[data-testid="retention-held-surfaces"]')?.textContent,
+    ).toContain('No active retention holds');
   });
 });

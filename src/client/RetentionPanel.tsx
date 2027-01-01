@@ -26,6 +26,7 @@ import {
   getRetentionSettings,
   listCleanupIntents,
   previewRetention,
+  previewRetentionSurfaces,
   type CleanupIntentRecord,
   type RetentionDeletionRecord,
   type RetentionPreviewRecord,
@@ -82,6 +83,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   const [idempotencyKey, setIdempotencyKey] = useState<string | null>(null);
   const [intents, setIntents] = useState<CleanupIntentRecord[] | null>(null);
   const [intentsError, setIntentsError] = useState<string | null>(null);
+  const [heldSurfaces, setHeldSurfaces] = useState<string[] | null>(null);
 
   // The intents load stamps the CURRENT selection generation; a late
   // response (the selection moved on — even back to the same project) is
@@ -123,6 +125,19 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     // (while its request is pending) or its intents alongside an error.
     setIntents(null);
     setIntentsError(null);
+    setHeldSurfaces(null);
+    previewRetentionSurfaces(projectId)
+      .then((page) => {
+        if (generationRef.current !== generation) {
+          return;
+        }
+        setHeldSurfaces(Array.isArray(page.preview.held) ? page.preview.held : []);
+      })
+      .catch(() => {
+        if (generationRef.current === generation) {
+          setHeldSurfaces([]);
+        }
+      });
     getRetentionSettings(projectId)
       .then((page) => {
         if (generationRef.current !== generation) {
@@ -324,6 +339,13 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
       {settingsState.phase === 'error' && (
         <p role="alert" data-testid="retention-settings-error">
           {settingsState.message}
+        </p>
+      )}
+      {heldSurfaces !== null && (
+        <p data-testid="retention-held-surfaces">
+          {heldSurfaces.length > 0
+            ? `Active retention hold${heldSurfaces.length === 1 ? '' : 's'} on: ${heldSurfaces.join(', ')}`
+            : 'No active retention holds for this project.'}
         </p>
       )}
       {settingsState.phase === 'ready' && (
