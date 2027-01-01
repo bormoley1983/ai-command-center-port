@@ -333,20 +333,23 @@ test('P04 two-tab: stale acceptance refused, history preserved, fresh analysis a
     await route.continue();
   });
   await expect(tab1.getByTestId('review-stale')).toBeVisible({ timeout: 15_000 });
-  // Stale-alert state: scoped overflow + axe while the alert is visible.
-  expect(
-    await tab1.evaluate(() => {
-      const el = document.querySelector('[data-testid="review-surface"]');
-      return el ? el.scrollWidth - el.clientWidth : 0;
-    }),
-  ).toBeLessThanOrEqual(0);
-  const staleAxe = await new AxeBuilder({ page: tab1 })
-    .include('[data-testid="review-surface"]')
-    .analyze();
-  expect(staleAxe.violations).toEqual([]);
-  expect(await tab1.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? '')).toBe(
-    'review-stale',
-  );
+  // Stale-alert state at each required width: visible, focused, scoped overflow + axe.
+  for (const width of [1440, 768, 390, 320]) {
+    await tab1.setViewportSize({ width, height: 900 });
+    await expect(tab1.getByTestId('review-stale')).toBeVisible();
+    await expect(tab1.getByTestId('review-stale')).toBeFocused();
+    expect(
+      await tab1.evaluate(() => {
+        const el = document.querySelector('[data-testid="review-surface"]');
+        return el ? el.scrollWidth - el.clientWidth : 0;
+      }),
+    ).toBeLessThanOrEqual(0);
+    const staleAxe = await new AxeBuilder({ page: tab1 })
+      .include('[data-testid="review-surface"]')
+      .analyze();
+    expect(staleAxe.violations).toEqual([]);
+  }
+  await tab1.setViewportSize({ width: 1280, height: 720 });
   await tab1.unroute(`**/api/v1/runs/${seeded.runId}/review*`);
   await tab1.getByTestId('review-refresh-current').click();
   await expect(tab1.getByTestId('review-digest')).toContainText(replacement.proposalDigest, {
