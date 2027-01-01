@@ -48,6 +48,12 @@ describe('D6c attempt-6 remediation', () => {
     expect(count()).toBe(1);
     expect(svc.releaseAmbiguousDispatch('h1')).toBe(true);
     expect(count()).toBe(0);
+    // A reclaim of the same id re-accounts the call; a stale second
+    // releaseAmbiguousDispatch (no ambiguous lease) must not clear it.
+    expect(svc.claimDispatchAttempt('h1', 'local', Date.now())).toMatchObject({ status: 'leased' });
+    expect(count()).toBe(1);
+    expect(svc.releaseAmbiguousDispatch('h1')).toBe(false);
+    expect(count()).toBe(1);
     db.close();
     rmSync(dir, { recursive: true, force: true });
   });

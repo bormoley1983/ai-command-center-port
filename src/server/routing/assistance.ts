@@ -367,7 +367,12 @@ export class AssistanceService {
    * cleared. Returns false when no ambiguous lease exists for the id.
    */
   releaseAmbiguousDispatch(id: string): boolean {
-    const cleared = withLock(this.path, () => {
+    // The JSON lease and the host_assistance_calls row are cleared
+    // together INSIDE the routing-store lock: a concurrent
+    // claimDispatchAttempt for the same id also takes this lock, so it
+    // cannot insert/replace the accounting row between the lease
+    // delete and the row delete and lose lifecycle tracking.
+    return withLock(this.path, () => {
       const s = load(this.path);
       const existing = s.dispatchLeases[id];
       if (!existing || existing.stage === 'claimed') {
@@ -375,14 +380,11 @@ export class AssistanceService {
       }
       delete s.dispatchLeases[id];
       save(this.path, s);
-      return true;
-    });
-    if (cleared) {
       // Trusted clearing also releases the in-flight lifecycle accounting
       // so drain reconcile/confirm/release see activeAssistanceCalls === 0.
       this.clearDispatchCall(id);
-    }
-    return cleared;
+      return true;
+    });
   }
   /**
    * Read-only outage scheduling status for a destination, computed
