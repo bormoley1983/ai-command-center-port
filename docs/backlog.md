@@ -8,9 +8,9 @@ See the [implementation inventory and next work](dev/roadmap-checkpoint.md) for 
 
 See the [29-workflow review](dev/original-app-parity.md) for user-visible gaps. The [delivery plan](dev/parity-delivery-plan.md) proposes these follow-ups against the existing milestones.
 
-- [ ] **D1-D3** Connect provider setup, launch, review and verified outcome. Restore board triage, conversations and attachments. Start with D1a-D1c and track the D1d write gate separately.
+- [ ] **D1-D3** Connect provider setup, launch, review and verified outcome. Restore board triage, conversations and attachments. Start with D1a-D1c and track the D1d write gate separately. _S09 Providers / S10 Workspace / S12 Task: components and routes exist with unit/integration tests but no S09–S17 browser evidence at `f225da4` — see [audit](../acceptance/s09-s17-audit.md). Do not close on component/route presence alone._
 - [ ] **D4-D5** Plan reusable agents, project handoffs, team choices and quota handling alongside S1, S2, S4 and S5.
-- [ ] **D6-D7** Schedule archive and restore, usage drill-down, host recovery, input and preferences.
+- [ ] **D6-D7** Schedule archive and restore, usage drill-down, host recovery, input and preferences. _S09–S17 audit at `f225da4` (PR #61): S16 archive/restore and S17 preferences are unit-tested only, S15 agent catalogue is missing entirely, and no S09–S17 workflow is browser-verified from sign-in. See [S09–S17 audit](../acceptance/s09-s17-audit.md) and [implementation plan](dev/s09-s17-implementation-plan.md); first slice is the S11 Attention journey. Keep open until the browser gates in the plan pass._
 - [ ] **D8** Record decisions on support records, project tools, device access, relay and legacy data before adding optional integrations. R1 covers authenticated LAN.
 
 ## Source reuse gates
