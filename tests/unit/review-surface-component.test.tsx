@@ -352,6 +352,65 @@ describe('ReviewSurface', () => {
       container.querySelector('[data-testid="review-superseded-warning"]'),
     );
   });
+
+  it('does not steal focus back to superseded warning on rerender of same selection', async () => {
+    mocked.mockResolvedValue(surface);
+    await render();
+    const picker = container.querySelector(
+      '[data-testid="review-proposal-picker"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      picker.value = 'p0';
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-testid="review-superseded-warning"]'),
+    );
+    await act(async () => {
+      picker.focus();
+      root!.render(
+        createElement(ReviewSurface, {
+          runId: 1,
+          pinnedVersion: 7,
+          onRefreshPin: vi.fn().mockResolvedValue(undefined),
+          busy: false,
+          onAcceptAnalysis: vi.fn().mockResolvedValue(undefined),
+          onRejectProposal: vi.fn().mockResolvedValue(undefined),
+          onRerunReview: vi.fn().mockResolvedValue(undefined),
+        }),
+      );
+    });
+    expect(document.activeElement).toBe(picker);
+  });
+
+  it('duplicate accept activation while decision in flight calls handler once', async () => {
+    let release!: () => void;
+    const onAccept = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    mocked.mockResolvedValue(surface);
+    await render({ onAcceptAnalysis: onAccept });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="review-accept-confirm"]') as HTMLInputElement
+      ).click();
+    });
+    const btn = container.querySelector(
+      '[data-testid="review-accept-analysis"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      btn.click();
+      btn.click();
+    });
+    expect(onAccept).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+  });
 });
 
 describe('ReviewSurface reviewer states and failure branches', () => {

@@ -239,3 +239,31 @@ test('S13: superseded selection warns and focuses, fresh consent required', asyn
   await expect(page.getByTestId('review-accept-confirm')).not.toBeChecked();
   // Stale-pin focus is covered by the unit test and the updated p04 two-tab journey.
 });
+
+test('S13: duplicate decision activation while first is pending submits once', async ({ page }) => {
+  const suffix = randomUUID().slice(0, 8);
+  const seeded = seedAwaitingAcceptance(suffix, `s13 dup ${suffix}`);
+  await signIn(page);
+  await openRun(page, seeded);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let postCount = 0;
+  await page.route(`**/api/v1/runs/${seeded.runId}/acceptance`, async (route) => {
+    postCount += 1;
+    await gate;
+    await route.continue();
+  });
+  await page.getByTestId('review-accept-confirm').check();
+  const accept = page.getByTestId('review-accept-analysis');
+  await expect(accept).toBeEnabled();
+  await accept.click({ force: true });
+  await page.waitForTimeout(500);
+  await accept.click({ force: true });
+  await page.waitForTimeout(500);
+  expect(postCount).toBe(1);
+  release();
+  await expect(page.getByTestId('run-detail-state')).toHaveText('Accepted', { timeout: 15000 });
+  await page.unroute(`**/api/v1/runs/${seeded.runId}/acceptance`);
+});

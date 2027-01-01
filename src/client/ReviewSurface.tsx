@@ -106,8 +106,15 @@ export function ReviewSurface({
       staleRef.current?.focus();
     }
   }, [stale]);
+  const prevSelectedIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!viewingCurrent && selected !== null && surface !== null) {
+    const enteredSuperseded =
+      !viewingCurrent &&
+      selected !== null &&
+      surface !== null &&
+      prevSelectedIdRef.current !== selected.id;
+    prevSelectedIdRef.current = selected?.id ?? null;
+    if (enteredSuperseded) {
       supersededRef.current?.focus();
     }
   });
