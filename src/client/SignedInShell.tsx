@@ -11,13 +11,15 @@
  * - The F2 board (Board.tsx) is the shell's content; it runs its own
  *   cursor-based event polling (K1) inside.
  */
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { Board } from './Board.js';
 import { ProviderSettings } from './ProviderSettings.js';
 import { PreferencesPanel } from './PreferencesPanel.js';
 import { MetricsDashboard } from './MetricsDashboard.js';
 import { CoordinatorPanel } from './CoordinatorPanel.js';
-import { logout } from './auth.js';
+import { SessionActionsPanel } from './SessionActionsPanel.js';
+import { fetchActiveWork, saveLastSafeScreen } from './lifecycle-api.js';
+import { getBoardLifecycle } from './d6c-bridge.js';
 
 type ApiStatus =
   | { state: 'connecting' }
@@ -38,8 +40,6 @@ interface SignedInShellProps {
 
 export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JSX.Element {
   const [status, setStatus] = useState<ApiStatus>({ state: 'connecting' });
-  const [signingOut, setSigningOut] = useState(false);
-  const [logoutError, setLogoutError] = useState<string | null>(null);
   // F5-4 slice 8: the shell hosts the board AND the metrics dashboard.
   // A History deep link (runId in the URL) boots straight to Metrics so
   // the dashboard can restore the applied filters instead of landing on
@@ -53,6 +53,55 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         ? 'metrics'
         : 'board',
   );
+  // D6c: restore the last safe screen first; only persist view changes
+  // after restoration completes, so the default 'board' write cannot
+  // race and overwrite the saved screen, and a late response cannot
+  // override navigation the user already made.
+  const [restored, setRestored] = useState(false);
+  // Navigation the user makes before the saved-screen fetch resolves
+  // wins: a delayed response must not yank them back.
+  const userNavigatedRef = useRef(false);
+  useEffect(() => {
+    let cancelled = false;
+    let attempts = 0;
+    const load = (): void => {
+      void fetchActiveWork()
+        .then((r) => {
+          if (cancelled) {
+            return;
+          }
+          if (
+            !userNavigatedRef.current &&
+            r.lastSafeScreen &&
+            ['board', 'metrics', 'provider', 'operations', 'preferences'].includes(r.lastSafeScreen)
+          ) {
+            setView(r.lastSafeScreen as typeof view);
+          }
+          setRestored(true);
+        })
+        .catch(() => {
+          if (cancelled) {
+            return;
+          }
+          attempts += 1;
+          // A transient failure must not mark restored: persisting the
+          // default 'board' would overwrite the saved screen. Retry
+          // once, then stay unrestored (no writes) until next mount.
+          if (attempts < 2) {
+            setTimeout(load, 1000);
+          }
+        });
+    };
+    load();
+    return (): void => {
+      cancelled = true;
+    };
+  }, []);
+  useEffect(() => {
+    if (restored) {
+      void saveLastSafeScreen(view);
+    }
+  }, [restored, view]);
 
   useEffect(() => {
     let cancelled = false;
@@ -92,26 +141,6 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
     };
   }, []);
 
-  const handleLogout = async (): Promise<void> => {
-    setSigningOut(true);
-    setLogoutError(null);
-    try {
-      const result = await logout();
-      if (result.ok) {
-        onSignedOut();
-      } else {
-        setLogoutError(result.message ?? 'Sign-out failed');
-      }
-    } catch {
-      // Last-resort guard: logout() already converts fetch rejections
-      // into failed results, but the busy state must never stick even
-      // if something upstream throws (F1 review finding 4).
-      setLogoutError('Sign-out failed. Please try again.');
-    } finally {
-      setSigningOut(false);
-    }
-  };
-
   return (
     <section className="workspace">
       <header className="shell-header" data-testid="shell-header">
@@ -120,7 +149,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'board'}
-            onClick={() => setView('board')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('board');
+            }}
             data-testid="view-board"
           >
             Board
@@ -128,7 +160,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'provider'}
-            onClick={() => setView('provider')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('provider');
+            }}
             data-testid="view-provider"
           >
             Provider setup
@@ -136,7 +171,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'metrics'}
-            onClick={() => setView('metrics')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('metrics');
+            }}
             data-testid="view-metrics"
           >
             Metrics
@@ -144,7 +182,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'operations'}
-            onClick={() => setView('operations')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('operations');
+            }}
             data-testid="view-operations"
           >
             Coordinator
@@ -152,29 +193,33 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'preferences'}
-            onClick={() => setView('preferences')}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('preferences');
+            }}
             data-testid="view-preferences"
           >
             Preferences
           </button>
         </nav>
-        <button
-          type="button"
-          disabled={signingOut}
-          onClick={() => void handleLogout()}
-          data-testid="logout-button"
-        >
-          {signingOut ? 'Signing out…' : 'Sign out'}
-        </button>
-        <span className="visually-hidden" role="status">
-          {signingOut ? 'Signing out…' : ''}
-        </span>
+        <SessionActionsPanel
+          username={username}
+          onSignedOut={onSignedOut}
+          onCreateTask={() => {
+            setView('board');
+            window.dispatchEvent(new Event('d6c:create-task'));
+          }}
+          onAddProject={() => {
+            setView('board');
+            window.dispatchEvent(new Event('d6c:add-project'));
+          }}
+          selectedRunPromise={() => getBoardLifecycle()?.selectedRun() ?? Promise.resolve(null)}
+          hasUnsavedInput={() => getBoardLifecycle()?.hasUnsavedInput() ?? false}
+          onPersistDraftBeforeNavigation={() =>
+            getBoardLifecycle()?.persistDraft?.() ?? Promise.resolve(true)
+          }
+        />
       </header>
-      {logoutError !== null && (
-        <p role="alert" data-testid="logout-error">
-          {logoutError}
-        </p>
-      )}
       <p
         className="api-status"
         data-state={status.state}

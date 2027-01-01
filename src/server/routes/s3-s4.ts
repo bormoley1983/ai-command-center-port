@@ -37,6 +37,10 @@ export interface S3S4RoutesOptions {
   repositoryRegistry?: import('../git-permissions/service.js').RepositoryRegistry;
   /** Authoritative budget source; re-read at decision and revalidation. */
   budgetReader?: (planSegment: string) => number | undefined;
+  /** Host-drain gate: when true, assistance claims are refused. */
+  drainBlocked?: () => boolean;
+  /** Lifecycle store for in-flight assistance call accounting. */
+  db?: import('../db/database.js').AppDatabase;
 }
 
 export function createS3S4Services(options: S3S4RoutesOptions): {
@@ -54,10 +58,15 @@ export function createS3S4Services(options: S3S4RoutesOptions): {
       },
       options.repositoryRegistry,
     ),
-    assistance: new AssistanceService(join(options.stateDir, 'assistance.json'), {
-      ...(options.assistanceConfig ?? { assistanceEnabled: false }),
-      ...(options.budgetReader ? { budgetReader: options.budgetReader } : {}),
-    }),
+    assistance: new AssistanceService(
+      join(options.stateDir, 'assistance.json'),
+      {
+        ...(options.assistanceConfig ?? { assistanceEnabled: false }),
+        ...(options.budgetReader ? { budgetReader: options.budgetReader } : {}),
+      },
+      options.drainBlocked,
+      options.db,
+    ),
   };
 }
 

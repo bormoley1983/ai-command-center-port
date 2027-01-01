@@ -61,6 +61,8 @@ import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
 import { LaunchModePanel } from './LaunchModePanel.js';
 import { getRun } from './runs-api.js';
+import { fetchDraft, saveDraft } from './conversation-api.js';
+import { draftHasUnsavedText, registerBoardLifecycle } from './d6c-bridge.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { ArchivePanel } from './ArchivePanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
@@ -206,6 +208,11 @@ export function Board(): JSX.Element {
     // Target not mounted yet; keep it for the next render.
   });
   const draftsRef = useRef(new Map<number, { newGoal: string; answers: Record<string, string> }>());
+  // Project each dirty draft belongs to, so persistence never saves a
+  // card's draft under whichever project happens to be selected.
+  const draftProjectsRef = useRef(new Map<number, number>());
+  const draftRevisionsRef = useRef(new Map<number, number>());
+  const dirtyDraftsRef = useRef(new Set<number>());
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
@@ -595,6 +602,104 @@ export function Board(): JSX.Element {
     }
   };
 
+  // D6c: expose live draft/selection state to the shell's session
+  // actions, and honour Create task / Add project shortcut events.
+  useEffect(() => {
+    const onCreateTask = (): void => {
+      setView({ name: 'board' });
+      window.setTimeout(() => {
+        document.getElementById('new-title')?.focus();
+      }, 0);
+    };
+    const onAddProject = (): void => {
+      setAddProjectOpen(true);
+    };
+    window.addEventListener('d6c:create-task', onCreateTask);
+    window.addEventListener('d6c:add-project', onAddProject);
+    return (): void => {
+      window.removeEventListener('d6c:create-task', onCreateTask);
+      window.removeEventListener('d6c:add-project', onAddProject);
+    };
+  }, []);
+  useEffect(() => {
+    const unregister = registerBoardLifecycle({
+      hasUnsavedInput: () => [...draftsRef.current.values()].some(draftHasUnsavedText),
+      persistDraft: async (): Promise<boolean> => {
+        // Persist every dirty draft under its own project/card, not
+        // just the last one under the currently selected project.
+        // Report failure so callers can keep the local copy instead
+        // of signing out or closing with unsaved input discarded.
+        let allSaved = true;
+        for (const cardId of [...dirtyDraftsRef.current]) {
+          const draft = draftsRef.current.get(cardId);
+          const projectId = draftProjectsRef.current.get(cardId);
+          if (draft === undefined || projectId === undefined) {
+            continue;
+          }
+          try {
+            // Save only local edits, against the revision loaded for
+            // this card: a stale tab gets a 409 instead of overwriting
+            // another session's newer text.
+            const saved = await saveDraft(
+              projectId,
+              cardId,
+              'd6c-board',
+              JSON.stringify(draft),
+              draftRevisionsRef.current.get(cardId) ?? 0,
+            );
+            draftRevisionsRef.current.set(cardId, saved.draft.revision);
+            dirtyDraftsRef.current.delete(cardId);
+          } catch {
+            // Conflict or transient failure: keep the draft dirty and
+            // in memory and report failure to the caller.
+            allSaved = false;
+          }
+        }
+        return allSaved;
+      },
+      selectedRun: async () => {
+        if (focusedRun?.runId === null || focusedRun?.runId === undefined) {
+          return null;
+        }
+        try {
+          const detail = await getRun(focusedRun.runId);
+          return { id: detail.run.id, stateVersion: detail.run.stateVersion };
+        } catch {
+          return null;
+        }
+      },
+    });
+    return unregister;
+  }, [focusedRun]);
+  // Restore a previously persisted server draft for a newly opened card
+  // (authorized re-login / reopen path): only when no local draft yet
+  // exists for that card.
+  useEffect(() => {
+    if (cardDetail === null || draftsRef.current.has(cardDetail.card.id)) {
+      return;
+    }
+    const { card } = cardDetail;
+    void fetchDraft(card.projectId, card.id, 'd6c-board')
+      .then(({ draft }) => {
+        if (draft === null || draftsRef.current.has(card.id)) {
+          return;
+        }
+        try {
+          const parsed = JSON.parse(draft.body) as {
+            newGoal: string;
+            answers: Record<string, string>;
+          };
+          draftsRef.current.set(card.id, parsed);
+          draftProjectsRef.current.set(card.id, card.projectId);
+          draftRevisionsRef.current.set(card.id, draft.revision);
+          // Re-render so RunsPanel mounts with initialDraft (hydration).
+          setRunsTick((tick) => tick + 1);
+        } catch {
+          // Corrupt saved draft: ignore; local editing starts fresh.
+        }
+      })
+      .catch(() => undefined);
+  }, [cardDetail]);
   // Registration form state.
   const registrationForm = useRef<HTMLElement>(null);
   const [regPath, setRegPath] = useState('');
@@ -1437,6 +1542,8 @@ export function Board(): JSX.Element {
                 initialDraft={draftsRef.current.get(cardDetail.card.id)}
                 onDraftChange={(draft) => {
                   draftsRef.current.set(cardDetail.card.id, draft);
+                  draftProjectsRef.current.set(cardDetail.card.id, cardDetail.card.projectId);
+                  dirtyDraftsRef.current.add(cardDetail.card.id);
                 }}
                 cardId={cardDetail.card.id}
                 projectId={cardDetail.card.projectId}

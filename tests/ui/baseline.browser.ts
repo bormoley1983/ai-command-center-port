@@ -190,6 +190,23 @@ for (const width of [1440, 768, 390, 320]) {
         // the follow-up draft on mount.
         '/api/v1/cards/11/history': { entries: [], hasMore: false, nextBeforeSeq: null },
         '/api/v1/cards/11/drafts/follow-up': { draft: null },
+        // D6c Board hydrates its board draft on mount.
+        '/api/v1/cards/11/drafts/d6c-board': { draft: null },
+        // D6c SessionActionsPanel / SignedInShell poll active work.
+        '/api/v1/host/active-work': {
+          activeWork: {
+            activeRuns: 0,
+            activeLeases: 0,
+            openReleases: 0,
+            pendingCommandDecisions: 0,
+            openQuestions: 0,
+            activeSessions: 0,
+            drafts: 0,
+          },
+          draining: false,
+          lastSafeScreen: null,
+          latestDrain: null,
+        },
         '/api/v1/cards/11/messages': { messages: [] },
         '/api/v1/preferences/saved-replies': { savedReplies: [] },
         // P08 D3c: attachment list loads on mount for the visible card.
@@ -331,6 +348,16 @@ for (const width of [1440, 768, 390, 320]) {
           generatedAt: '2026-12-19T00:00:00.000Z',
         },
       };
+      // D6c last-safe-screen persistence: PUT, response ignored on error.
+      if (request.method() === 'PUT' && url.pathname === '/api/v1/host/last-safe-screen') {
+        await route.fulfill({ status: 200, json: {} });
+        return;
+      }
+      // D6c viewer detach: POST, response ignored by the client.
+      if (request.method() === 'POST' && url.pathname === '/api/v1/host/viewer-detach') {
+        await route.fulfill({ status: 204 });
+        return;
+      }
       if (request.method() !== 'GET' || !(url.pathname in responses)) {
         unexpected.push(`${request.method()} ${url.pathname}`);
         await route.abort();

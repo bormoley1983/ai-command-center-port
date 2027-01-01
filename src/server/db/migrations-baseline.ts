@@ -106,6 +106,11 @@ import {
   capacitySegmentsMigration,
 } from './migrations-capacity.js';
 import { archiveMigration } from './migrations-archive.js';
+import {
+  drainReleaseMigration,
+  drainRestartProofMigration,
+  lifecycleMigration,
+} from './migrations-lifecycle.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -217,4 +222,7 @@ export const allMigrations: readonly Migration[] = [
   capacityPendingBoundaryMigration,
   capacityPendingKindMigration,
   archiveMigration,
+  lifecycleMigration,
+  drainReleaseMigration,
+  drainRestartProofMigration,
 ];

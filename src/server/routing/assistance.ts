@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 
 import { StoreLockedError, withStoreLock } from '../store-lock.js';
+import type { AppDatabase } from '../db/database.js';
 
 export type Preset = 'local-worker' | 'cloud-reviewer' | 'local-with-assistance';
 export interface RouteGrant {
@@ -244,6 +245,8 @@ export class AssistanceService {
   constructor(
     private readonly path: string,
     private readonly config: AssistanceConfig,
+    private readonly drainBlocked?: () => boolean,
+    private readonly db?: AppDatabase,
   ) {}
   /** Strict request validation, before any state write. */
   validateRequest(req: unknown): HandoffRequest {
@@ -364,6 +367,11 @@ export class AssistanceService {
    * cleared. Returns false when no ambiguous lease exists for the id.
    */
   releaseAmbiguousDispatch(id: string): boolean {
+    // The JSON lease and the host_assistance_calls row are cleared
+    // together INSIDE the routing-store lock: a concurrent
+    // claimDispatchAttempt for the same id also takes this lock, so it
+    // cannot insert/replace the accounting row between the lease
+    // delete and the row delete and lose lifecycle tracking.
     return withLock(this.path, () => {
       const s = load(this.path);
       const existing = s.dispatchLeases[id];
@@ -372,6 +380,9 @@ export class AssistanceService {
       }
       delete s.dispatchLeases[id];
       save(this.path, s);
+      // Trusted clearing also releases the in-flight lifecycle accounting
+      // so drain reconcile/confirm/release see activeAssistanceCalls === 0.
+      this.clearDispatchCall(id);
       return true;
     });
   }
@@ -417,7 +428,17 @@ export class AssistanceService {
   ):
     | { status: 'leased'; leaseId: string; isRetry: boolean }
     | { status: 'in-flight' | 'ambiguous' | 'not-due' | 'fallback-required' } {
+    if (this.drainBlocked?.() === true) {
+      // A drain blocks new assistance claims: no lease, no owner change,
+      // no external call while shutdown is in progress.
+      return { status: 'not-due' };
+    }
     return withLock(this.path, () => {
+      // Re-check inside the lock: a drain created between the fast
+      // check above and lock acquisition must still refuse the claim.
+      if (this.drainBlocked?.() === true) {
+        return { status: 'not-due' } as const;
+      }
       const s = load(this.path);
       const existing = s.dispatchLeases[id];
       if (existing) {
@@ -460,8 +481,25 @@ export class AssistanceService {
         startedAt: nowMs,
       };
       save(this.path, s);
+      // Account the in-flight call in the lifecycle store so drain
+      // confirmation cannot race an external provider call.
+      if (this.db) {
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO host_assistance_calls (call_key, destination, created_at) VALUES (?, ?, ?)',
+          )
+          .run(id, destination, new Date(nowMs).toISOString());
+      }
       return { status: 'leased', leaseId, isRetry };
     });
+  }
+  /** Whether the host-drain gate currently blocks new claims. */
+  isDrainBlocked(): boolean {
+    return this.drainBlocked?.() === true;
+  }
+  /** Clear the in-flight accounting for a settled dispatch. */
+  clearDispatchCall(id: string): void {
+    this.db?.prepare('DELETE FROM host_assistance_calls WHERE call_key = ?').run(id);
   }
   /** Mark a settled provider failure ambiguous: the call has ended
    * without a proven outcome, so retries pause until trusted

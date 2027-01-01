@@ -88,7 +88,7 @@ test('keeps the session across a reload', async ({ page }) => {
 
 test('signs out back to the login form and stays signed out', async ({ page }) => {
   await signIn(page);
-  await page.getByTestId('logout-button').click();
+  await page.getByTestId('sign-out').click();
   await expect(page.getByTestId('login-form')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('shell-header')).toHaveCount(0);
 

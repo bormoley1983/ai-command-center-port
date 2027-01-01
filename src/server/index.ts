@@ -35,6 +35,8 @@ import { integrationRoutes } from './routes/integration.js';
 import { conversationRoutes } from './routes/conversation.js';
 import { attachmentRoutes } from './routes/attachments.js';
 import { preferenceRoutes } from './routes/preferences.js';
+import { lifecycleRoutes } from './routes/lifecycle.js';
+import { isDraining, setBootId } from './lifecycle/store.js';
 import { cleanupStagedAttachments } from './attachments/store.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
@@ -326,6 +328,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       recoverProjectsAtStartup(authDb);
     }
   }
+  // Fresh boot proof for the drain gate: each process stamps a new
+  // boot id, so a restart is observable by the store and gate
+  // release can require it.
+  if (authDb) {
+    setBootId(authDb, `server:${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`);
+  }
   // Round-8 P2-4: the scheduler drain handle (set when the scheduler is
   // created below). The owned-db close AWAITS it — an in-flight scheduler pass
   // is drained (settled) BEFORE the database closes, so an orderly shutdown
@@ -572,6 +580,8 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
         deliverToLocalWorker: options.s3s4Assistance?.deliverToLocalWorker,
         verifyReceipt: options.s3s4Assistance?.verifyReceipt,
         budgetReader: options.s3s4Assistance?.config.budgetReader,
+        drainBlocked: () => isDraining(authDb),
+        db: authDb,
         repositoryRegistry: {
           resolve(repoId: string) {
             const row = authDb
@@ -608,6 +618,10 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       sessionDeps: options.sessionDeps,
     });
     await server.register(preferenceRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    await server.register(lifecycleRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

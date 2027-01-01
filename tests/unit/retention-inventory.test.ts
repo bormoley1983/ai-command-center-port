@@ -122,6 +122,10 @@ const EXPECTED_TABLES = [
   'project_appearance',
   'archived_cards',
   'archive_settings',
+  'host_drain_requests',
+  'host_assistance_calls',
+  'host_viewer_detaches',
+  'host_last_safe_screen',
 ];
 
 let app: AppDatabase;
@@ -145,15 +149,15 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 94 inventoried tables — no more, no less', () => {
+  it('creates exactly the 98 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 102 (the verified head)', () => {
+  it('tracks the schema marker at version 105 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('102');
+    expect(meta.value).toBe('105');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {

@@ -3371,3 +3371,91 @@ describe('toErrorInfo fallback (mock-driven)', () => {
     expect(text('error-strip')).toContain('unexpected');
   });
 });
+
+describe('D6c shortcut events', () => {
+  it('add-project opens the registration form; create-task focuses the new-card title', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    await act(async () => {
+      window.dispatchEvent(new Event('d6c:add-project'));
+    });
+    expect(byTestId('add-project-button')).toBeNull(); // form replaced the toggle
+    await act(async () => {
+      window.dispatchEvent(new Event('d6c:create-task'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    });
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('new-title');
+    const { getBoardLifecycle } = await import('../../src/client/d6c-bridge.js');
+    const lifecycle = getBoardLifecycle();
+    expect(lifecycle).not.toBeNull();
+    expect(lifecycle?.hasUnsavedInput()).toBe(false);
+    await expect(lifecycle?.persistDraft()).resolves.toBe(true);
+    await expect(lifecycle?.selectedRun()).resolves.toBeNull();
+  });
+
+  it('persistDraft saves every dirty draft under its own project and card', async () => {
+    const detailB: ProjectDetail = {
+      project: projectB,
+      exclusions: detailA.exclusions,
+      capabilities: detailA.capabilities,
+    };
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 10, title: 'Card Ten' })],
+        2: [card({ id: 20, title: 'Card Twenty', projectId: 2 })],
+      },
+      detailByProject: { 1: detailA, 2: detailB },
+      cardById: {
+        10: { card: card({ id: 10, title: 'Card Ten' }), attempts: [] },
+        20: { card: card({ id: 20, title: 'Card Twenty', projectId: 2 }), attempts: [] },
+      },
+    };
+    const draftPuts: string[] = [];
+    const base = routeFetch();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/drafts/')) {
+          if (init?.method === 'PUT') {
+            draftPuts.push(url);
+          }
+          return ok({ draft: null });
+        }
+        return base(input, init);
+      }) as unknown as typeof fetch,
+    );
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    setInput('new-run-goal', 'goal for ten');
+    await settle();
+    await act(async () => {
+      const select = byTestId('project-select') as HTMLSelectElement;
+      select.value = '2';
+      select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    });
+    await settle();
+    click('card-20');
+    await settle();
+    setInput('new-run-goal', 'goal for twenty');
+    await settle();
+    const { getBoardLifecycle } = await import('../../src/client/d6c-bridge.js');
+    const lifecycle = getBoardLifecycle();
+    expect(lifecycle?.hasUnsavedInput()).toBe(true);
+    await lifecycle?.persistDraft();
+    expect(draftPuts).toHaveLength(2);
+    expect(draftPuts.some((u) => u.includes('/cards/10/drafts/d6c-board'))).toBe(true);
+    expect(draftPuts.some((u) => u.includes('/cards/20/drafts/d6c-board'))).toBe(true);
+  });
+});

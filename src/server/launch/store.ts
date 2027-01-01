@@ -17,6 +17,7 @@
  *   placement; the dispatcher claims it later (see dispatcher.ts).
  */
 import { randomUUID } from 'node:crypto';
+import { assertClaimsAllowed } from '../lifecycle/store.js';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
@@ -660,6 +661,9 @@ export function claimPlanningIntent(
 ): PlanningIntentRecord | null {
   const now = (deps.now?.() ?? new Date()).toISOString();
   return withWriteTransaction(app, () => {
+    // D6c: a persisted host drain stops new planning claims inside the
+    // claim transaction, before any state change.
+    assertClaimsAllowed(app);
     const row = app
       .statement<PlanningIntentRow>('SELECT * FROM planning_intents WHERE id = ?')
       .get(planningIntentId);
