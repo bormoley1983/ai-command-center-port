@@ -145,6 +145,15 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
           (x) => !(x.cardId === restoredId && x.archiveRevision === committedArchiveRevision),
         ),
       );
+      if (
+        selectedRef.current?.cardId === restoredId &&
+        selectedRef.current.archiveRevision === committedArchiveRevision
+      ) {
+        // The same entry was reselected while the restore was in flight:
+        // its detail is obsolete even though the generation changed.
+        setSelected(null);
+        selectedRef.current = null;
+      }
       if (attemptGenRef.current !== attemptGen) {
         return; // stale success: selection/search moved on
       }

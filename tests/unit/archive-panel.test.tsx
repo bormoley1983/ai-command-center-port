@@ -561,7 +561,7 @@ describe('ArchivePanel S16 third remediation', () => {
     await flush();
     expect(container.textContent).toContain('Restore into area');
     expect(container.textContent).not.toContain('Restored card 7');
-    expect(container.textContent).not.toContain('Old � conversation'); // committed A removed
+    expect(container.querySelectorAll('[data-testid="archive-results"] button').length).toBe(1);
   });
 });
 
@@ -741,5 +741,36 @@ describe('ArchivePanel late refresh rejection after direct Open', () => {
     expect(document.activeElement).toBe(areaInput);
     expect(container.textContent).not.toContain('Old — conversation');
     expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+});
+
+describe('ArchivePanel reopen-A during restore', () => {
+  it('reopening A while its restore is in flight leaves no row or Restore control after commit', async () => {
+    let resolveRestore!: (v: { restored: unknown; duplicate: boolean }) => void;
+    mockedSearch.mockResolvedValue({
+      search: { hits: [HIT, { ...HIT, cardId: 9, title: 'Other' }], nextCursor: null, total: 2 },
+    });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolveRestore = res;
+        }),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    expect(container.querySelectorAll('[data-testid="archive-results"] button').length).toBe(2);
+    const opens = [...container.querySelectorAll('button')].filter((b) => b.textContent === 'Open');
+    await act(async () => opens[0].click());
+    const restoring = act(async () => clickByText('Restore'));
+    await act(async () => opens[0].click()); // reopen A while restore in flight
+    await act(async () => {
+      resolveRestore({ restored: {}, duplicate: false });
+    });
+    await restoring;
+    await flush();
+    expect(container.querySelectorAll('[data-testid="archive-results"] button').length).toBe(1);
+    expect(container.querySelector('[aria-label="Archive detail"]')).toBeNull();
+    expect(container.textContent).not.toContain('Restore into area');
   });
 });
