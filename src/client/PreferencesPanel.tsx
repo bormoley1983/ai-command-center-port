@@ -76,7 +76,9 @@ export function PreferencesPanel({
   }, [projectId]);
 
   const saveReply = async (): Promise<void> => {
-    if (savingReply) {return;}
+    if (savingReply) {
+      return;
+    }
     setSavingReply(true);
     setError(null);
     try {
@@ -98,7 +100,9 @@ export function PreferencesPanel({
     }
   };
   const saveProfile = async (): Promise<void> => {
-    if (savingProfile) {return;}
+    if (savingProfile) {
+      return;
+    }
     setSavingProfile(true);
     try {
       const body: Record<string, unknown> = { displayName, colorChoice, reducedMotion };
