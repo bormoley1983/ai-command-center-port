@@ -63,6 +63,7 @@ export interface CardRecord {
   draftGoal: string | null;
   createdAt: string;
   updatedAt: string;
+  archived: boolean;
 }
 
 interface CardRow {
@@ -172,6 +173,7 @@ export function createCard(app: AppDatabase, input: CreateCardInput, deps: CardD
       draftGoal: null,
       createdAt: now,
       updatedAt: now,
+      archived: false,
     };
   });
 }
@@ -286,6 +288,7 @@ export function updateCard(
       draftGoal: row.draftGoal,
       createdAt: row.createdAt,
       updatedAt: now,
+      archived: false,
     };
   });
 }
@@ -308,6 +311,7 @@ export function listCards(app: AppDatabase, projectId?: number): CardRecord[] {
     ...row,
     inQueue: row.inQueue === 1,
     status: row.status as CardStatus,
+    archived: false,
   }));
 }
 
@@ -316,5 +320,10 @@ export function getCard(app: AppDatabase, cardId: number): CardRecord | undefine
   const row = app.statement<CardRow>(`${CARD_SELECT} WHERE id = ?`).get(cardId);
   return row === undefined
     ? undefined
-    : { ...row, inQueue: row.inQueue === 1, status: row.status as CardStatus };
+    : {
+        ...row,
+        inQueue: row.inQueue === 1,
+        status: row.status as CardStatus,
+        archived: hasArchiveTable(app) && isArchived(app, cardId),
+      };
 }

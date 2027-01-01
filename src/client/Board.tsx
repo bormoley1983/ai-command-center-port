@@ -65,6 +65,7 @@ import { fetchDraft, saveDraft } from './conversation-api.js';
 import { draftHasUnsavedText, registerBoardLifecycle } from './d6c-bridge.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { ArchivePanel } from './ArchivePanel.js';
+import { MissingCardLookup } from './MissingCardLookup.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
 import { AttentionPanel, type AttentionOrigin } from './AttentionPanel.js';
 import { ConversationPanel } from './ConversationPanel.js';
@@ -240,6 +241,9 @@ export function Board(): JSX.Element {
   // S10: set when the selected project returns 404 (removed/unauthorised);
   // the board reroutes to the next authorised project and clears stale state.
   const [missingProjectRecovery, setMissingProjectRecovery] = useState<string | null>(null);
+  // S12: card detail returned 404 (archived/removed) — offer archive lookup.
+  // Local drafts in draftsRef are intentionally preserved.
+  const [missingCardId, setMissingCardId] = useState<number | null>(null);
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
   const retryButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -872,11 +876,25 @@ export function Board(): JSX.Element {
         if (genRef.current !== gen) {
           return;
         }
+        if (detailPage.card.archived) {
+          // S12: archived under the open view — offer lookup, keep draft.
+          setCardDetail(null);
+          setLoadError(null);
+          setMissingCardId(cardId);
+          return;
+        }
         setCardDetail(detailPage);
         setLoadError(null);
+        setMissingCardId(null);
       } catch (error) {
         if (genRef.current === gen) {
-          setLoadError(toErrorInfo(error));
+          if (error instanceof BoardApiError && error.status === 404) {
+            setCardDetail(null);
+            setLoadError(null);
+            setMissingCardId(cardId);
+          } else {
+            setLoadError(toErrorInfo(error));
+          }
         }
       }
     })();
@@ -895,11 +913,30 @@ export function Board(): JSX.Element {
     const current = selectionRef.current;
     if (current.view.name === 'card') {
       const gen = ++genRef.current;
-      const detailPage = await getCard(current.view.cardId);
-      if (genRef.current !== gen) {
-        return;
+      try {
+        const detailPage = await getCard(current.view.cardId);
+        if (genRef.current !== gen) {
+          return;
+        }
+        if (detailPage.card.archived) {
+          setCardDetail(null);
+          setLoadError(null);
+          setMissingCardId(current.view.cardId);
+          return;
+        }
+        setCardDetail(detailPage);
+      } catch (error) {
+        // S12: card archived/removed under the open view (e.g. another
+        // tab) — offer the archive lookup instead of stranding on stale
+        // content; drafts are preserved.
+        if (genRef.current === gen && error instanceof BoardApiError && error.status === 404) {
+          setCardDetail(null);
+          setLoadError(null);
+          setMissingCardId(current.view.cardId);
+          return;
+        }
+        throw error;
       }
-      setCardDetail(detailPage);
       setRunsTick((tick) => tick + 1);
       return;
     }
@@ -1539,11 +1576,32 @@ export function Board(): JSX.Element {
               </>
             )}
 
-          {view.name === 'card' && loadError === null && cardDetail?.card.id !== view.cardId && (
-            <p data-testid="card-loading" aria-live="polite">
-              Loading card…
-            </p>
+          {view.name === 'card' && missingCardId !== null && selectedProjectId !== null && (
+            <MissingCardLookup
+              key={`${String(missingCardId)}:${String(selectedProjectId)}`}
+              cardId={missingCardId}
+              projectId={selectedProjectId}
+              onRestored={() => {
+                // Return to the same card/result page: re-enter the view;
+                // the load effect refetches server-authoritative detail
+                // and restores the preserved draft.
+                setMissingCardId(null);
+                setView({ name: 'card', cardId: missingCardId });
+              }}
+              onDismiss={() => {
+                setMissingCardId(null);
+                setView({ name: 'board' });
+              }}
+            />
           )}
+          {view.name === 'card' &&
+            missingCardId === null &&
+            loadError === null &&
+            cardDetail?.card.id !== view.cardId && (
+              <p data-testid="card-loading" aria-live="polite">
+                Loading card…
+              </p>
+            )}
 
           {view.name === 'card' &&
             cardDetail !== null &&
