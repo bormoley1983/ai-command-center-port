@@ -71,6 +71,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   // (round-1's guard) accepted obsolete responses after A -> B -> A (the
   // project is A again); the generation makes every selection unique.
   const generationRef = useRef(0);
+  const holdReadSeqRef = useRef(0);
   const [settingsState, setSettingsState] = useState<SettingsState>({ phase: 'loading' });
   const [preview, setPreview] = useState<RetentionPreviewRecord | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -106,9 +107,14 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   };
 
   const loadHeldSurfaces = (targetProject: number, generation: number): void => {
+    const seq = holdReadSeqRef.current + 1;
+    holdReadSeqRef.current = seq;
+    setHeldSurfaces(null); // clear the prior snapshot while refreshing
     previewRetentionSurfaces(targetProject)
       .then((page) => {
-        if (generationRef.current !== generation) {return;}
+        if (generationRef.current !== generation || holdReadSeqRef.current !== seq) {
+          return;
+        }
         setHeldSurfaces(
           page.preview !== undefined && Array.isArray(page.preview.held)
             ? page.preview.held
@@ -116,7 +122,9 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
         );
       })
       .catch(() => {
-        if (generationRef.current === generation) {setHeldSurfaces('unavailable');}
+        if (generationRef.current === generation && holdReadSeqRef.current === seq) {
+          setHeldSurfaces('unavailable');
+        }
       });
   };
 
@@ -125,7 +133,9 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   useEffect(() => {
     const onRefresh = (event: Event): void => {
       const detail = (event as CustomEvent<number>).detail;
-      if (detail === projectId) {loadHeldSurfaces(projectId, generationRef.current);}
+      if (detail === projectId) {
+        loadHeldSurfaces(projectId, generationRef.current);
+      }
     };
     window.addEventListener('retention-holds-refresh', onRefresh);
     return () => window.removeEventListener('retention-holds-refresh', onRefresh);

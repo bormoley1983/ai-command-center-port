@@ -537,7 +537,7 @@ describe('ArchivePanel S16 third remediation', () => {
   });
 
   it('a late restore success after changing selection does not close the newer selection', async () => {
-    let resolveRestore!: (v: unknown) => void;
+    let resolveRestore!: (v: { restored: unknown; duplicate: boolean }) => void;
     mockedSearch.mockResolvedValue({
       search: { hits: [HIT, { ...HIT, cardId: 9, title: 'Other' }], nextCursor: null, total: 2 },
     });
@@ -561,5 +561,57 @@ describe('ArchivePanel S16 third remediation', () => {
     await flush();
     expect(container.textContent).toContain('Restore into area');
     expect(container.textContent).not.toContain('Restored card 7');
+  });
+});
+
+describe('ArchivePanel superseded restore refresh', () => {
+  it('a late restore refresh does not replace newer search results or selection', async () => {
+    const searchResolvers: Array<(v: unknown) => void> = [];
+    let restoreResolve!: (v: { restored: unknown; duplicate: boolean }) => void;
+    mockedSearch.mockImplementation(
+      (q: string) =>
+        new Promise((res) => {
+          if (q === 'fresh-b') {
+            res({
+              search: {
+                hits: [{ ...HIT, cardId: 42, title: 'B hit' }],
+                nextCursor: null,
+                total: 1,
+              },
+            });
+          } else {
+            searchResolvers.push(res);
+          }
+        }),
+    );
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockImplementation(
+      () =>
+        new Promise((res) => {
+          restoreResolve = res;
+        }),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    const searching = act(async () => clickByText('Search archive'));
+    await act(async () => {
+      searchResolvers[0]({ search: { hits: [HIT], nextCursor: 'page-2', total: 2 } });
+    });
+    await searching;
+    await act(async () => clickByText('Open'));
+    const restoring = act(async () => clickByText('Restore'));
+    await act(async () => {
+      restoreResolve({ restored: {}, duplicate: false });
+    });
+    // Fresh search B starts before the restore refresh resolves.
+    setInput('[data-testid="archive-search-input"]', 'fresh-b');
+    await act(async () => clickByText('Search archive'));
+    await flush();
+    await act(async () => {
+      searchResolvers[1]({ search: { hits: [], nextCursor: null, total: 0 } });
+    });
+    await restoring;
+    await flush();
+    expect(container.textContent).toContain('B hit');
+    expect(container.textContent).not.toContain('Restored, but refreshing');
   });
 });

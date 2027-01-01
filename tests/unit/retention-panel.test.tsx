@@ -765,3 +765,37 @@ describe('RetentionPanel active holds (S16 destination)', () => {
     ).toContain('No active retention holds');
   });
 });
+
+describe('RetentionPanel out-of-order hold reads', () => {
+  it('a refreshed hold survives an older empty preview resolving last', async () => {
+    const resolvers: Array<(v: unknown) => void> = [];
+    mockedSurfaces.mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolvers.push(res);
+        }),
+    );
+    await act(async () => root.render(createElement(RetentionPanel, { projectId: PROJECT_ID })));
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('retention-holds-refresh', { detail: PROJECT_ID }));
+    });
+    await act(async () => {
+      resolvers[1]({
+        preview: {
+          projectId: PROJECT_ID,
+          held: ['conversation_entries'],
+          affected: {},
+          excluded: [],
+        },
+      });
+    });
+    await flush();
+    await act(async () => {
+      resolvers[0]({ preview: { projectId: PROJECT_ID, held: [], affected: {}, excluded: [] } });
+    });
+    await flush();
+    expect(
+      container.querySelector('[data-testid="retention-held-surfaces"]')?.textContent,
+    ).toContain('conversation_entries');
+  });
+});

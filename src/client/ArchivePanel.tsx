@@ -35,6 +35,7 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
   const selectedRef = useRef<ArchiveSearchHitRecord | null>(null);
   const currentCursorRef = useRef<string | undefined>(undefined);
   const attemptGenRef = useRef(0);
+  const searchSeqRef = useRef(0);
   const resultsRef = useRef<HTMLDivElement | null>(null);
   const [selected, setSelected] = useState<ArchiveSearchHitRecord | null>(null);
   const [attempts, setAttempts] = useState<AttemptRecord[]>([]);
@@ -54,10 +55,15 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
     submitted = query,
     cursor?: string,
     history: 'reset' | 'push' | 'pop' | 'preserve' = 'reset',
-  ): Promise<boolean> {
+  ): Promise<'ok' | 'failed' | 'superseded'> {
     setError(null);
+    const seq = searchSeqRef.current + 1;
+    searchSeqRef.current = seq;
     try {
       const res = await searchArchive(submitted, projectId, cursor);
+      if (searchSeqRef.current !== seq) {
+        return 'superseded';
+      }
       setSubmittedQuery(submitted);
       // Commit page history only on success, by explicit mode: fresh
       // resets, Next pushes the previous cursor, Previous pops the
@@ -79,10 +85,13 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
       setHeldSurfaces([]);
       setHits(res.search.hits);
       setNextCursor(res.search.nextCursor);
-      return true;
+      return 'ok';
     } catch (e) {
+      if (searchSeqRef.current !== seq) {
+        return 'superseded';
+      }
       setError(e instanceof Error ? e.message : 'Archive search failed');
-      return false;
+      return 'failed';
     }
   }
   async function nextPage(): Promise<void> {
@@ -134,7 +143,11 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
       selectedRef.current = null;
       setHold(false);
       setHeldSurfaces([]);
-      if (!(await runSearch(restoreQuery, restoreCursor, 'preserve'))) {
+      const refresh = await runSearch(restoreQuery, restoreCursor, 'preserve');
+      if (refresh === 'superseded') {
+        return; // newer navigation owns results, selection, history, focus
+      }
+      if (refresh === 'failed') {
         // Restore committed server-side: never leave the restored hit
         // actionable even if the result-page refresh fails.
         setHits((h) => h.filter((x) => x.cardId !== restoredId));
