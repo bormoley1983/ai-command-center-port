@@ -59,6 +59,12 @@ export async function signIn(page: Page): Promise<void> {
     }
   }
   await expect(page.getByTestId('signed-in-as')).toContainText(account.username);
+  // D6c restores the shared account's last safe screen on sign-in; a
+  // previous test may have left it on Metrics/Preferences, hiding the
+  // Board. Land deterministically on the Board (specs that want
+  // another view click its nav button explicitly).
+  await page.getByTestId('view-board').click();
+  await expect(page.getByTestId('board-view')).toBeVisible({ timeout: 15_000 });
 }
 
 /**
