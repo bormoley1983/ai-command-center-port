@@ -48,6 +48,7 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
   // Stop and exit is only available after a fresh, successful preview
   // of affected work (tasks, releases, external operations).
   const [previewOk, setPreviewOk] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   // Monotonic generation: a slow response from a superseded preview
   // must never win over the current dialog's fetch.
   const previewGenRef = useRef(0);
@@ -143,9 +144,11 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
   };
 
   const handleSignOut = async (): Promise<void> => {
+    setSigningOut(true);
     try {
       const saved = await props.onPersistDraftBeforeNavigation?.();
       if (saved === false) {
+        setSigningOut(false);
         setMessage('Unsaved input could not be saved. Sign-out aborted so the draft is not lost.');
         return;
       }
@@ -153,9 +156,11 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
       if (result.ok) {
         props.onSignedOut();
       } else {
+        setSigningOut(false);
         setMessage(result.message ?? 'Sign-out failed');
       }
     } catch {
+      setSigningOut(false);
       setMessage('Sign-out failed. Please try again.');
     }
   };
@@ -265,9 +270,17 @@ export function SessionActionsPanel(props: SessionActionsProps): JSX.Element {
         <button type="button" onClick={() => void handleStopTask()} data-testid="stop-task">
           Stop task
         </button>
-        <button type="button" onClick={() => void handleSignOut()} data-testid="sign-out">
+        <button
+          type="button"
+          disabled={signingOut}
+          onClick={() => void handleSignOut()}
+          data-testid="sign-out"
+        >
           Sign out
         </button>
+        <span className="visually-hidden" role="status">
+          {signingOut ? 'Signing out…' : ''}
+        </span>
         <button type="button" onClick={() => void handleCloseTab()} data-testid="close-tab">
           Close tab
         </button>

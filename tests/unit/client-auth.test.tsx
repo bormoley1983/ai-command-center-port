@@ -487,7 +487,7 @@ describe('logout flow', () => {
     stubAuthThenAnon({ [DELETE_SESSION]: () => new Promise<Response>(() => {}) });
     renderApp();
     await flush();
-    clickTestId('logout-button');
+    clickTestId('sign-out');
     expect(container.querySelector('header [role="status"]')?.textContent).toContain('Signing out');
   });
 
