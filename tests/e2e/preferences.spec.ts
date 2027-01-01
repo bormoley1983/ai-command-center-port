@@ -27,7 +27,7 @@ test.describe('S17 preferences browser proof', () => {
     await openPreferences(page);
     await expect(page.getByTestId('display-name')).toHaveValue(displayName);
     await expect(page.getByText(`${replyName}: hello ${suffix}`)).toBeVisible();
-    await page.getByTestId('logout-button').click();
+    await page.getByTestId('sign-out').click();
     await expect(page.getByTestId('login-form')).toBeVisible();
     await signIn(page);
     await openPreferences(page);

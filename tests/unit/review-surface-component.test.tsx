@@ -323,7 +323,7 @@ describe('ReviewSurface', () => {
     ).toBe(true);
   });
 
-  it('stale pin shows reason, read link and focuses heading', async () => {
+  it('stale pin shows reason, read link and focuses warning', async () => {
     mocked.mockRejectedValue(
       Object.assign(new Error('stale'), {
         detail: { reason: 'Run was modified since it was read', readLink: '/api/v1/runs/1/review' },
@@ -334,7 +334,82 @@ describe('ReviewSurface', () => {
       'modified since',
     );
     expect(container.querySelector('[data-testid="review-refresh-current"]')).not.toBeNull();
-    expect(document.activeElement).toBe(container.querySelector('[data-testid="review-heading"]'));
+    expect(document.activeElement).toBe(container.querySelector('[data-testid="review-stale"]'));
+  });
+
+  it('selecting a superseded revision shows and focuses a warning', async () => {
+    mocked.mockResolvedValue(surface);
+    await render();
+    const select = container.querySelector(
+      '[data-testid="review-proposal-picker"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      select.value = 'p0';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="review-superseded-warning"]')).not.toBeNull();
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-testid="review-superseded-warning"]'),
+    );
+  });
+
+  it('does not steal focus back to superseded warning on rerender of same selection', async () => {
+    mocked.mockResolvedValue(surface);
+    await render();
+    const picker = container.querySelector(
+      '[data-testid="review-proposal-picker"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      picker.value = 'p0';
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-testid="review-superseded-warning"]'),
+    );
+    await act(async () => {
+      picker.focus();
+      root!.render(
+        createElement(ReviewSurface, {
+          runId: 1,
+          pinnedVersion: 7,
+          onRefreshPin: vi.fn().mockResolvedValue(undefined),
+          busy: false,
+          onAcceptAnalysis: vi.fn().mockResolvedValue(undefined),
+          onRejectProposal: vi.fn().mockResolvedValue(undefined),
+          onRerunReview: vi.fn().mockResolvedValue(undefined),
+        }),
+      );
+    });
+    expect(document.activeElement).toBe(picker);
+  });
+
+  it('duplicate accept activation while decision in flight calls handler once', async () => {
+    let release!: () => void;
+    const onAccept = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    mocked.mockResolvedValue(surface);
+    await render({ onAcceptAnalysis: onAccept });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="review-accept-confirm"]') as HTMLInputElement
+      ).click();
+    });
+    const btn = container.querySelector(
+      '[data-testid="review-accept-analysis"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      btn.click();
+      btn.click();
+    });
+    expect(onAccept).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
   });
 });
 

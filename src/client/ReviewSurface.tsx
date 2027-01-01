@@ -57,6 +57,9 @@ export function ReviewSurface({
   onRerunReview,
 }: ReviewSurfaceProps): JSX.Element {
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const staleRef = useRef<HTMLParagraphElement>(null);
+  const supersededRef = useRef<HTMLParagraphElement>(null);
+  const decisionInFlightRef = useRef(false);
   const [surface, setSurface] = useState<ReviewSurfaceData | null>(null);
   const [stale, setStale] = useState<{ reason: string; readLink: string } | null>(null);
   const [confirmedKey, setConfirmedKey] = useState<string | null>(null);
@@ -87,7 +90,6 @@ export function ReviewSurface({
             reason: body.reason,
             readLink: body.readLink ?? `/api/v1/runs/${String(runId)}/review`,
           });
-          headingRef.current?.focus();
         } else {
           setLoadFailed(true);
         }
@@ -99,6 +101,23 @@ export function ReviewSurface({
     }
   }, [runId, pinnedVersion]);
 
+  useEffect(() => {
+    if (stale !== null) {
+      staleRef.current?.focus();
+    }
+  }, [stale]);
+  const prevSelectedIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const enteredSuperseded =
+      !viewingCurrent &&
+      selected !== null &&
+      surface !== null &&
+      prevSelectedIdRef.current !== selected.id;
+    prevSelectedIdRef.current = selected?.id ?? null;
+    if (enteredSuperseded) {
+      supersededRef.current?.focus();
+    }
+  });
   useEffect(() => {
     void load();
     void getApplicationSupport()
@@ -145,10 +164,18 @@ export function ReviewSurface({
   pinRef.current = pinnedVersion;
   const mutateThenReload = useCallback(
     async (fn: () => Promise<void>): Promise<void> => {
-      const pinAtStart = pinRef.current;
-      await fn();
-      if (pinRef.current === pinAtStart) {
-        await load();
+      if (decisionInFlightRef.current) {
+        return;
+      }
+      decisionInFlightRef.current = true;
+      try {
+        const pinAtStart = pinRef.current;
+        await fn();
+        if (pinRef.current === pinAtStart) {
+          await load();
+        }
+      } finally {
+        decisionInFlightRef.current = false;
       }
     },
     [load],
@@ -168,7 +195,7 @@ export function ReviewSurface({
         </p>
       )}
       {stale !== null && (
-        <p role="alert" data-testid="review-stale">
+        <p ref={staleRef} tabIndex={-1} role="alert" data-testid="review-stale">
           {stale.reason}{' '}
           <button
             type="button"
@@ -228,6 +255,16 @@ export function ReviewSurface({
                   ))}
                 </select>
               </label>
+              {!viewingCurrent && (
+                <p
+                  ref={supersededRef}
+                  tabIndex={-1}
+                  role="alert"
+                  data-testid="review-superseded-warning"
+                >
+                  This is a superseded revision. Decisions apply only to the current revision.
+                </p>
+              )}
               <p data-testid="review-digest">Digest: {selected.proposalDigest}</p>
               {selected.analysisResult !== undefined && selected.analysisResult !== null && (
                 <p data-testid="review-analysis">{selected.analysisResult}</p>
