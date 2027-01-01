@@ -33,12 +33,18 @@ interface Props {
   projectId: number;
   cardId: number;
   purpose?: string;
+  /** Board-held pending draft newer than the durable one; wins on mount
+   *  so an unmount inside the autosave window does not lose typed text. */
+  initialDraft?: string;
+  onDraftChange?: (text: string, revision: number) => void;
 }
 
 export function ConversationPanel({
   projectId,
   cardId,
   purpose = 'follow-up',
+  initialDraft,
+  onDraftChange,
 }: Props): JSX.Element {
   const [entries, setEntries] = useState<ConversationEntry[]>([]);
   const [text, setText] = useState('');
@@ -124,8 +130,11 @@ export function ConversationPanel({
           return;
         }
         const restored: DraftRecord | null = draft;
-        setText(restored?.body ?? '');
-        textRef.current = restored?.body ?? '';
+        // A Board-held pending draft is newer than the durable one and
+        // survives an unmount inside the autosave window.
+        const body = initialDraft ?? restored?.body ?? '';
+        setText(body);
+        textRef.current = body;
         setRevision(restored?.revision ?? 0);
         revisionRef.current = restored?.revision ?? 0;
         setDraftReady(true);
@@ -150,7 +159,7 @@ export function ConversationPanel({
     return (): void => {
       cancelled = true;
     };
-  }, [projectId, cardId, purpose, loadHistory, loadQueued, loadAttachments]);
+  }, [projectId, cardId, purpose, initialDraft, loadHistory, loadQueued, loadAttachments]);
 
   useEffect(() => {
     if (status !== 'unsaved') {
@@ -308,6 +317,7 @@ export function ConversationPanel({
         value={text}
         onChange={(ev) => {
           textRef.current = ev.target.value;
+          onDraftChange?.(ev.target.value, revisionRef.current);
           setText(ev.target.value);
           setStatus('unsaved');
           setUndoValid(false);

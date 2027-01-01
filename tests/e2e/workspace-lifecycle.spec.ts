@@ -119,11 +119,16 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(lookup.getByRole('button', { name: 'Search archive' })).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(lookup).toContainText(title);
-    await lookup.getByRole('button', { name: 'Restore' }).focus();
+    // Real Tab traversal: Search -> Dismiss -> Restore (no direct focus()).
+    await page.keyboard.press('Tab');
+    await expect(lookup.getByRole('button', { name: 'Dismiss' })).toBeFocused();
+    await page.keyboard.press('Tab');
     await expect(lookup.getByRole('button', { name: 'Restore' })).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId('card-detail-title')).toHaveText(title);
+    // Focus lands on a meaningful same-card target after reload.
+    await expect(page.getByTestId('back-to-board')).toBeFocused();
     // Restore is revision-bound server-side (hit revision + archive
     // revision); success proves the current revision was used.
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);

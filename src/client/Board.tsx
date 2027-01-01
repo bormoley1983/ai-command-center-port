@@ -212,6 +212,10 @@ export function Board(): JSX.Element {
   // Project each dirty draft belongs to, so persistence never saves a
   // card's draft under whichever project happens to be selected.
   const draftProjectsRef = useRef(new Map<number, number>());
+  // S12: pending ConversationPanel drafts held in Board so an archived
+  // refresh unmounting the panel inside the 500ms autosave window
+  // cannot lose typed text; restored via initialDraft on remount.
+  const pendingConversationDraftsRef = useRef(new Map<number, string>());
   const draftRevisionsRef = useRef(new Map<number, number>());
   const dirtyDraftsRef = useRef(new Set<number>());
 
@@ -1602,6 +1606,7 @@ export function Board(): JSX.Element {
                   // the load effect refetches server-authoritative detail
                   // and restores the preserved draft.
                   setMissingCardId(null);
+                  pendingFocusRef.current = 'back-to-board';
                   setView({ name: 'card', cardId: restoredCardId });
                 }}
                 onDismiss={() => {
@@ -1651,6 +1656,10 @@ export function Board(): JSX.Element {
                 <ConversationPanel
                   projectId={cardDetail.card.projectId}
                   cardId={cardDetail.card.id}
+                  initialDraft={pendingConversationDraftsRef.current.get(cardDetail.card.id)}
+                  onDraftChange={(text) => {
+                    pendingConversationDraftsRef.current.set(cardDetail.card.id, text);
+                  }}
                 />
 
                 <div className="lifecycle-actions">

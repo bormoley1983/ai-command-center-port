@@ -1428,4 +1428,39 @@ describe('ConversationPanel typing while enqueue pending', () => {
     await flush();
     expect(attachmentsApi.uploadAttachmentFile).not.toHaveBeenCalled();
   });
+  it('S12: pending draft survives unmount inside autosave window via Board-held initialDraft', async () => {
+    const onDraftChange = vi.fn();
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(ConversationPanel, { projectId: 1, cardId: 2, onDraftChange }));
+    });
+    await flush();
+    const textarea = container.querySelector('textarea')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!;
+      setter.call(textarea, 'typed-in-window');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    // Unmount before the 500ms autosave fires (archived refresh), then
+    // remount after restore with the Board-held pending draft.
+    const pending = onDraftChange.mock.calls.at(-1)?.[0] as string | undefined;
+    expect(pending).toBe('typed-in-window');
+    act(() => root!.unmount());
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        createElement(ConversationPanel, {
+          projectId: 1,
+          cardId: 2,
+          initialDraft: pending,
+          onDraftChange,
+        }),
+      );
+    });
+    await flush();
+    expect(container.querySelector('textarea')!.value).toBe('typed-in-window');
+  });
 });

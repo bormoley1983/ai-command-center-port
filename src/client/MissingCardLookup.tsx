@@ -31,7 +31,7 @@ export function MissingCardLookup({
   const [restoring, setRestoring] = useState(false);
   const genRef = useRef(0);
   const mountedRef = useRef(true);
-  useEffect((): void => {
+  useEffect((): void | (() => void) => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
