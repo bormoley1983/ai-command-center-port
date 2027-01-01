@@ -183,6 +183,7 @@ test.describe('S16 archive preview to restore', () => {
     await expect(link).toHaveAttribute('href', '#retention-panel');
     await link.click();
     await expect(page.getByTestId('retention-panel')).toBeVisible();
+    await page.getByTestId('retention-panel').scrollIntoViewIfNeeded();
     await expect(page.getByTestId('retention-held-surfaces')).toContainText(
       'conversation_entries',
       { timeout: 15_000 },

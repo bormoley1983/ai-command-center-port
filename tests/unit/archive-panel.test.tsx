@@ -47,6 +47,7 @@ beforeEach(() => {
   mockedSettings.mockResolvedValue({
     settings: { projectId: 1, autoArchiveEnabled: false, autoAfterDays: 30, revision: 1 },
   });
+  mockedSurfaces.mockResolvedValue({ preview: { held: [] } } as never);
 });
 afterEach(() => {
   act(() => root.unmount());

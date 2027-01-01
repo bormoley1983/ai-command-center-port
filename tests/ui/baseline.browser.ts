@@ -267,6 +267,9 @@ for (const width of [1440, 768, 390, 320]) {
         '/api/v1/projects/1/retention': {
           retention: { projectId: 1, retentionMode: 'retain', revision: 1 },
         },
+        '/api/v1/projects/1/retention/surfaces/preview': {
+          preview: { projectId: 1, held: [], affected: {}, excluded: [] },
+        },
         '/api/v1/retention/cleanup-intents': { intents: [] },
         '/api/v1/metrics/projection': showMetricsRecords ? populatedMetrics : metrics,
         '/api/v1/metrics/flow-issues': {
