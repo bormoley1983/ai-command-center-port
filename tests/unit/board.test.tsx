@@ -3459,3 +3459,200 @@ describe('D6c shortcut events', () => {
     expect(draftPuts.some((u) => u.includes('/cards/20/drafts/d6c-board'))).toBe(true);
   });
 });
+
+describe('S10 workspace recovery', () => {
+  const detailB: ProjectDetail = {
+    project: projectB,
+    exclusions: detailA.exclusions,
+    capabilities: detailA.capabilities,
+  };
+  it('empty project offers Create task that focuses the new-card form', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: { 1: [card({ id: 11, title: 'Existing' })], 2: [] },
+      detailByProject: { 1: detailA, 2: detailB },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    setSelect('project-select', '2');
+    await settle();
+    expect(text('no-cards')).toContain('No cards yet');
+    const createTask = byTestId('empty-create-task') as HTMLButtonElement | null;
+    expect(createTask, 'empty project should offer a Create task action').not.toBeNull();
+    expect(createTask?.textContent).toContain('Create task');
+    click('empty-create-task');
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('new-title');
+  });
+
+  it('missing project routes to next authorised project and clears stale content', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 11, title: 'Existing' })],
+        2: [card({ id: 21, title: 'Stale', projectId: 2 })],
+      },
+      detailByProject: { 1: detailA, 2: detailB },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    setSelect('project-select', '1');
+    await settle();
+    expect(text('project-root')).toBe('D:/DEV/alpha');
+    setInput('new-title', 'draft for missing project');
+    setInput('new-details', 'do not leak');
+    // Project B disappears server-side (unregistered / unauthorised) while selected.
+    state = { ...state, projects: [projectA], detailByProject: { 1: detailA } };
+    setSelect('project-select', '2');
+    await settle(8);
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('1');
+    expect(text('project-root')).toBe('D:/DEV/alpha');
+    expect(text('missing-project-recovery')).toContain('no longer available');
+    expect(byTestId('error-strip')).toBeNull();
+    expect(byTestId('card-21')).toBeNull();
+    expect(text('card-11')).toContain('Existing');
+    expect((byTestId('new-title') as HTMLInputElement).value).toBe('');
+    expect((byTestId('new-details') as HTMLTextAreaElement).value).toBe('');
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('project-select');
+  });
+
+  it('event-driven 404 for a displayed project recovers without a selection change', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 11, title: 'Unique A card' })],
+        2: [card({ id: 21, title: 'Unique B card', projectId: 2 })],
+      },
+      detailByProject: { 1: detailA, 2: detailB },
+      cardById: {},
+      eventPages: [
+        {
+          events: [
+            {
+              seq: 1,
+              eventId: 'evt-s10',
+              type: 'card.updated',
+              version: 1,
+              occurredAt: '2026-06-01T12:00:00.000Z',
+              actor: 'tester',
+              payload: { cardId: 11 },
+            },
+          ],
+          nextCursor: 1,
+        },
+      ],
+    };
+    renderBoard();
+    await settle();
+    setSelect('project-select', '2');
+    await settle();
+    expect(text('card-21')).toContain('Unique B card');
+    // B disappears; an event-driven refresh (no selection change) must recover.
+    state = { ...state, projects: [projectA], detailByProject: { 1: detailA } };
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle(10);
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('1');
+    expect(text('project-root')).toBe('D:/DEV/alpha');
+    expect(text('missing-project-recovery')).toContain('no longer available');
+    expect(byTestId('card-21')).toBeNull();
+    expect(text('card-11')).toContain('Unique A card');
+  });
+
+  it('404 followed by list 503 keeps stale cleared, retry loads A without remounting', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: { 1: [card({ id: 11, title: 'Unique A card' })], 2: [] },
+      detailByProject: { 1: detailA, 2: detailB },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    setSelect('project-select', '2');
+    await settle();
+    setInput('new-title', 'draft for missing project');
+    state = { ...state, detailByProject: { 1: detailA }, failures: { '/api/v1/projects': 503 } };
+    setSelect('project-select', '1');
+    await settle();
+    setSelect('project-select', '2');
+    await settle(10);
+    expect(text('error-strip')).toContain('simulated server failure');
+    expect(text('missing-project-recovery')).toContain('could not be refreshed');
+    expect(byTestId('card-11')).toBeNull();
+    expect(byTestId('recovery-retry')).not.toBeNull();
+    // List recovers; Retry (no remount, no registration) loads A.
+    state = { ...state, projects: [projectA], failures: {} };
+    click('recovery-retry');
+    await settle(10);
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('1');
+    expect(text('project-root')).toBe('D:/DEV/alpha');
+    expect(text('card-11')).toContain('Unique A card');
+    expect(byTestId('error-strip')).toBeNull();
+    expect(text('missing-project-recovery')).toContain('Showing the next available project');
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('project-select');
+  });
+
+  it('project.registered list dropping B clears draft and reroutes to A', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 11, title: 'Unique A card' })],
+        2: [card({ id: 21, title: 'Unique B card', projectId: 2 })],
+      },
+      detailByProject: { 1: detailA, 2: detailB },
+      cardById: {},
+      eventPages: [
+        {
+          events: [
+            {
+              seq: 1,
+              eventId: 'evt-reg',
+              type: 'project.registered',
+              version: 1,
+              occurredAt: '2026-06-01T12:00:00.000Z',
+              actor: 'tester',
+              payload: {},
+            },
+          ],
+          nextCursor: 1,
+        },
+      ],
+    };
+    renderBoard();
+    await settle();
+    setSelect('project-select', '2');
+    await settle();
+    expect(text('card-21')).toContain('Unique B card');
+    setInput('new-title', 'B draft');
+    setInput('new-details', 'B details');
+    // Authoritative list now omits B; an event reload drops it.
+    state = { ...state, projects: [projectA], detailByProject: { 1: detailA } };
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle(10);
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('1');
+    expect(text('card-11')).toContain('Unique A card');
+    expect(byTestId('card-21')).toBeNull();
+    expect((byTestId('new-title') as HTMLInputElement).value).toBe('');
+    expect((byTestId('new-details') as HTMLTextAreaElement).value).toBe('');
+    expect(text('missing-project-recovery')).toContain('no longer available');
+  });
+
+  it('404 with no remaining projects shows empty-state feedback and focuses registration', async () => {
+    state = { projects: [projectB], cardsByProject: { 2: [] }, detailByProject: {}, cardById: {} };
+    renderBoard();
+    await settle(8);
+    expect(text('missing-project-recovery')).toContain('No projects remain');
+    expect(byTestId('registration-panel')).not.toBeNull();
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('reg-path');
+  });
+});
