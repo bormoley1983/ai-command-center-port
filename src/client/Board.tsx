@@ -720,6 +720,62 @@ export function Board(): JSX.Element {
   // K3: request generation — stale responses are discarded.
   const genRef = useRef(0);
 
+  // F2 review (P2): view-refresh callbacks must act on the CURRENT
+  // selection — an in-flight mutation or a delayed event batch outlives
+  // project switches. This mirror is updated during render so it is
+  // fresh before any promise callback runs.
+  const selectionRef = useRef({ view, selectedProjectId });
+  selectionRef.current = { view, selectedProjectId };
+
+  /** S10: selected project returned 404 (removed/unauthorised). Clear
+   *  all stale content (including unsaved new-card input, which must
+   *  not leak into the replacement project), then route from a fresh
+   *  server-authoritative list only. A list failure never falls back
+   *  to the cached list: stale content stays cleared, a retryable
+   *  error is shown, and focus moves to registration. */
+  const recoverMissingProject = useCallback(async (projectId: number): Promise<void> => {
+    if (selectionRef.current.selectedProjectId !== projectId) {
+      return;
+    }
+    setDetail(null);
+    setCards(null);
+    setCardDetail(null);
+    setView({ name: 'board' });
+    setLoadError(null);
+    setNewTitle('');
+    setNewDetails('');
+    setMissingProjectRecovery(
+      'The selected project is no longer available. Showing the next available project.',
+    );
+    let remaining: ProjectRecord[];
+    try {
+      remaining = (await listProjects()).projects.filter((p) => p.id !== projectId);
+    } catch (error) {
+      if (selectionRef.current.selectedProjectId !== projectId) {
+        return;
+      }
+      setProjects([]);
+      setSelectedProjectId(null);
+      pendingFocusRef.current = 'reg-path';
+      setLoadError(toErrorInfo(error));
+      return;
+    }
+    if (selectionRef.current.selectedProjectId !== projectId) {
+      return;
+    }
+    setProjects(remaining);
+    if (remaining.length > 0) {
+      pendingFocusRef.current = 'project-select';
+      setSelectedProjectId(remaining[0]!.id);
+    } else {
+      setMissingProjectRecovery(
+        'The selected project is no longer available. No projects remain — register a project to continue.',
+      );
+      pendingFocusRef.current = 'reg-path';
+      setSelectedProjectId(null);
+    }
+  }, []);
+
   const loadProjects = useCallback(async (): Promise<void> => {
     const gen = ++genRef.current;
     try {
@@ -768,41 +824,18 @@ export function Board(): JSX.Element {
         // Keep the S10 recovery notice until the user picks a project;
         // clearing it here would erase it in the same reroute render.
       } catch (error) {
-        if (genRef.current !== gen) {
-          return;
-        }
         if (error instanceof BoardApiError && error.status === 404) {
-          // S10: selected project is gone/unauthorised. Clear every trace
-          // of stale content, then route to the next authorised project
-          // from the server-authoritative list (never a cached entry).
-          setDetail(null);
-          setCards(null);
-          setCardDetail(null);
-          setView({ name: 'board' });
-          setLoadError(null);
-          let remaining: ProjectRecord[] = [];
-          try {
-            remaining = (await listProjects()).projects.filter((p) => p.id !== projectId);
-          } catch {
-            remaining = (projects ?? []).filter((p) => p.id !== projectId);
-          }
-          // The event poller may have bumped genRef while the list
-          // refetched; reroute only if B is still the live selection.
-          if (selectionRef.current.selectedProjectId !== projectId) {
-            return;
-          }
-          setProjects(remaining);
-          setMissingProjectRecovery(
-            'The selected project is no longer available. Showing the next available project.',
-          );
-          pendingFocusRef.current = 'project-select';
-          setSelectedProjectId(remaining.length > 0 ? remaining[0]!.id : null);
+          // S10 recovery; shared with event-driven refreshes. If a
+          // newer selection superseded this load, the helper no-ops.
+          await recoverMissingProject(projectId);
           return;
         }
-        setLoadError(toErrorInfo(error));
+        if (genRef.current === gen) {
+          setLoadError(toErrorInfo(error));
+        }
       }
     })();
-  }, [selectedProjectId, projects]);
+  }, [selectedProjectId, recoverMissingProject]);
 
   // Load the card screen (card + attempt history).
   useEffect(() => {
@@ -826,17 +859,6 @@ export function Board(): JSX.Element {
       }
     })();
   }, [view]);
-
-  // F2 review (P2): view-refresh callbacks must act on the CURRENT
-  // selection — an in-flight mutation or a delayed event batch outlives
-  // project switches, and refreshing the selection captured at start
-  // time overwrote the newly selected project's view (the render gates
-  // then hid it, stranding the board on "Loading project…"). This
-  // mirror is updated during render so it is fresh before any promise
-  // callback runs; being state-derived, a discarded concurrent render
-  // can only ever hold the same state value.
-  const selectionRef = useRef({ view, selectedProjectId });
-  selectionRef.current = { view, selectedProjectId };
 
   /**
    * Server-authoritative refetch of the current screen (A7). STRICT
@@ -862,18 +884,29 @@ export function Board(): JSX.Element {
     if (current.selectedProjectId !== null) {
       const gen = ++genRef.current;
       const projectId = current.selectedProjectId;
-      const [projectDetail, cardPage] = await Promise.all([
-        getProject(projectId),
-        listCards(projectId),
-      ]);
-      if (genRef.current !== gen) {
-        return;
+      try {
+        const [projectDetail, cardPage] = await Promise.all([
+          getProject(projectId),
+          listCards(projectId),
+        ]);
+        if (genRef.current !== gen) {
+          return;
+        }
+        setDetail(projectDetail);
+        setCards(cardPage.cards);
+        setRunsTick((tick) => tick + 1);
+      } catch (error) {
+        if (error instanceof BoardApiError && error.status === 404) {
+          // S10: an already-displayed project disappeared. Recover
+          // instead of propagating, so polling does not hold stale
+          // root/cards under "Live" forever.
+          await recoverMissingProject(projectId);
+          return;
+        }
+        throw error;
       }
-      setDetail(projectDetail);
-      setCards(cardPage.cards);
-      setRunsTick((tick) => tick + 1);
     }
-  }, []);
+  }, [recoverMissingProject]);
 
   /** Lenient variant for the mutation path: keeps the last rendered
    *  state on failure (the mutation result itself is already applied). */

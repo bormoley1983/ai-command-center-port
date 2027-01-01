@@ -191,6 +191,21 @@ describe('P07 projections', () => {
     });
     expect(search.statusCode).toBe(200);
     expect((search.json() as any).items.length).toBe(2);
+    // S10 parity: search and the attention projection agree on the
+    // same scope — identical item identities for the matching query.
+    const attAll = await s.inject({
+      method: 'GET',
+      url: '/api/v1/attention?reason=answer',
+      headers: headers(jar),
+    });
+    const key = (i: any): string => `${String(i.cardId)}:${String(i.actionRef)}`;
+    const searched = ((search.json() as any).items as any[]).map(key).sort();
+    const inAttention = ((attAll.json() as any).items as any[])
+      .filter((i: any) => String(i.summary ?? '').includes('Which label'))
+      .map(key)
+      .sort();
+    expect(searched).toEqual(inAttention);
+    expect(searched).toHaveLength(2);
     const unauth = await s.inject({ method: 'GET', url: '/api/v1/attention' });
     expect(unauth.statusCode).toBe(401);
     expect(

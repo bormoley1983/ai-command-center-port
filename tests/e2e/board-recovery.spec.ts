@@ -87,6 +87,16 @@ test('missing project routes to next authorised project, stale content cleared',
     .locator('option:checked')
     .getAttribute('value');
   expect(bId).toBeTruthy();
+  const aId = await page
+    .getByTestId('project-select')
+    .locator(`option:has-text("${aliasA}")`)
+    .getAttribute('value');
+  const titleB = `S10 stale ${randomUUID().slice(0, 8)}`;
+  await page.getByTestId('new-title').fill(titleB);
+  await page.getByTestId('create-card-button').click();
+  await expect(
+    page.getByTestId('default-area').getByRole('button', { name: new RegExp(titleB) }),
+  ).toBeVisible({ timeout: 15_000 });
   // B disappears server-side: detail 404s and the list no longer includes it.
   let gone = false;
   await page.route(`**/api/v1/projects/${bId}`, async (route) => {
@@ -113,16 +123,20 @@ test('missing project routes to next authorised project, stale content cleared',
       return route.continue();
     }
     const response = await route.fetch();
-    const body = (await response.json()) as { projects: Array<{ id: string }> };
+    const body = (await response.json()) as { projects: Array<{ id: number | string }> };
+    const remaining = body.projects.filter((p) => String(p.id) !== String(bId));
+    remaining.sort((x, y) =>
+      String(x.id) === String(aId) ? -1 : String(y.id) === String(aId) ? 1 : 0,
+    );
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ projects: body.projects.filter((p) => p.id !== bId) }),
+      body: JSON.stringify({ projects: remaining }),
     });
   });
   gone = true;
   const probe = await page.evaluate(
-    async (id: string) => (await fetch(`/api/v1/projects/${id}`)).status,
+    async (id: string | null) => (await fetch(`/api/v1/projects/${String(id)}`)).status,
     bId,
   );
   expect(probe, 'detail route should 404 for the missing project').toBe(404);
@@ -135,14 +149,13 @@ test('missing project routes to next authorised project, stale content cleared',
   await expect(page.getByTestId('missing-project-recovery')).toContainText('no longer available', {
     timeout: 15_000,
   });
-  await expect(page.getByTestId('project-select')).toHaveValue(
-    String(
-      await page.getByTestId('project-select').locator('option:checked').getAttribute('value'),
-    ),
-  );
   await expect(page.getByTestId('project-select').locator('option:checked')).toHaveText(aliasA, {
     timeout: 15_000,
   });
+  await expect(
+    page.getByTestId('default-area').getByRole('button', { name: new RegExp(titleB) }),
+  ).toHaveCount(0);
+  await expect(page.getByTestId('project-select')).toBeFocused({ timeout: 15_000 });
   await expect(page.getByTestId('error-strip')).toHaveCount(0);
   await expect(
     page.getByTestId('default-area').getByRole('button', { name: new RegExp(titleA) }),
