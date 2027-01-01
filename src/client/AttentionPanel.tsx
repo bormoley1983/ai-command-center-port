@@ -33,6 +33,22 @@ export function AttentionPanel({
   // Monotonic announcement counter: remounts the live region so an
   // identical recovery message still registers as a new announcement.
   const [noticeSeq, setNoticeSeq] = useState(0);
+  const [filter, setFilter] = useState<'all' | 'approval' | 'answer' | 'unread' | 'recovery'>(
+    'all',
+  );
+  const [viewedRefs, setViewedRefs] = useState<ReadonlySet<string>>(new Set());
+  const [nextWaiting, setNextWaiting] = useState<number | null>(null);
+  const visibleItems = items.filter((item) =>
+    filter === 'all'
+      ? true
+      : filter === 'unread'
+        ? Boolean(item.resultRef) && !viewedRefs.has(item.resultRef!)
+        : item.reason === filter,
+  );
+  const captureOrigin = (): AttentionOrigin =>
+    originProvider
+      ? originProvider()
+      : { projectId: null, view: 'attention', cardId: null, runId: null, focusTestId: null };
   const errorRef = useRef<string | null>(null);
   // Last confirmed pending count before an outage; retained across
   // failures so recovery can announce the net change once.
@@ -205,27 +221,65 @@ export function AttentionPanel({
           {reconnectNotice}
         </p>
       )}
-      {items.length === 0 && !error ? (
+      <div role="group" aria-label="Attention filters">
+        {(['all', 'approval', 'answer', 'unread', 'recovery'] as const).map((f) => (
+          <button
+            key={f}
+            type="button"
+            data-testid={`attention-filter-${f}`}
+            aria-pressed={filter === f}
+            onClick={() => {
+              setFilter(f);
+              setNextWaiting(null);
+            }}
+          >
+            {f === 'all'
+              ? 'All'
+              : f === 'approval'
+                ? 'Decisions'
+                : f === 'answer'
+                  ? 'Questions'
+                  : f === 'unread'
+                    ? 'Unread'
+                    : 'Recovery'}
+          </button>
+        ))}
+      </div>
+      {nextWaiting !== null && visibleItems[nextWaiting] && (
+        <button
+          type="button"
+          data-testid="attention-next-waiting"
+          disabled={error !== null}
+          onClick={() => {
+            const target = visibleItems[nextWaiting];
+            if (target) {
+              originRef.current = captureOrigin();
+              onNavigate(target, originRef.current);
+              setNextWaiting((idx) =>
+                idx === null ? null : (idx + 1) % Math.max(1, visibleItems.length),
+              );
+            }
+          }}
+        >
+          Next waiting
+        </button>
+      )}
+      {visibleItems.length === 0 && !error ? (
         <p>No pending attention.</p>
       ) : (
         <ul>
-          {items.map((item) => (
+          {visibleItems.map((item, idx) => (
             <li key={item.requestId}>
               <button
                 type="button"
                 data-testid={`attention-${item.actionRef}`}
                 disabled={error !== null}
                 onClick={() => {
-                  originRef.current = originProvider
-                    ? originProvider()
-                    : {
-                        projectId: null,
-                        view: 'attention',
-                        cardId: null,
-                        runId: null,
-                        focusTestId: null,
-                      };
+                  originRef.current = captureOrigin();
                   onNavigate(item, originRef.current);
+                  if (visibleItems.length > 1) {
+                    setNextWaiting((idx + 1) % visibleItems.length);
+                  }
                 }}
               >
                 {item.reason}: {item.summary} (card {item.cardId}, run {item.runId},{' '}
@@ -240,6 +294,10 @@ export function AttentionPanel({
                     try {
                       await markViewed(item.resultRef!);
                       onViewed?.();
+                      setViewedRefs((prev) => new Set(prev).add(item.resultRef!));
+                      if (visibleItems.length > 1) {
+                        setNextWaiting(0);
+                      }
                       // The receipt is authoritative for this snapshot;
                       // do not let a stale poll bypass the comparisons.
                       const result = await fetchAttention({});

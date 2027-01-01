@@ -74,7 +74,9 @@ describe('projection client api', () => {
       root.render(createElement(AttentionPanel, { onNavigate }));
     });
     expect(container.textContent).toContain('Pick one?');
-    const button = container.querySelector('button')!;
+    const button = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Pick one?'),
+    )!;
     await act(async () => {
       button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
