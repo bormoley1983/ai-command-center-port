@@ -169,6 +169,57 @@ describe('MissingCardLookup (S12)', () => {
     await flush();
     expect(container.textContent).toContain('Restore failed');
   });
+  it('handles non-Error search rejection', async () => {
+    mockedSearch.mockRejectedValue('down');
+    await act(async () => {
+      root.render(
+        createElement(MissingCardLookup, {
+          cardId: 7,
+          projectId: 1,
+          onRestored: vi.fn(),
+          onDismiss: vi.fn(),
+        }),
+      );
+    });
+    setValue(container.querySelector('input')!, 'Old');
+    click('Search archive');
+    await flush();
+    expect(container.textContent).toContain('Archive lookup failed');
+  });
+  it('ignores a restore superseded by a newer search', async () => {
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    let rejectRestore!: (e: Error) => void;
+    mockedRestore.mockReturnValue(
+      new Promise((_, rej) => {
+        rejectRestore = rej;
+      }),
+    );
+    const onRestored = vi.fn();
+    await act(async () => {
+      root.render(
+        createElement(MissingCardLookup, {
+          cardId: 7,
+          projectId: 1,
+          onRestored,
+          onDismiss: vi.fn(),
+        }),
+      );
+    });
+    setValue(container.querySelector('input')!, 'Old');
+    click('Search archive');
+    await flush();
+    click('Restore');
+    // A newer search supersedes the in-flight restore.
+    click('Search archive');
+    await flush();
+    await act(async () => {
+      rejectRestore(new Error('Stale revision'));
+    });
+    await flush();
+    expect(container.textContent).toContain('Old work');
+    expect(container.textContent).not.toContain('Search again');
+    expect(onRestored).not.toHaveBeenCalled();
+  });
   it('follows pagination to a second-page hit', async () => {
     mockedSearch
       .mockResolvedValueOnce({ search: { hits: [OTHER], nextCursor: 'c1', total: 2 } })
@@ -190,7 +241,9 @@ describe('MissingCardLookup (S12)', () => {
     expect(container.textContent).toContain('Old work');
   });
   it('ignores a superseded deferred search', async () => {
-    let resolveFirst!: (v: { search: { hits: typeof HIT[]; nextCursor: string | null; total: number } }) => void;
+    let resolveFirst!: (v: {
+      search: { hits: (typeof HIT)[]; nextCursor: string | null; total: number };
+    }) => void;
     mockedSearch
       .mockReturnValueOnce(
         new Promise((res) => {
