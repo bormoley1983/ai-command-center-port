@@ -148,7 +148,11 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     loadIntentsFor(projectId, generation);
   }, [projectId]);
 
+  const previewLocked = previewBusy || confirming || deleting || settingsState.phase !== 'ready';
   const onPreview = (): void => {
+    if (previewLocked) {
+      return;
+    }
     const generation = generationRef.current;
     setPreviewBusy(true);
     setPreviewError(null);
@@ -182,9 +186,20 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   };
 
   const scopeId = useId();
+  const previewButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const returnAfterCancel = useRef(false);
+  useEffect(() => {
+    if (
+      !previewBusy &&
+      (preview !== null || previewError !== null) &&
+      document.activeElement === document.body
+    ) {
+      previewButton.current?.focus();
+    }
+  }, [previewBusy, preview, previewError]);
+
   useEffect(() => {
     if (confirming) {
       cancelButton.current?.focus();
@@ -194,8 +209,17 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     }
   }, [confirming]);
 
+  useEffect(() => {
+    // Disabling the confirmation buttons can drop focus. A retry keeps
+    // the scope open. Respect navigation elsewhere during the request.
+    if (!deleting && outcome !== null && document.activeElement === document.body) {
+      const target = confirming ? cancelButton : previewButton;
+      target.current?.focus();
+    }
+  }, [confirming, deleting, outcome]);
+
   const onDelete = (): void => {
-    if (preview === null || deleting) {
+    if (preview === null || previewBusy || deleting) {
       return;
     }
     setConfirming(true);
@@ -212,7 +236,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   };
 
   const onConfirm = (): void => {
-    if (preview === null || deleting) {
+    if (preview === null || previewBusy || deleting) {
       return;
     }
     const generation = generationRef.current;
@@ -314,7 +338,8 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
       <div className="retention-actions">
         <button
           type="button"
-          disabled={previewBusy || settingsState.phase !== 'ready'}
+          disabled={previewLocked}
+          ref={previewButton}
           onClick={onPreview}
           data-testid="retention-preview-button"
         >
@@ -346,6 +371,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
             <div className="retention-actions">
               <button
                 ref={deleteButton}
+                disabled={previewBusy}
                 type="button"
                 onClick={onDelete}
                 data-testid="retention-delete-button"
@@ -367,7 +393,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
               <div className="retention-actions">
                 <button
                   type="button"
-                  disabled={deleting}
+                  disabled={deleting || previewBusy}
                   aria-describedby={scopeId}
                   onClick={onConfirm}
                   data-testid="retention-confirm-yes"
@@ -376,7 +402,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
                 </button>
                 <button
                   type="button"
-                  disabled={deleting}
+                  disabled={deleting || previewBusy}
                   ref={cancelButton}
                   aria-describedby={scopeId}
                   onClick={onCancel}

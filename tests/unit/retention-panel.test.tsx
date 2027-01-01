@@ -282,8 +282,11 @@ describe('RetentionPanel — confirmation lifecycle', () => {
     await renderPanel();
     await click('retention-preview-button');
     await click('retention-delete-button');
+    // The disabled busy actions release keyboard focus in browsers.
+    button('retention-confirm-no').blur();
     await click('retention-confirm-yes'); // fails -> error outcome, confirm stays open
     expect(textOf('retention-outcome')).toContain('network hiccup');
+    expect(document.activeElement).toBe(button('retention-confirm-no'));
     expect(countOf('retention-confirm')).toBe(1); // still confirming — retry available
     mockedDelete.mockResolvedValue({
       deletion: {
@@ -605,6 +608,30 @@ describe('RetentionPanel — defensive payloads and guards', () => {
     expect(textOf('preview-scope')).toContain('Deletable runs: 0');
   });
 
+  it('prevents a second preview from racing the scope of an open confirmation', async () => {
+    mockedPreview.mockResolvedValue({ preview: previewFixture() } as never);
+    await renderPanel();
+    await click('retention-preview-button');
+    await click('retention-delete-button');
+    expect(button('retention-preview-button').disabled).toBe(true);
+    await click('retention-preview-button');
+    expect(mockedPreview).toHaveBeenCalledTimes(1);
+    await click('retention-confirm-no');
+    expect(button('retention-preview-button').disabled).toBe(false);
+  });
+
+  it('blocks deletion of the old scope while refreshing the preview', async () => {
+    mockedPreview.mockResolvedValueOnce({ preview: previewFixture() } as never);
+    await renderPanel();
+    await click('retention-preview-button');
+    mockedPreview.mockReturnValueOnce(new Promise(() => {}) as never);
+    await click('retention-preview-button');
+    expect(button('retention-delete-button').disabled).toBe(true);
+    await click('retention-delete-button');
+    expect(countOf('retention-confirm')).toBe(0);
+    expect(mockedDelete).not.toHaveBeenCalled();
+  });
+
   it('a double confirm while a deletion is in flight issues ONE request', async () => {
     mockedPreview.mockResolvedValue({ preview: previewFixture() } as never);
     const release: { fn: ((value: unknown) => void) | null } = { fn: null };
@@ -617,6 +644,9 @@ describe('RetentionPanel — defensive payloads and guards', () => {
     await click('retention-preview-button');
     await click('retention-delete-button');
     await click('retention-confirm-yes'); // in flight
+    const elsewhere = document.createElement('button');
+    container.before(elsewhere);
+    elsewhere.focus();
     await click('retention-confirm-yes'); // guarded — no second request
     expect(mockedDelete).toHaveBeenCalledTimes(1);
     release.fn?.({
@@ -632,6 +662,8 @@ describe('RetentionPanel — defensive payloads and guards', () => {
     });
     await flush();
     expect(textOf('retention-outcome')).toContain('Deleted 0 records across 0 categories');
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
   });
 });
 

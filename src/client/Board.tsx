@@ -163,6 +163,9 @@ export function Board(): JSX.Element {
   useEffect(() => {
     const onFocusIn = (event: FocusEvent): void => {
       const el = event.target as HTMLElement | null;
+      // Navigation during an asynchronous load supersedes its return target.
+      pendingFocusRef.current = null;
+      pendingFocusRunRef.current = null;
       const id = el?.dataset?.testid;
       if (id !== undefined && !id.startsWith('attention-')) {
         lastFocusRef.current = id;
@@ -192,7 +195,7 @@ export function Board(): JSX.Element {
         el.scrollIntoView?.();
         (el as HTMLElement).focus?.();
         // Only clear the pending target once focus actually landed;
-        // non-focusable elements (e.g. an h2) must not consume it.
+        // hidden or disabled elements must not consume it.
         if (document.activeElement === el) {
           pendingFocusRef.current = null;
           pendingFocusRunRef.current = null;
@@ -228,6 +231,13 @@ export function Board(): JSX.Element {
   } | null>(null);
   const [loadError, setLoadError] = useState<ErrorInfo | null>(null);
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // The busy button can lose focus while the retry appears above the form.
+    if (!mutation.busy && mutation.pending !== null && document.activeElement === document.body) {
+      retryButton.current?.focus();
+    }
+  }, [mutation]);
   const [pollingStatus, setPollingStatus] = useState<PollingStatus>('connected');
   // F3.5: bumped on every event-driven refresh — the runs panel refetches
   // runs + the selected run's detail (A7: the server stays the source
@@ -586,6 +596,7 @@ export function Board(): JSX.Element {
   };
 
   // Registration form state.
+  const registrationForm = useRef<HTMLElement>(null);
   const [regPath, setRegPath] = useState('');
   const [regAlias, setRegAlias] = useState('');
   // F2 review finding 1: the registration form must stay reachable once
@@ -846,6 +857,16 @@ export function Board(): JSX.Element {
           // Select the freshly registered project (the user just added
           // it) and close the form when projects already existed.
           setSelectedProjectId(result.project.id);
+          // Firefox can keep the disabled submit or retry button active
+          // until React removes it when the form closes.
+          const active = document.activeElement;
+          if (
+            active === document.body ||
+            active === retryButton.current ||
+            registrationForm.current?.contains(active)
+          ) {
+            pendingFocusRef.current = 'project-select';
+          }
           setAddProjectOpen(false);
           await loadProjects();
         },
@@ -919,7 +940,9 @@ export function Board(): JSX.Element {
   return (
     <section className="board" aria-label="Board" data-testid="board">
       <header className="board-header">
-        <h2 data-testid="board-heading">Board</h2>
+        <h2 tabIndex={-1} data-testid="board-heading">
+          Board
+        </h2>
         <span className="polling-status" data-testid="polling-status" aria-live="polite">
           {pollingStatus === 'connected' ? 'Live' : 'Reconnecting…'}
         </span>
@@ -1028,6 +1051,7 @@ export function Board(): JSX.Element {
             <button
               type="button"
               disabled={mutation.busy}
+              ref={retryButton}
               onClick={() => void retryMutation()}
               data-testid="retry-mutation"
             >
@@ -1045,6 +1069,7 @@ export function Board(): JSX.Element {
 
       {projects !== null && (projects.length === 0 || addProjectOpen) && (
         <section
+          ref={registrationForm}
           className="registration"
           aria-label="Register a project"
           data-testid="registration-panel"
@@ -1083,6 +1108,7 @@ export function Board(): JSX.Element {
                 type="button"
                 disabled={mutation.busy}
                 onClick={() => {
+                  pendingFocusRef.current = 'add-project-button';
                   setAddProjectOpen(false);
                   setRegPath('');
                   setRegAlias('');
@@ -1119,6 +1145,8 @@ export function Board(): JSX.Element {
                 openRunSeqRef.current++;
                 setFocusedRun(null);
                 setView({ name: 'board' });
+                pendingFocusRef.current = null;
+                pendingFocusRunRef.current = null;
                 setSelectedProjectId(next);
               }}
               data-testid="project-select"
@@ -1132,7 +1160,10 @@ export function Board(): JSX.Element {
             {!addProjectOpen && (
               <button
                 type="button"
-                onClick={() => setAddProjectOpen(true)}
+                onClick={() => {
+                  pendingFocusRef.current = 'reg-path';
+                  setAddProjectOpen(true);
+                }}
                 data-testid="add-project-button"
               >
                 Add project
@@ -1310,6 +1341,7 @@ export function Board(): JSX.Element {
               </p>
               <span
                 className={`badge status-${cardDetail.card.status}`}
+                role="status"
                 data-testid="card-detail-status"
               >
                 {STATUS_LABELS[cardDetail.card.status]}
@@ -1343,7 +1375,7 @@ export function Board(): JSX.Element {
                     No attempts yet.
                   </p>
                 )}
-                <ul className="attempt-list">
+                <ul className="attempt-list" aria-live="polite" aria-relevant="additions text">
                   {cardDetail.attempts.map((attempt) => (
                     <li key={attempt.id} data-testid={`attempt-${attempt.id}`}>
                       <span className={`badge attempt-${attempt.status}`}>{attempt.status}</span>{' '}

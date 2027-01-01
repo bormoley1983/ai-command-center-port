@@ -72,6 +72,9 @@ export function LoginForm({ onSignedIn }: LoginFormProps): JSX.Element {
           {error}
         </p>
       )}
+      <span className="visually-hidden" role="status">
+        {busy ? 'Signing in…' : ''}
+      </span>
       <button type="submit" disabled={busy} data-testid="login-submit">
         {busy ? 'Signing in…' : 'Sign in'}
       </button>

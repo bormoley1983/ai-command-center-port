@@ -167,10 +167,23 @@ describe('attachment store', () => {
   });
 
   it('cleans up only expired staged rows and reclaims them', () => {
-    upload(new TextEncoder().encode('old'), 'old.txt');
-    const fresh = upload(new TextEncoder().encode('fresh'), 'fresh.txt');
+    // Use the same clock as the cleanup cutoff, even on hosts past 2027.
+    const seed = (name: string) =>
+      uploadAttachment(
+        app,
+        {
+          user: 'owner',
+          projectId,
+          cardId,
+          displayName: name,
+          bytes: new TextEncoder().encode(name),
+        },
+        { now: () => new Date('2026-12-31T23:58:00Z') },
+      );
+    seed('old.txt');
+    const fresh = seed('fresh.txt');
     const removed = cleanupStagedAttachments(app, 60_000, new Date('2027-01-01T00:00:00Z'));
-    expect(removed).toBeGreaterThanOrEqual(1);
+    expect(removed).toBe(2);
     // The fresh row is gone too because both predate the cutoff; a new
     // upload after the cutoff survives a subsequent cleanup.
     const after = uploadAttachment(

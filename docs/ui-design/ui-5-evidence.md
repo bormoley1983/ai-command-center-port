@@ -1,6 +1,6 @@
 # UI-5 acceptance evidence for S01–S08
 
-UI1 remains open. Tested code `5c67075` on the fetched develop revision with [PR #57](https://github.com/bormoley1983/ai-command-center-port/pull/57) merged. The evidence commit adds the matrix, captures and backlog link. [Closeout](../dev/board-cleanup.md) requires merged slices, independent review and a combined pass.
+See the [combined follow-up](ui-5-combined.md) for the later code, reviewed fixes and updated coverage inventory. UI1 remains open. Tested code `5c67075` on the fetched develop revision with [PR #57](https://github.com/bormoley1983/ai-command-center-port/pull/57) merged. The evidence commit adds the matrix, captures and backlog link. [Closeout](../dev/board-cleanup.md) requires merged slices, independent review and a combined pass.
 
 ## State matrix
 
@@ -52,5 +52,5 @@ The WebKit timeout also reproduced on an isolated archive of the parent develop 
 ## Outstanding checks and review request
 
 - **Hands-on evidence pending.** Windows 11 Pro. Desktop automation failed during sandbox setup. The session had no operator or browser paired with a screen reader. Playwright keyboard checks, role/name assertions and axe are automated evidence. Record OS, browser, reader, versions and speech results with a human operator. Verify S01 checking, sign-in busy and error, S02 connectivity and sign-out, S03 loading/retry, S04 attempt and return, S05 question, revision and consent, S06 scope and outcome, S07 headers, loading and filtered totals, S08 scope, counts, cleanup and errors. Check reading order, duplicate speech, focus order, contrast in forced colors and the G entries. Repeat primary actions using keyboard only.
-- **Independent review pending.** The PR requests a reviewer independent of the author. Review acceptance against the diff and red/green tests, fixture provenance, stale updates across views, destructive focus, consent, security, concurrency and coverage. Record severity and file locations or a clean verdict with residual risks. Rerun affected checks and obtain reviewer verification of fixes.
+- Independent review passed on the [combined follow-up](ui-5-combined.md#review-and-remaining-evidence) including verification of fixes.
 - The maintainer owns merge. Check that every prerequisite has landed and rerun the matrix on the combined commit before UI1 closes. Keep V5 follow-ups open pending their own disposition.
