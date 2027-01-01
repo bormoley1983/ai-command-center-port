@@ -2381,7 +2381,7 @@ describe('runs panel � P04 parent decision handlers', () => {
 });
 
 describe('runs panel � P04 stale conflict via parent refresh-current', () => {
-  it('stale alert focuses heading; refresh-current reads only the new pin and accepts B', async () => {
+  it('stale alert focuses warning; refresh-current reads only the new pin and accepts B', async () => {
     seedRun(10, run({ id: 50, state: 'awaiting_acceptance', stateVersion: 7 }));
     state.reviewSurfaceByRun = { 50: reviewSurfaceFor(50, 7, 'digest-A') };
     await openCard(10);
@@ -2415,7 +2415,7 @@ describe('runs panel � P04 stale conflict via parent refresh-current', () => {
     });
     await settle(10);
     expect(text('review-stale')).toContain('Run was modified since it was read');
-    expect(document.activeElement).toBe(byTestId('review-heading'));
+    expect(document.activeElement).toBe(byTestId('review-stale'));
     expect(byTestId('review-accept-confirm')).toBeNull();
     // Refresh-current reloads the detail to the server version; surface is B.
     bumpRun(50, {});

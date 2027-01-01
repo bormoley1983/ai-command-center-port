@@ -323,7 +323,7 @@ describe('ReviewSurface', () => {
     ).toBe(true);
   });
 
-  it('stale pin shows reason, read link and focuses heading', async () => {
+  it('stale pin shows reason, read link and focuses warning', async () => {
     mocked.mockRejectedValue(
       Object.assign(new Error('stale'), {
         detail: { reason: 'Run was modified since it was read', readLink: '/api/v1/runs/1/review' },
@@ -334,7 +334,23 @@ describe('ReviewSurface', () => {
       'modified since',
     );
     expect(container.querySelector('[data-testid="review-refresh-current"]')).not.toBeNull();
-    expect(document.activeElement).toBe(container.querySelector('[data-testid="review-heading"]'));
+    expect(document.activeElement).toBe(container.querySelector('[data-testid="review-stale"]'));
+  });
+
+  it('selecting a superseded revision shows and focuses a warning', async () => {
+    mocked.mockResolvedValue(surface);
+    await render();
+    const select = container.querySelector(
+      '[data-testid="review-proposal-picker"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      select.value = 'p0';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="review-superseded-warning"]')).not.toBeNull();
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-testid="review-superseded-warning"]'),
+    );
   });
 });
 

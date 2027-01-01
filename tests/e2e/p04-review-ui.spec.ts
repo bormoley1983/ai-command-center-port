@@ -333,7 +333,7 @@ test('P04 two-tab: stale acceptance refused, history preserved, fresh analysis a
   });
   await expect(tab1.getByTestId('review-stale')).toBeVisible({ timeout: 15_000 });
   expect(await tab1.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? '')).toBe(
-    'review-heading',
+    'review-stale',
   );
   await tab1.unroute(`**/api/v1/runs/${seeded.runId}/review*`);
   await tab1.getByTestId('review-refresh-current').click();
