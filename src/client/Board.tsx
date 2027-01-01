@@ -237,6 +237,9 @@ export function Board(): JSX.Element {
     attempts: AttemptRecord[];
   } | null>(null);
   const [loadError, setLoadError] = useState<ErrorInfo | null>(null);
+  // S10: set when the selected project returns 404 (removed/unauthorised);
+  // the board reroutes to the next authorised project and clears stale state.
+  const [missingProjectRecovery, setMissingProjectRecovery] = useState<string | null>(null);
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
   const retryButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -762,13 +765,44 @@ export function Board(): JSX.Element {
         setDetail(projectDetail);
         setCards(cardPage.cards);
         setLoadError(null);
+        // Keep the S10 recovery notice until the user picks a project;
+        // clearing it here would erase it in the same reroute render.
       } catch (error) {
-        if (genRef.current === gen) {
-          setLoadError(toErrorInfo(error));
+        if (genRef.current !== gen) {
+          return;
         }
+        if (error instanceof BoardApiError && error.status === 404) {
+          // S10: selected project is gone/unauthorised. Clear every trace
+          // of stale content, then route to the next authorised project
+          // from the server-authoritative list (never a cached entry).
+          setDetail(null);
+          setCards(null);
+          setCardDetail(null);
+          setView({ name: 'board' });
+          setLoadError(null);
+          let remaining: ProjectRecord[] = [];
+          try {
+            remaining = (await listProjects()).projects.filter((p) => p.id !== projectId);
+          } catch {
+            remaining = (projects ?? []).filter((p) => p.id !== projectId);
+          }
+          // The event poller may have bumped genRef while the list
+          // refetched; reroute only if B is still the live selection.
+          if (selectionRef.current.selectedProjectId !== projectId) {
+            return;
+          }
+          setProjects(remaining);
+          setMissingProjectRecovery(
+            'The selected project is no longer available. Showing the next available project.',
+          );
+          pendingFocusRef.current = 'project-select';
+          setSelectedProjectId(remaining.length > 0 ? remaining[0]!.id : null);
+          return;
+        }
+        setLoadError(toErrorInfo(error));
       }
     })();
-  }, [selectedProjectId]);
+  }, [selectedProjectId, projects]);
 
   // Load the card screen (card + attempt history).
   useEffect(() => {
@@ -1125,6 +1159,11 @@ export function Board(): JSX.Element {
           )}
         </section>
       )}
+      {missingProjectRecovery !== null && (
+        <p role="status" data-testid="missing-project-recovery">
+          {missingProjectRecovery}
+        </p>
+      )}
       {readiness?.litellm !== undefined && !readiness.litellm.available && (
         <p role="status" data-testid="board-provider-readiness">
           No provider configured — choose a model in Provider setup to start planning.
@@ -1249,6 +1288,7 @@ export function Board(): JSX.Element {
                 // the newer selection (possibly from another project).
                 openRunSeqRef.current++;
                 setFocusedRun(null);
+                setMissingProjectRecovery(null);
                 setView({ name: 'board' });
                 pendingFocusRef.current = null;
                 pendingFocusRunRef.current = null;
@@ -1330,7 +1370,17 @@ export function Board(): JSX.Element {
                   <h3>Default area</h3>
                   {cards.length === 0 && (
                     <p data-testid="no-cards" className="empty-hint">
-                      No cards yet — add the first one below.
+                      No cards yet.{' '}
+                      <button
+                        type="button"
+                        data-testid="empty-create-task"
+                        onClick={() => {
+                          pendingFocusRef.current = 'new-title';
+                          document.getElementById('new-title')?.focus();
+                        }}
+                      >
+                        Create task
+                      </button>
                     </p>
                   )}
                   <div className="card-grid">

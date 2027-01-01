@@ -3459,3 +3459,56 @@ describe('D6c shortcut events', () => {
     expect(draftPuts.some((u) => u.includes('/cards/20/drafts/d6c-board'))).toBe(true);
   });
 });
+
+describe('S10 workspace recovery', () => {
+  const detailB: ProjectDetail = {
+    project: projectB,
+    exclusions: detailA.exclusions,
+    capabilities: detailA.capabilities,
+  };
+  it('empty project offers Create task that focuses the new-card form', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: { 1: [card({ id: 11, title: 'Existing' })], 2: [] },
+      detailByProject: { 1: detailA, 2: detailB },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    setSelect('project-select', '2');
+    await settle();
+    expect(text('no-cards')).toContain('No cards yet');
+    const createTask = byTestId('empty-create-task') as HTMLButtonElement | null;
+    expect(createTask, 'empty project should offer a Create task action').not.toBeNull();
+    expect(createTask?.textContent).toContain('Create task');
+    click('empty-create-task');
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('new-title');
+  });
+
+  it('missing project routes to next authorised project and clears stale content', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 11, title: 'Existing' })],
+        2: [card({ id: 21, title: 'Stale', projectId: 2 })],
+      },
+      detailByProject: { 1: detailA, 2: detailB },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    setSelect('project-select', '1');
+    await settle();
+    expect(text('project-root')).toBe('D:/DEV/alpha');
+    // Project B disappears server-side (unregistered / unauthorised) while selected.
+    state = { ...state, projects: [projectA], detailByProject: { 1: detailA } };
+    setSelect('project-select', '2');
+    await settle(8);
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('1');
+    expect(text('project-root')).toBe('D:/DEV/alpha');
+    expect(text('missing-project-recovery')).toContain('no longer available');
+    expect(byTestId('error-strip')).toBeNull();
+    expect(byTestId('card-21')).toBeNull();
+    expect(text('card-11')).toContain('Existing');
+  });
+});
