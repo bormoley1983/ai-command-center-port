@@ -22,6 +22,11 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    // Windows runners (shared CI) time out unrelated tests at the 5s
+    // default when default worker fan-out runs under v8 coverage; cap
+    // workers there only (a --maxWorkers=2 full run passes completely).
+    // Other platforms keep vitest defaults.
+    ...(process.platform === 'win32' ? { maxWorkers: 2 } : {}),
     // jsdom cookie support requires a real http origin (the default
     // about:blank origin silently drops document.cookie writes); the
     // client auth tests read the CSRF cookie through document.cookie.
