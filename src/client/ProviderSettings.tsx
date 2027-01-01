@@ -278,7 +278,12 @@ export function ProviderSettings(): JSX.Element {
         <fieldset data-testid="provider-role-matrix">
           <legend>Role matrix</legend>
           {(['coordinator', 'worker', 'reviewer'] as ProviderRole[]).map((role) => {
-            const denial = probe?.roles.find((r) => r.role === role && !r.permitted);
+            const override = roleOverrides[role];
+            const effectiveAlias =
+              override !== undefined && override !== '' ? override : defaultModel;
+            const denial = probe?.roles.find(
+              (r) => r.role === role && !r.permitted && r.alias === effectiveAlias,
+            );
             const errorId = `provider-role-error-${role}`;
             return (
               <div key={role} data-testid={`provider-role-row-${role}`}>

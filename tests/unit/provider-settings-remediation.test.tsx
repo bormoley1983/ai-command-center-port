@@ -199,9 +199,54 @@ describe('S09 remediation', () => {
     vi.stubGlobal('fetch', handler as unknown as typeof fetch);
     render();
     await flush();
+    await act(async () => setSelect('provider-role-worker', 'local-b'));
     await click('provider-test-button');
     expect(container.querySelector('[data-testid="provider-role-error-worker"]')).not.toBeNull();
     await act(async () => setSelect('provider-role-worker', 'local-a'));
     expect(container.querySelector('[data-testid="provider-role-error-worker"]')).toBeNull();
+  });
+  it('does not attach a saved-alias denial to a different draft alias', async () => {
+    const loaded = { ...base, roleOverrides: { worker: 'local-b' } };
+    handler = async (url: string): Promise<Response> =>
+      url.includes('probe')
+        ? json({
+            endpoint: base.endpoint,
+            probedAt: 't',
+            allRolesPermitted: false,
+            extraAliasGates: [],
+            checks: [],
+            roles: [
+              {
+                role: 'worker',
+                alias: 'local-b',
+                classification: 'local',
+                aliasAvailable: false,
+                localOnlyAllowed: true,
+                permitted: false,
+                denialReason: 'alias not offered',
+              },
+            ],
+          })
+        : url.includes('availability')
+          ? json(availability)
+          : json({ settings: loaded, hasApiKey: true });
+    vi.stubGlobal('fetch', handler as unknown as typeof fetch);
+    render();
+    await flush();
+    expect(
+      (container.querySelector('[data-testid="provider-role-worker"]') as HTMLSelectElement).value,
+    ).toBe('local-b');
+    await act(async () => setSelect('provider-role-worker', ''));
+    await click('provider-test-button');
+    expect(
+      (container.querySelector('[data-testid="provider-role-worker"]') as HTMLSelectElement).value,
+    ).toBe('');
+    expect(container.querySelector('[data-testid="provider-role-error-worker"]')).toBeNull();
+    expect(
+      (
+        container.querySelector('[data-testid="provider-role-worker"]') as HTMLSelectElement
+      ).getAttribute('aria-describedby'),
+    ).toBeNull();
+    expect(container.querySelector('[data-testid="provider-probe-failed"]')).not.toBeNull();
   });
 });

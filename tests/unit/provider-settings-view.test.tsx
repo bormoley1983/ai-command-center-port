@@ -63,6 +63,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function setSelect(testid: string, value: string): void {
+  const el = container.querySelector(`[data-testid="${testid}"]`) as HTMLSelectElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+  setter.call(el, value);
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
 describe('ProviderSettings', () => {
   it('discovers saved settings and shows both CLIs disabled', async () => {
     handler = async (url): Promise<Response> =>
@@ -224,6 +230,8 @@ describe('ProviderSettings', () => {
     vi.stubGlobal('fetch', handler as unknown as typeof fetch);
     render();
     await flush();
+    // Probe the draft alias the denial refers to.
+    await act(async () => setSelect('provider-role-worker', 'local-b'));
     await act(async () => {
       (
         container.querySelector('[data-testid="provider-test-button"]') as HTMLButtonElement
@@ -643,7 +651,7 @@ describe('ProviderSettings', () => {
             roles: [
               {
                 role: 'worker',
-                alias: 'local-b',
+                alias: 'local-a',
                 classification: 'local',
                 aliasAvailable: false,
                 localOnlyAllowed: true,

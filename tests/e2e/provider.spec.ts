@@ -36,34 +36,74 @@ interface CapturedPut {
 }
 async function stubProvider(
   page: Page,
-  opts: { failNextPut?: boolean; delayProbeMs?: number } = {},
+  opts: { failNextPut?: boolean; delayProbeMs?: number; holdProbe?: boolean } = {},
 ) {
   let saved = structuredClone(initial);
   const puts: CapturedPut[] = [];
+  let releaseProbe!: () => void;
+  let markProbeStarted!: () => void;
+  const probeGate = new Promise<void>((resolve) => {
+    releaseProbe = resolve;
+  });
+  const probeStarted = new Promise<void>((resolve) => {
+    markProbeStarted = resolve;
+  });
   await page.route('**/api/v1/provider/**', async (route) => {
     const url = route.request().url();
-    if (url.endsWith('/settings') && route.request().method() === 'GET')
-      {return route.fulfill({ json: { settings: saved, hasApiKey: true } });}
+    if (url.endsWith('/settings') && route.request().method() === 'GET') {
+      return route.fulfill({ json: { settings: saved, hasApiKey: true } });
+    }
     if (url.endsWith('/settings') && route.request().method() === 'PUT') {
       const body = JSON.parse(route.request().postData() ?? '{}');
       puts.push({ body, headers: route.request().headers() });
-      if (opts.failNextPut && puts.length === 1)
-        {return route.fulfill({
+      if (opts.failNextPut && puts.length === 1) {
+        return route.fulfill({
           status: 409,
           json: { code: 'revision_conflict', message: 'stale revision' },
-        });}
-      if (body.expectedRevision !== saved.revision)
-        {return route.fulfill({
+        });
+      }
+      if (body.expectedRevision !== saved.revision) {
+        return route.fulfill({
           status: 409,
           json: { code: 'revision_conflict', message: 'stale revision' },
-        });}
+        });
+      }
       saved = { ...body, revision: saved.revision + 1, updatedAt: 't' };
       return route.fulfill({ json: { settings: saved, duplicate: false } });
     }
-    if (url.endsWith('/availability')) {return route.fulfill({ json: availability });}
+    if (url.endsWith('/availability')) {
+      return route.fulfill({ json: availability });
+    }
     if (url.endsWith('/probe')) {
-      if (opts.delayProbeMs) {await page.waitForTimeout(opts.delayProbeMs);}
+      if (opts.delayProbeMs) {
+        await page.waitForTimeout(opts.delayProbeMs);
+      }
+      if (opts.holdProbe) {
+        markProbeStarted();
+        await probeGate;
+      }
       const bad = saved.roleOverrides?.worker === ALT;
+      if (opts.holdProbe) {
+        return route.fulfill({
+          json: {
+            endpoint: saved.endpoint,
+            probedAt: 't',
+            allRolesPermitted: true,
+            extraAliasGates: [],
+            checks: [],
+            roles: [
+              {
+                role: 'worker',
+                alias: MODEL,
+                classification: 'local',
+                aliasAvailable: true,
+                localOnlyAllowed: true,
+                permitted: true,
+              },
+            ],
+          },
+        });
+      }
       return route.fulfill({
         json: {
           endpoint: saved.endpoint,
@@ -91,7 +131,7 @@ async function stubProvider(
     }
     return route.continue();
   });
-  return { puts, getSaved: () => saved };
+  return { puts, getSaved: () => saved, releaseProbe, waitForProbeStart: () => probeStarted };
 }
 async function openProvider(page: Page) {
   await page.getByTestId('view-provider').click();
@@ -103,7 +143,9 @@ async function tabTo(page: Page, testid: string) {
     const focused = await page.evaluate(
       () => (document.activeElement as HTMLElement)?.dataset?.testid,
     );
-    if (focused === testid) {return;}
+    if (focused === testid) {
+      return;
+    }
     await page.keyboard.press('Tab');
   }
   throw new Error(`keyboard never reached ${testid}`);
@@ -141,13 +183,36 @@ test.describe('S09 provider browser proof', () => {
     await expect(page.getByTestId('provider-message')).toContainText('draft is kept');
     await expect(page.getByTestId('provider-endpoint')).toHaveValue('http://127.0.0.1:4998');
   });
+  test('saved-alias denial is not attached to a different draft alias', async ({ page }) => {
+    await stubProvider(page);
+    await signIn(page);
+    await openProvider(page);
+    await page.getByTestId('provider-role-worker').selectOption(ALT);
+    await page.getByTestId('provider-save-button').click();
+    await expect(page.getByTestId('provider-message')).toContainText('Settings saved');
+    await page.reload();
+    await openProvider(page);
+    await expect(page.getByTestId('provider-role-worker')).toHaveValue(ALT);
+    await page.getByTestId('provider-role-worker').selectOption('');
+    await page.getByTestId('provider-test-button').click();
+    await expect(page.getByTestId('provider-probe-failed')).toBeVisible();
+    await expect(page.getByTestId('provider-role-error-worker')).toHaveCount(0);
+    await expect(page.getByTestId('provider-role-worker')).toHaveValue('');
+    await expect(page.getByTestId('provider-role-worker')).not.toHaveAttribute(
+      'aria-describedby',
+      /provider-role-error-worker/,
+    );
+  });
   test('delayed probe after a role change is discarded', async ({ page }) => {
-    await stubProvider(page, { delayProbeMs: 800 });
+    const { releaseProbe, waitForProbeStart } = await stubProvider(page, { holdProbe: true });
     await signIn(page);
     await openProvider(page);
     await page.getByTestId('provider-test-button').click();
+    await waitForProbeStart();
     await page.getByTestId('provider-role-worker').selectOption(ALT);
-    await page.waitForTimeout(1200);
+    releaseProbe();
+    await expect(page.getByTestId('provider-test-button')).toBeEnabled();
+    await expect(page.getByTestId('provider-ready')).toHaveCount(0);
     await expect(page.getByTestId('provider-role-error-worker')).toHaveCount(0);
     await expect(page.getByTestId('provider-role-worker')).toHaveValue(ALT);
   });
@@ -158,11 +223,15 @@ test.describe('S09 provider browser proof', () => {
     let saved = structuredClone(initial);
     await page.route('**/api/v1/provider/**', async (route) => {
       const url = route.request().url();
-      if (url.endsWith('/settings'))
-        {return route.fulfill({ json: { settings: saved, hasApiKey: true } });}
-      if (url.endsWith('/availability')) {return route.fulfill({ json: availability });}
-      if (url.endsWith('/probe'))
-        {return route.fulfill({ status: 502, json: { code: 'x', message: 'probe boom' } });}
+      if (url.endsWith('/settings')) {
+        return route.fulfill({ json: { settings: saved, hasApiKey: true } });
+      }
+      if (url.endsWith('/availability')) {
+        return route.fulfill({ json: availability });
+      }
+      if (url.endsWith('/probe')) {
+        return route.fulfill({ status: 502, json: { code: 'x', message: 'probe boom' } });
+      }
       return route.continue();
     });
     await signIn(page);
