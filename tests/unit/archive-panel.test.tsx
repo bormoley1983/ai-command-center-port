@@ -615,3 +615,50 @@ describe('ArchivePanel superseded restore refresh', () => {
     expect(container.textContent).not.toContain('Restored, but refreshing');
   });
 });
+
+describe('ArchivePanel restore refresh invalidated by direct Open', () => {
+  async function setupDeferredRestore() {
+    let restoreResolve!: (v: { restored: unknown; duplicate: boolean }) => void;
+    let restoreReject!: (e: Error) => void;
+    const searchResolvers: Array<(v: unknown) => void> = [];
+    mockedSearch.mockImplementation(
+      () => new Promise((res) => { searchResolvers.push(res); }),
+    );
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockImplementation(
+      () => new Promise<{ restored: unknown; duplicate: boolean }>((res, rej) => { restoreResolve = res; restoreReject = rej; }),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    const searching = act(async () => clickByText('Search archive'));
+    await act(async () => { searchResolvers[0]({ search: { hits: [HIT, { ...HIT, cardId: 42, title: 'B hit' }], nextCursor: null, total: 2 } }); });
+    await searching;
+    const opens = [...container.querySelectorAll('button')].filter((b) => b.textContent === 'Open');
+    await act(async () => opens[0].click());
+    const restoring = act(async () => clickByText('Restore'));
+    return { opens, restoring, searchResolvers, resolve: (v: unknown) => restoreResolve(v as never), reject: (e: Error) => restoreReject(e) };
+  }
+
+  it('direct Open of B survives a late restore refresh success and A stays absent', async () => {
+    const { opens, restoring, searchResolvers, resolve } = await setupDeferredRestore();
+    await act(async () => { resolve({ restored: {}, duplicate: false }); });
+    await act(async () => opens[1].click());
+    await flush();
+    expect(container.textContent).toContain('Restore into area');
+    await act(async () => { searchResolvers[1]({ search: { hits: [HIT, { ...HIT, cardId: 42, title: 'B hit' }], nextCursor: null, total: 2 } }); });
+    await restoring;
+    await flush();
+    expect(container.textContent).toContain('Restore into area');
+    expect(container.textContent).not.toContain('Old — conversation');
+  });
+
+  it('direct Open of B survives a late restore refresh rejection', async () => {
+    const { opens, restoring, reject } = await setupDeferredRestore();
+    await act(async () => { reject(new Error('refresh exploded')); });
+    await act(async () => opens[1].click());
+    await restoring;
+    await flush();
+    expect(container.textContent).toContain('Restore into area');
+    expect(container.textContent).not.toContain('refresh exploded');
+    expect(container.textContent).not.toContain('Restored, but refreshing');
+  });
+});

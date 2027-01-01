@@ -108,6 +108,7 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
   }
   async function openHit(hit: ArchiveSearchHitRecord): Promise<void> {
     attemptGenRef.current += 1;
+    searchSeqRef.current += 1; // invalidate any pending restore refresh
     selectedRef.current = hit;
     setError(null);
     setHold(false);
@@ -139,6 +140,7 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
         return; // stale success: selection/search moved on
       }
       setMessage(`Restored card ${String(restoredId)}`);
+      setHits((h) => h.filter((x) => x.cardId !== restoredId)); // remove immediately on commit
       setSelected(null);
       selectedRef.current = null;
       setHold(false);
