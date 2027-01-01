@@ -14,6 +14,7 @@ import {
   saveProviderSettings,
   type ProbeReport,
   type ProviderAvailability,
+  type ProviderRole,
   type ProviderSettings as Settings,
 } from './provider-api.js';
 import { BoardApiError } from './board-api.js';
@@ -28,6 +29,7 @@ export function ProviderSettings(): JSX.Element {
   const [alias, setAlias] = useState('');
   const [classification, setClassification] = useState<'local' | 'cloud' | 'unknown'>('local');
   const [confirmedLocal, setConfirmedLocal] = useState(true);
+  const [roleOverrides, setRoleOverrides] = useState<Partial<Record<ProviderRole, string>>>({});
   const [probe, setProbe] = useState<ProbeReport | null>(null);
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -50,6 +52,7 @@ export function ProviderSettings(): JSX.Element {
       alias,
       classification,
       confirmedLocal,
+      roleOverrides,
     ]);
 
   useEffect(() => {
@@ -65,6 +68,7 @@ export function ProviderSettings(): JSX.Element {
         setHasApiKey(s.hasApiKey);
         setAvailability(a);
         if (s.settings) {
+          setRoleOverrides(s.settings.roleOverrides);
           setEndpoint(s.settings.endpoint);
           setDefaultModel(s.settings.defaultModel);
           const first = s.settings.models[0];
@@ -139,7 +143,7 @@ export function ProviderSettings(): JSX.Element {
         endpoint: endpoint.trim(),
         defaultModel: defaultModel.trim(),
         models,
-        roleOverrides: base?.roleOverrides ?? {},
+        roleOverrides,
         reviewerAlternatives: base?.reviewerAlternatives ?? [],
         ...(base?.retryConfig ? { retryConfig: base.retryConfig } : {}),
         expectedRevision: settings?.revision ?? 0,
@@ -260,6 +264,43 @@ export function ProviderSettings(): JSX.Element {
           />{' '}
           Operator-confirmed local
         </label>
+        <fieldset data-testid="provider-role-matrix">
+          <legend>Role matrix</legend>
+          {(['coordinator', 'worker', 'reviewer'] as ProviderRole[]).map((role) => {
+            const denial = probe?.roles.find((r) => r.role === role && !r.permitted);
+            const errorId = `provider-role-error-${role}`;
+            return (
+              <div key={role} data-testid={`provider-role-row-${role}`}>
+                \n{' '}
+                <label>
+                  {role}
+                  <select
+                    data-testid={`provider-role-${role}`}
+                    aria-describedby={denial ? errorId : undefined}
+                    value={roleOverrides[role] ?? defaultModel}
+                    onChange={(e) => {
+                      setRoleOverrides((prev) => ({ ...prev, [role]: e.target.value }));
+                      markDirty();
+                    }}
+                  >
+                    <option value="">{defaultModel || 'Default model'}</option>
+                    {(settings?.models ?? []).map((m) => (
+                      <option key={m.alias} value={m.alias}>
+                        {m.alias}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {denial && (
+                  <p role="alert" id={errorId} data-testid={`provider-role-error-${role}`}>
+                    {denial.alias} is not permitted for {role}
+                    {denial.denialReason ? `: ${denial.denialReason}` : ''}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </fieldset>
         <div>
           <button type="submit" data-testid="provider-save-button" disabled={saving}>
             {saving ? 'Saving…' : 'Save draft'}
