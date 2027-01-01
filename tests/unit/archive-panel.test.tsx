@@ -580,7 +580,7 @@ describe('ArchivePanel superseded restore refresh', () => {
               },
             });
           } else {
-            searchResolvers.push(res);
+            searchResolvers.push(res as (v: unknown) => void);
           }
         }),
     );
@@ -622,7 +622,7 @@ describe('ArchivePanel restore refresh invalidated by direct Open', () => {
     let restoreReject!: (e: Error) => void;
     const searchResolvers: Array<(v: unknown) => void> = [];
     mockedSearch.mockImplementation(
-      () => new Promise((res) => { searchResolvers.push(res); }),
+      () => new Promise((res) => { searchResolvers.push(res as (v: unknown) => void); }),
     );
     mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
     mockedRestore.mockImplementation(

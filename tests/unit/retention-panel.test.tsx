@@ -772,7 +772,7 @@ describe('RetentionPanel out-of-order hold reads', () => {
     mockedSurfaces.mockImplementation(
       () =>
         new Promise((res) => {
-          resolvers.push(res);
+          resolvers.push(res as (v: unknown) => void);
         }),
     );
     await act(async () => root.render(createElement(RetentionPanel, { projectId: PROJECT_ID })));
