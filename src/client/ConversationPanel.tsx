@@ -36,7 +36,12 @@ interface Props {
   /** Board-held pending draft newer than the durable one; wins on mount
    *  so an unmount inside the autosave window does not lose typed text. */
   initialDraft?: string;
+  /** Base revision the pending draft was typed against. */
+  initialDraftRevision?: number;
   onDraftChange?: (text: string, revision: number) => void;
+  /** Fired when a draft version is acknowledged (autosave success or
+   *  queue) so Board can retire only that exact pending version. */
+  onDraftSaved?: (text: string) => void;
 }
 
 export function ConversationPanel({
@@ -44,7 +49,9 @@ export function ConversationPanel({
   cardId,
   purpose = 'follow-up',
   initialDraft,
+  initialDraftRevision,
   onDraftChange,
+  onDraftSaved,
 }: Props): JSX.Element {
   const [entries, setEntries] = useState<ConversationEntry[]>([]);
   const [text, setText] = useState('');
@@ -112,6 +119,11 @@ export function ConversationPanel({
     // Switching project/card restores that card's durable draft; the
     // composer text is replaced only by the restored draft, never by a
     // history reload ("Jump to latest preserves a typed draft").
+    // Hydrate once per destination: capture the pending draft at effect
+    // start so a parent rerender passing a changed initialDraft cannot
+    // re-run this effect, reset dirty state, or cancel autosave.
+    const pendingDraft = initialDraft;
+    const pendingRevision = initialDraftRevision;
     let cancelled = false;
     draftGenerationRef.current += 1;
     setDraftReady(false);
@@ -131,12 +143,28 @@ export function ConversationPanel({
         }
         const restored: DraftRecord | null = draft;
         // A Board-held pending draft is newer than the durable one and
-        // survives an unmount inside the autosave window.
-        const body = initialDraft ?? restored?.body ?? '';
+        // survives an unmount inside the autosave window. Preserve body
+        // and base revision together: resume autosave only on a match;
+        // on mismatch keep the text but surface a conflict and do not
+        // submit against the newer durable revision.
+        const body = pendingDraft ?? restored?.body ?? '';
         setText(body);
         textRef.current = body;
         setRevision(restored?.revision ?? 0);
         revisionRef.current = restored?.revision ?? 0;
+        if (
+          pendingDraft !== undefined &&
+          pendingRevision !== undefined &&
+          pendingRevision === (restored?.revision ?? 0)
+        ) {
+          setStatus('unsaved');
+        } else if (
+          pendingDraft !== undefined &&
+          pendingRevision !== undefined &&
+          pendingRevision !== (restored?.revision ?? 0)
+        ) {
+          setStatus('changed-elsewhere');
+        }
         setDraftReady(true);
       } catch {
         if (!cancelled) {
@@ -159,7 +187,7 @@ export function ConversationPanel({
     return (): void => {
       cancelled = true;
     };
-  }, [projectId, cardId, purpose, initialDraft, loadHistory, loadQueued, loadAttachments]);
+  }, [projectId, cardId, purpose, loadHistory, loadQueued, loadAttachments]);
 
   useEffect(() => {
     if (status !== 'unsaved') {
@@ -176,6 +204,9 @@ export function ConversationPanel({
           }
           revisionRef.current = draft.revision;
           setRevision(draft.revision);
+          if (textRef.current === submittedBody) {
+            onDraftSaved?.(submittedBody);
+          }
           // A stale success must not mark newer edits (insert/undo/manual)
           // as saved: advance the revision but stay dirty so a new
           // autosave timer fires for the latest body.
@@ -210,6 +241,7 @@ export function ConversationPanel({
     setUndoStack(next);
     textRef.current = next.text;
     setText(next.text);
+    onDraftChange?.(next.text, revisionRef.current);
     setStatus('unsaved');
     setUndoValid(true);
     setInsertPreview(
@@ -226,6 +258,7 @@ export function ConversationPanel({
     setUndoStack(prev);
     textRef.current = prev.text;
     setText(prev.text);
+    onDraftChange?.(prev.text, revisionRef.current);
     setStatus('unsaved');
     setInsertPreview('Insertion undone.');
     requestAnimationFrame(() => textareaRef.current?.setSelectionRange(prev.cursor, prev.cursor));
@@ -384,6 +417,7 @@ export function ConversationPanel({
                 setRevision(0);
                 revisionRef.current = 0;
                 setStatus('idle');
+                onDraftSaved?.(submittedBody);
               }
               // Reconcile: a draft save that landed after the enqueue
               // transaction would have recreated the queued text; discard

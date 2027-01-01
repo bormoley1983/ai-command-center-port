@@ -215,7 +215,9 @@ export function Board(): JSX.Element {
   // S12: pending ConversationPanel drafts held in Board so an archived
   // refresh unmounting the panel inside the 500ms autosave window
   // cannot lose typed text; restored via initialDraft on remount.
-  const pendingConversationDraftsRef = useRef(new Map<number, string>());
+  const pendingConversationDraftsRef = useRef(
+    new Map<number, { text: string; revision: number }>(),
+  );
   const draftRevisionsRef = useRef(new Map<number, number>());
   const dirtyDraftsRef = useRef(new Set<number>());
 
@@ -1656,9 +1658,24 @@ export function Board(): JSX.Element {
                 <ConversationPanel
                   projectId={cardDetail.card.projectId}
                   cardId={cardDetail.card.id}
-                  initialDraft={pendingConversationDraftsRef.current.get(cardDetail.card.id)}
-                  onDraftChange={(text) => {
-                    pendingConversationDraftsRef.current.set(cardDetail.card.id, text);
+                  initialDraft={pendingConversationDraftsRef.current.get(cardDetail.card.id)?.text}
+                  initialDraftRevision={
+                    pendingConversationDraftsRef.current.get(cardDetail.card.id)?.revision
+                  }
+                  onDraftChange={(text, revision) => {
+                    pendingConversationDraftsRef.current.set(cardDetail.card.id, {
+                      text,
+                      revision,
+                    });
+                  }}
+                  onDraftSaved={(text) => {
+                    // Retire only the acknowledged version; newer typing
+                    // stored after the save must survive.
+                    if (
+                      pendingConversationDraftsRef.current.get(cardDetail.card.id)?.text === text
+                    ) {
+                      pendingConversationDraftsRef.current.delete(cardDetail.card.id);
+                    }
                   }}
                 />
 

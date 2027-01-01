@@ -1463,4 +1463,47 @@ describe('ConversationPanel typing while enqueue pending', () => {
     await flush();
     expect(container.querySelector('textarea')!.value).toBe('typed-in-window');
   });
+  it('S12: matching pending revision resumes autosave and retires on acknowledgement', async () => {
+    const onDraftSaved = vi.fn();
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        createElement(ConversationPanel, {
+          projectId: 1,
+          cardId: 2,
+          initialDraft: 'typed-in-window',
+          initialDraftRevision: 3,
+          onDraftSaved,
+        }),
+      );
+    });
+    await flush();
+    expect(container.querySelector('textarea')!.value).toBe('typed-in-window');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(api.saveDraft).toHaveBeenCalledWith(1, 2, 'follow-up', 'typed-in-window', 3);
+    expect(onDraftSaved).toHaveBeenCalledWith('typed-in-window');
+  });
+  it('S12: mismatched pending revision keeps text, shows conflict, never autosaves', async () => {
+    vi.mocked(api.saveDraft).mockClear();
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        createElement(ConversationPanel, {
+          projectId: 1,
+          cardId: 2,
+          initialDraft: 'typed-in-window',
+          initialDraftRevision: 4,
+        }),
+      );
+    });
+    await flush();
+    expect(container.querySelector('textarea')!.value).toBe('typed-in-window');
+    expect(container.textContent).toContain('Changed elsewhere');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 650));
+    });
+    expect(api.saveDraft).not.toHaveBeenCalled();
+  });
 });

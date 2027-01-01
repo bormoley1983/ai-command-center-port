@@ -55,7 +55,11 @@ test('archive then restore returns to the same card page via archive lookup', as
   });
   expect(archived.ok(), await archived.text()).toBeTruthy();
 
-  // The open view now 404s: missing-card archive lookup appears.
+  // The open view now sees the archived card (confirmed GET):
+  // missing-card archive lookup appears.
+  const gone = await page.request.get(`/api/v1/cards/${cardId}`);
+  expect(gone.ok(), await gone.text()).toBeTruthy();
+  expect((await gone.json()).card.archived).toBe(true);
   const lookup = page.getByTestId('missing-card-lookup');
   await expect(lookup).toBeVisible({ timeout: 15_000 });
   await lookup.getByLabel('Archive search').fill(title);
@@ -66,6 +70,71 @@ test('archive then restore returns to the same card page via archive lookup', as
   // Restored: same card/result page returns.
   await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('card-detail-title')).toHaveText(title);
+});
+
+test('genuine card GET 404 surfaces the missing-card lookup', async ({ page }) => {
+  await signIn(page);
+  const project = createNonGitProject(sandbox);
+  await ensureProjectWithPrefix(page, 'e2e-s12-404-', project.path);
+  const title = `S12 404 ${randomUUID().slice(0, 8)}`;
+  await page.getByTestId('new-title').fill(title);
+  await page.getByTestId('new-details').fill('S12 lifecycle details');
+  await page.getByTestId('create-card-button').click();
+  const card = page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  const cardId = Number((await card.getAttribute('data-testid'))!.replace('card-', ''));
+  // Force the detail GET to 404 (removed card): Board must offer the
+  // archive lookup rather than stranding on stale content.
+  await page.route(`**/api/v1/cards/${cardId}`, async (route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        status: 404,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Card not found' }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await card.click();
+  await expect(page.getByTestId('missing-card-lookup')).toBeVisible({ timeout: 15_000 });
+  await page.unroute(`**/api/v1/cards/${cardId}`);
+});
+
+test('stale restore is refused once, hit invalidated, fresh search restores', async ({ page }) => {
+  await signIn(page);
+  const title = await openMissingCardLookup(page, 'e2e-s12-stale-');
+  const lookup = page.getByTestId('missing-card-lookup');
+  await lookup.getByLabel('Archive search').fill(title);
+  await lookup.getByRole('button', { name: 'Search archive' }).click();
+  await expect(lookup).toContainText(title);
+  // First restore attempt fails with a stale-revision 409 (archive
+  // revision moved after search): exactly one mutation, no auto-retry,
+  // hit invalidated so the stale revision cannot be retried.
+  let restoreAttempts = 0;
+  await page.route('**/api/v1/cards/*/restore', async (route) => {
+    restoreAttempts += 1;
+    if (restoreAttempts === 1) {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Stale revision' }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await lookup.getByRole('button', { name: 'Restore' }).click();
+  await expect(lookup).toContainText('Search again');
+  expect(restoreAttempts).toBe(1);
+  await expect(lookup.getByRole('button', { name: 'Restore' })).toHaveCount(0);
+  // Fresh search + confirmed restore returns to the same card page.
+  await lookup.getByRole('button', { name: 'Search archive' }).click();
+  await expect(lookup).toContainText(title);
+  await lookup.getByRole('button', { name: 'Restore' }).click();
+  await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('card-detail-title')).toHaveText(title);
+  await page.unroute('**/api/v1/cards/*/restore');
 });
 
 /** Create, complete and archive a card while its detail is open, so
