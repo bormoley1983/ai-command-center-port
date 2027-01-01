@@ -24,6 +24,7 @@
  * touches the shared default E2E database.
  */
 import { expect, test, type Page } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
 import { randomUUID } from 'node:crypto';
 import { E2E_DB_PATH } from './paths.js';
 import { signIn } from './helpers.js';
@@ -266,4 +267,44 @@ test('S13: duplicate decision activation while first is pending submits once', a
   release();
   await expect(page.getByTestId('run-detail-state')).toHaveText('Accepted', { timeout: 15000 });
   await page.unroute(`**/api/v1/runs/${seeded.runId}/acceptance`);
+});
+
+test('S13: keyboard conflict flow, no overflow, axe clean at 1440/768/390/320', async ({
+  context,
+}) => {
+  for (const width of [1440, 768, 390, 320]) {
+    const suffix = randomUUID().slice(0, 8);
+    const seeded = seedAwaitingAcceptance(suffix, `s13 vp ${width} ${suffix}`);
+    const page = await context.newPage();
+    await page.setViewportSize({ width, height: 900 });
+    if (width === 1440) {
+      await signIn(page);
+    } else {
+      await page.goto('/');
+      await expect(page.getByTestId('shell-header')).toBeVisible({ timeout: 15000 });
+    }
+    await openRun(page, seeded);
+    const replacement = replaceProposal(seeded.runId, `s13 vp B ${width} ${suffix}`);
+    await openRun(page, { ...seeded, proposalDigest: replacement.proposalDigest });
+    // Keyboard: focus picker, move to superseded entry, warning takes focus.
+    await page.getByTestId('review-proposal-picker').focus();
+    await page.keyboard.press('ArrowUp');
+    await expect(page.getByTestId('review-superseded-warning')).toBeVisible();
+    await expect(page.getByTestId('review-superseded-warning')).toBeFocused();
+    // Return to picker by keyboard (Shift+Tab from warning region lands on picker in DOM order before warning).
+    await page.keyboard.press('Shift+Tab');
+    // Fresh confirmation still required on the current revision.
+    await page
+      .getByTestId('review-proposal-picker')
+      .selectOption({ value: replacement.proposalId });
+    await expect(page.getByTestId('review-accept-confirm')).not.toBeChecked();
+    const reviewOverflow = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="review-surface"]');
+      return el ? el.scrollWidth - el.clientWidth : 0;
+    });
+    expect(reviewOverflow).toBeLessThanOrEqual(0);
+    const axe = await new AxeBuilder({ page }).include('[data-testid="review-surface"]').analyze();
+    expect(axe.violations).toEqual([]);
+    await page.close();
+  }
 });
