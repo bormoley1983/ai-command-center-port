@@ -138,7 +138,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
       }
     };
     window.addEventListener('retention-holds-refresh', onRefresh);
-    return () => window.removeEventListener('retention-holds-refresh', onRefresh);
+    return (): void => window.removeEventListener('retention-holds-refresh', onRefresh);
   }, [projectId]);
 
   // (Re)load the project-scoped state when the selection changes: the

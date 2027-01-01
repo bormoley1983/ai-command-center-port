@@ -618,7 +618,13 @@ describe('ArchivePanel superseded restore refresh', () => {
 });
 
 describe('ArchivePanel restore refresh invalidated by direct Open', () => {
-  async function setupDeferredRestore() {
+  async function setupDeferredRestore(): Promise<{
+    opens: HTMLButtonElement[];
+    restoring: Promise<void>;
+    searchResolvers: Array<(v: unknown) => void>;
+    resolve: (v: unknown) => void;
+    reject: (e: Error) => void;
+  }> {
     let restoreResolve!: (v: { restored: unknown; duplicate: boolean }) => void;
     let restoreReject!: (e: Error) => void;
     const searchResolvers: Array<(v: unknown) => void> = [];
@@ -651,8 +657,8 @@ describe('ArchivePanel restore refresh invalidated by direct Open', () => {
       opens,
       restoring,
       searchResolvers,
-      resolve: (v: unknown) => restoreResolve(v as never),
-      reject: (e: Error) => restoreReject(e),
+      resolve: (v: unknown): void => restoreResolve(v as never),
+      reject: (e: Error): void => restoreReject(e),
     };
   }
 
