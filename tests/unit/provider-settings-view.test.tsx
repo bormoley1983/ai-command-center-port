@@ -63,6 +63,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function setSelect(testid: string, value: string): void {
+  const el = container.querySelector(`[data-testid="${testid}"]`) as HTMLSelectElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+  setter.call(el, value);
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
 describe('ProviderSettings', () => {
   it('discovers saved settings and shows both CLIs disabled', async () => {
     handler = async (url): Promise<Response> =>
@@ -224,6 +230,8 @@ describe('ProviderSettings', () => {
     vi.stubGlobal('fetch', handler as unknown as typeof fetch);
     render();
     await flush();
+    // Probe the draft alias the denial refers to.
+    await act(async () => setSelect('provider-role-worker', 'local-b'));
     await act(async () => {
       (
         container.querySelector('[data-testid="provider-test-button"]') as HTMLButtonElement
@@ -629,5 +637,127 @@ describe('ProviderSettings', () => {
       await Promise.resolve();
     });
     expect(container.textContent).toContain('is not permitted');
+  });
+
+  it('S09: role-matrix probe denial is shown adjacent to the role control', async () => {
+    handler = async (url): Promise<Response> =>
+      url.includes('probe')
+        ? json({
+            endpoint: settings.endpoint,
+            probedAt: 't',
+            allRolesPermitted: false,
+            extraAliasGates: [],
+            checks: [],
+            roles: [
+              {
+                role: 'worker',
+                alias: 'local-a',
+                classification: 'local',
+                aliasAvailable: false,
+                localOnlyAllowed: true,
+                permitted: false,
+                denialReason: 'alias not offered',
+              },
+            ],
+          })
+        : url.includes('availability')
+          ? json(availability)
+          : json({ settings, hasApiKey: true });
+    vi.stubGlobal('fetch', handler as unknown as typeof fetch);
+    render();
+    await flush();
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="provider-test-button"]') as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const select = container.querySelector('[data-testid="provider-role-worker"]');
+    expect(select).not.toBeNull();
+    const row = select?.closest('[data-testid="provider-role-row-worker"]');
+    expect(row?.querySelector('[data-testid="provider-role-error-worker"]')?.textContent).toContain(
+      'alias not offered',
+    );
+    expect(select?.getAttribute('aria-describedby')).toContain('provider-role-error-worker');
+  });
+
+  it('S09: failed probe (HTTP error) retains entered endpoint and model', async () => {
+    handler = async (url): Promise<Response> =>
+      url.includes('probe')
+        ? json({ code: 'x', message: 'probe boom' }, false, 502)
+        : url.includes('availability')
+          ? json(availability)
+          : json({ settings, hasApiKey: true });
+    vi.stubGlobal('fetch', handler as unknown as typeof fetch);
+    render();
+    await flush();
+    const input = container.querySelector('[data-testid="provider-endpoint"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, 'http://127.0.0.1:4999');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="provider-test-button"]') as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      (container.querySelector('[data-testid="provider-endpoint"]') as HTMLInputElement).value,
+    ).toBe('http://127.0.0.1:4999');
+    expect(container.textContent).toContain('Test failed');
+  });
+
+  it('S09: role-matrix edits are saved, not discarded', async () => {
+    let putBody: unknown = null;
+    handler = async (url, init): Promise<Response> => {
+      if (init?.method === 'PUT') {
+        putBody = JSON.parse(String(init.body));
+        return json({
+          settings: {
+            ...settings,
+            roleOverrides: (putBody as { roleOverrides: unknown }).roleOverrides,
+          },
+          duplicate: false,
+        });
+      }
+      return url.includes('availability')
+        ? json(availability)
+        : json({
+            settings: {
+              ...settings,
+              models: [
+                { alias: 'local-a', classification: 'local', operatorConfirmedLocal: true },
+                { alias: 'local-b', classification: 'local', operatorConfirmedLocal: true },
+              ],
+            },
+            hasApiKey: true,
+          });
+    };
+    vi.stubGlobal('fetch', handler as unknown as typeof fetch);
+    render();
+    await flush();
+    const select = container.querySelector(
+      '[data-testid="provider-role-worker"]',
+    ) as HTMLSelectElement;
+    expect(select).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+      setter.call(select, 'local-b');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="provider-save-button"]') as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect((putBody as { roleOverrides: Record<string, string> }).roleOverrides.worker).toBe(
+      'local-b',
+    );
   });
 });
