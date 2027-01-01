@@ -68,16 +68,64 @@ test('archive then restore returns to the same card page via archive lookup', as
   await expect(page.getByTestId('card-detail-title')).toHaveText(title);
 });
 
+/** Create, complete and archive a card while its detail is open, so
+ *  the view surfaces the missing-card lookup. */
+async function openMissingCardLookup(page: Page, prefix: string): Promise<string> {
+  const project = createNonGitProject(sandbox);
+  await ensureProjectWithPrefix(page, prefix, project.path);
+  const title = `S12 ${prefix} ${randomUUID().slice(0, 8)}`;
+  await page.getByTestId('new-title').fill(title);
+  await page.getByTestId('new-details').fill('S12 lifecycle details');
+  await page.getByTestId('create-card-button').click();
+  const card = page.getByTestId('default-area').getByRole('button', { name: new RegExp(title) });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  const cardId = Number((await card.getAttribute('data-testid'))!.replace('card-', ''));
+  await card.click();
+  await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });
+  for (const [status, expectedRevision] of [
+    ['in_progress', 1],
+    ['done', 2],
+  ] as const) {
+    const step = await page.request.patch(`/api/v1/cards/${cardId}`, {
+      data: { status, expectedRevision },
+      headers: { [CSRF_HEADER_NAME]: await csrf(page), 'idempotency-key': randomUUID() },
+    });
+    expect(step.ok(), await step.text()).toBeTruthy();
+  }
+  const archived = await page.request.post(`/api/v1/cards/${cardId}/archive`, {
+    data: { expectedRevision: 3 },
+    headers: { [CSRF_HEADER_NAME]: await csrf(page), 'idempotency-key': randomUUID() },
+  });
+  expect(archived.ok(), await archived.text()).toBeTruthy();
+  const lookup = page.getByTestId('missing-card-lookup');
+  await expect(lookup).toBeVisible({ timeout: 15_000 });
+  return title;
+}
+
 for (const width of [1440, 768, 390, 320]) {
-  test(`workspace lifecycle axe + keyboard at ${width}px`, async ({ page }) => {
+  test(`missing-card lookup axe + keyboard restore at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await signIn(page);
-    const project = createNonGitProject(sandbox);
-    await ensureProjectWithPrefix(page, `e2e-s12-axe-${width}-`, project.path);
-    await expect(page.getByTestId('board-view')).toBeVisible({ timeout: 15_000 });
-    const results = await new AxeBuilder({ page }).analyze();
-    expect(results.violations).toEqual([]);
+    const title = await openMissingCardLookup(page, `e2e-s12-${width}-`);
+    const lookup = page.getByTestId('missing-card-lookup');
+    // axe with the lookup itself visible (not just the empty board).
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+    // Keyboard-only: focus the search field, type, activate Search and
+    // Restore by Enter, then confirm the same card page returns.
+    await lookup.getByLabel('Archive search').focus();
+    await expect(lookup.getByLabel('Archive search')).toBeFocused();
+    await page.keyboard.type(title);
     await page.keyboard.press('Tab');
-    expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('BUTTON');
+    await expect(lookup.getByRole('button', { name: 'Search archive' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(lookup).toContainText(title);
+    await lookup.getByRole('button', { name: 'Restore' }).focus();
+    await expect(lookup.getByRole('button', { name: 'Restore' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('card-detail-title')).toHaveText(title);
+    // Restore is revision-bound server-side (hit revision + archive
+    // revision); success proves the current revision was used.
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   });
 }
