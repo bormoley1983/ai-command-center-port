@@ -286,9 +286,15 @@ test('S13: keyboard conflict flow, no overflow, axe clean at 1440/768/390/320', 
     await openRun(page, seeded);
     const replacement = replaceProposal(seeded.runId, `s13 vp B ${width} ${suffix}`);
     await openRun(page, { ...seeded, proposalDigest: replacement.proposalDigest });
+    // Wait for the settled picker state (both proposals loaded, current
+    // selected) before driving it: a polling refresh can remount the
+    // picker transiently, and a keypress landing then is lost to body.
+    const picker = page.getByTestId('review-proposal-picker');
+    await expect(picker.locator('option')).toHaveCount(2);
+    await expect(picker).toHaveValue(replacement.proposalId);
     // Keyboard: focus picker, move to superseded entry, warning takes focus.
-    await page.getByTestId('review-proposal-picker').focus();
-    await page.keyboard.press('ArrowUp');
+    await picker.press('ArrowUp');
+    await expect(picker).toHaveValue(seeded.proposalId);
     await expect(page.getByTestId('review-superseded-warning')).toBeVisible();
     await expect(page.getByTestId('review-superseded-warning')).toBeFocused();
     // Warning-state checks run while the warning is visible.
@@ -303,8 +309,9 @@ test('S13: keyboard conflict flow, no overflow, axe clean at 1440/768/390/320', 
     expect(warningAxe.violations).toEqual([]);
     // Return to picker by keyboard, then ArrowDown back to the current revision.
     await page.keyboard.press('Shift+Tab');
-    await expect(page.getByTestId('review-proposal-picker')).toBeFocused();
-    await page.keyboard.press('ArrowDown');
+    await expect(picker).toBeFocused();
+    await picker.press('ArrowDown');
+    await expect(picker).toHaveValue(replacement.proposalId);
     await expect(page.getByTestId('review-superseded-warning')).toHaveCount(0);
     await expect(page.getByTestId('review-digest')).toContainText(replacement.proposalDigest);
     // Fresh confirmation still required on the current revision.
