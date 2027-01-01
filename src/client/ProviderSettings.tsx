@@ -42,18 +42,25 @@ export function ProviderSettings(): JSX.Element {
   const probeGeneration = useRef(0);
   const saveKey = useRef<string | null>(null);
   const loadedSettings = useRef<Settings | null>(null);
-  const liveForm = useRef({ revision: 0, endpoint: '', defaultModel: '' });
-  liveForm.current = { revision: settings?.revision ?? 0, endpoint, defaultModel };
-  const ownerKey = (): string =>
-    JSON.stringify([
-      liveForm.current.revision,
-      liveForm.current.endpoint,
-      liveForm.current.defaultModel,
-      alias,
-      classification,
-      confirmedLocal,
-      roleOverrides,
-    ]);
+  const liveForm = useRef({
+    revision: 0,
+    endpoint: '',
+    defaultModel: '',
+    alias: '',
+    classification: 'local' as typeof classification,
+    confirmedLocal: true,
+    roleOverrides: {} as Partial<Record<ProviderRole, string>>,
+  });
+  liveForm.current = {
+    revision: settings?.revision ?? 0,
+    endpoint,
+    defaultModel,
+    alias,
+    classification,
+    confirmedLocal,
+    roleOverrides,
+  };
+  const ownerKey = (): string => JSON.stringify(Object.values(liveForm.current));
 
   useEffect(() => {
     let cancelled = false;
@@ -92,6 +99,8 @@ export function ProviderSettings(): JSX.Element {
   const markDirty = (): void => {
     setDirty(true);
     saveKey.current = null;
+    // Any edit invalidates the last probe verdict and its inline errors.
+    setProbe(null);
   };
 
   const handleProbe = async (): Promise<void> => {
@@ -143,7 +152,9 @@ export function ProviderSettings(): JSX.Element {
         endpoint: endpoint.trim(),
         defaultModel: defaultModel.trim(),
         models,
-        roleOverrides,
+        roleOverrides: Object.fromEntries(
+          Object.entries(roleOverrides).filter(([, v]) => Boolean(v)),
+        ) as Partial<Record<ProviderRole, string>>,
         reviewerAlternatives: base?.reviewerAlternatives ?? [],
         ...(base?.retryConfig ? { retryConfig: base.retryConfig } : {}),
         expectedRevision: settings?.revision ?? 0,
@@ -271,19 +282,20 @@ export function ProviderSettings(): JSX.Element {
             const errorId = `provider-role-error-${role}`;
             return (
               <div key={role} data-testid={`provider-role-row-${role}`}>
-                \n{' '}
                 <label>
                   {role}
                   <select
                     data-testid={`provider-role-${role}`}
                     aria-describedby={denial ? errorId : undefined}
-                    value={roleOverrides[role] ?? defaultModel}
+                    value={roleOverrides[role] ?? ''}
                     onChange={(e) => {
                       setRoleOverrides((prev) => ({ ...prev, [role]: e.target.value }));
                       markDirty();
                     }}
                   >
-                    <option value="">{defaultModel || 'Default model'}</option>
+                    <option value="">
+                      {defaultModel ? `Default (${defaultModel})` : 'Default model'}
+                    </option>
                     {(settings?.models ?? []).map((m) => (
                       <option key={m.alias} value={m.alias}>
                         {m.alias}
