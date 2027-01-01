@@ -291,20 +291,24 @@ test('S13: keyboard conflict flow, no overflow, axe clean at 1440/768/390/320', 
     await page.keyboard.press('ArrowUp');
     await expect(page.getByTestId('review-superseded-warning')).toBeVisible();
     await expect(page.getByTestId('review-superseded-warning')).toBeFocused();
-    // Return to picker by keyboard (Shift+Tab from warning region lands on picker in DOM order before warning).
-    await page.keyboard.press('Shift+Tab');
-    // Fresh confirmation still required on the current revision.
-    await page
-      .getByTestId('review-proposal-picker')
-      .selectOption({ value: replacement.proposalId });
-    await expect(page.getByTestId('review-accept-confirm')).not.toBeChecked();
-    const reviewOverflow = await page.evaluate(() => {
+    // Warning-state checks run while the warning is visible.
+    const warningOverflow = await page.evaluate(() => {
       const el = document.querySelector('[data-testid="review-surface"]');
       return el ? el.scrollWidth - el.clientWidth : 0;
     });
-    expect(reviewOverflow).toBeLessThanOrEqual(0);
-    const axe = await new AxeBuilder({ page }).include('[data-testid="review-surface"]').analyze();
-    expect(axe.violations).toEqual([]);
+    expect(warningOverflow).toBeLessThanOrEqual(0);
+    const warningAxe = await new AxeBuilder({ page })
+      .include('[data-testid="review-surface"]')
+      .analyze();
+    expect(warningAxe.violations).toEqual([]);
+    // Return to picker by keyboard, then ArrowDown back to the current revision.
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.getByTestId('review-proposal-picker')).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(page.getByTestId('review-superseded-warning')).toHaveCount(0);
+    await expect(page.getByTestId('review-digest')).toContainText(replacement.proposalDigest);
+    // Fresh confirmation still required on the current revision.
+    await expect(page.getByTestId('review-accept-confirm')).not.toBeChecked();
     await page.close();
   }
 });

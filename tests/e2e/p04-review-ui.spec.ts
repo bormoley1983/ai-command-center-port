@@ -24,6 +24,7 @@
  * touches the shared default E2E database.
  */
 import { expect, test, type Page } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
 import { randomUUID } from 'node:crypto';
 import { E2E_DB_PATH } from './paths.js';
 import { signIn } from './helpers.js';
@@ -332,6 +333,17 @@ test('P04 two-tab: stale acceptance refused, history preserved, fresh analysis a
     await route.continue();
   });
   await expect(tab1.getByTestId('review-stale')).toBeVisible({ timeout: 15_000 });
+  // Stale-alert state: scoped overflow + axe while the alert is visible.
+  expect(
+    await tab1.evaluate(() => {
+      const el = document.querySelector('[data-testid="review-surface"]');
+      return el ? el.scrollWidth - el.clientWidth : 0;
+    }),
+  ).toBeLessThanOrEqual(0);
+  const staleAxe = await new AxeBuilder({ page: tab1 })
+    .include('[data-testid="review-surface"]')
+    .analyze();
+  expect(staleAxe.violations).toEqual([]);
   expect(await tab1.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? '')).toBe(
     'review-stale',
   );
