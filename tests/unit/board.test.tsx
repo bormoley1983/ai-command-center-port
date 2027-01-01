@@ -2413,6 +2413,22 @@ describe('card screen (K11)', () => {
     expect(container.textContent).toContain('This card is done.');
   });
 
+  it('respects keyboard navigation while the card detail is still loading', async () => {
+    state.deferCardDetailsFor = 10;
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    const add = byTestId('add-project-button')!;
+    add.focus();
+    for (const resolve of pendingCardDetailResolvers) {
+      resolve(state.cardById[10]!);
+    }
+    await settle();
+    expect(byTestId('back-to-board')).not.toBeNull();
+    expect(document.activeElement).toBe(add);
+  });
+
   it('renders attempt history and the attempt controls', async () => {
     renderBoard();
     await settle();
@@ -2420,6 +2436,8 @@ describe('card screen (K11)', () => {
     await settle();
     expect(byTestId('attempt-20')).not.toBeNull();
     expect(text('attempt-20')).toContain('running');
+    expect(byTestId('card-detail-status')?.getAttribute('role')).toBe('status');
+    expect(byTestId('attempt-20')?.parentElement?.getAttribute('aria-live')).toBe('polite');
     // A running attempt exposes the finish controls.
     expect(byTestId('finish-controls')).not.toBeNull();
     expect(byTestId('finish-succeeded-20')).not.toBeNull();

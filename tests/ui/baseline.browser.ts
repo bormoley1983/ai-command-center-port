@@ -191,6 +191,7 @@ for (const width of [1440, 768, 390, 320]) {
         '/api/v1/cards/11/history': { entries: [], hasMore: false, nextBeforeSeq: null },
         '/api/v1/cards/11/drafts/follow-up': { draft: null },
         '/api/v1/cards/11/messages': { messages: [] },
+        '/api/v1/preferences/saved-replies': { savedReplies: [] },
         // P08 D3c: attachment list loads on mount for the visible card.
         '/api/v1/cards/11/attachments': { attachments: [] },
         '/api/v1/events': { events: [], nextCursor: 0 },
@@ -442,7 +443,7 @@ for (const width of [1440, 768, 390, 320]) {
     await page.getByTestId('retention-preview-button').press('Enter');
     const trigger = page.getByTestId('retention-delete-button');
     await expect(trigger).toBeVisible();
-    await page.getByTestId('retention-preview-button').focus();
+    await expect(page.getByTestId('retention-preview-button')).toBeFocused();
     await page.keyboard.press('Tab');
     await expect(trigger).toBeFocused();
     await page.keyboard.press('Enter');
@@ -469,6 +470,55 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(page.getByTestId('run-detail-state')).toHaveRole('status');
     await page.getByTestId('back-to-board').press('Enter');
     await expect(page.getByTestId('card-11')).toBeFocused();
+
+    const destination = 'src/' + 'component'.repeat(20) + '.ts';
+    detail = {
+      ...run,
+      run: { ...run.run, state: 'awaiting_plan_approval', stateVersion: 3 },
+      planRevisions: [
+        {
+          id: 101,
+          runId: run.run.id,
+          revision: 2,
+          schemaVersion: 1,
+          goal: 'Verify the complete release plan before approval',
+          steps: ['prepare', 'validate', 'report'].map((name) => ({
+            kind: 'files',
+            changes: [
+              {
+                operation: 'move',
+                path: name + '/before.ts',
+                destination: name + '/' + destination,
+              },
+            ],
+            dependencies: [],
+            checkResources: [],
+            checkFiles: [],
+            checks: '',
+            reason: 'Keep the destination visible when checking this revision',
+          })),
+          roleAssignments: {
+            coordinator: 'fixture',
+            worker: 'fixture',
+            reviewer: 'fixture-reviewer',
+          },
+          readScope: ['src/'],
+          commands: [],
+          createdAt: timestamp,
+          frozen: false,
+          frozenAt: null,
+        },
+      ],
+    };
+    await page.reload();
+    await page.getByTestId('card-11').press('Enter');
+    await capture('plan-approval', 'approve-plan');
+    await expect(page.getByTestId('plan-step-2')).toContainText('report/' + destination);
+    await page.getByTestId('approve-plan').focus();
+    await page.keyboard.press('Tab');
+    await expect(page.getByTestId('reject-plan')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(page.getByTestId('reject-terminate-plan')).toBeFocused();
 
     // Load each authoritative snapshot independently. No grant or execution is submitted.
     detail = {

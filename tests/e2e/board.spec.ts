@@ -75,12 +75,64 @@ test('registers a Git fixture AND a non-Git directory through the UI (F2 review 
 
   // A SECOND workspace registers through the Add project action — no
   // API detour (F2 review finding 1: the form must stay reachable).
+  const add = page.getByTestId('add-project-button');
+  await page.getByTestId('project-select').focus();
+  await page.keyboard.press('Tab');
+  await expect(add).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('reg-path')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId('reg-alias')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId('cancel-register-button')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(add).toBeFocused();
+
   const nonGit = createNonGitProject(sandbox, 3);
-  await page.getByTestId('add-project-button').click();
+  await page.keyboard.press('Enter');
   await expect(page.getByTestId('registration-panel')).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId('reg-path').fill(nonGit.path);
-  await page.getByTestId('reg-alias').fill(`e2e-plain-${randomUUID().slice(0, 8)}`);
-  await page.getByTestId('register-button').click();
+  await expect(page.getByTestId('reg-path')).toBeFocused();
+  await page.keyboard.insertText(nonGit.path);
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId('reg-alias')).toBeFocused();
+  await page.keyboard.insertText(`e2e-plain-${randomUUID().slice(0, 8)}`);
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId('register-button')).toBeFocused();
+  // Hold the first registration to exercise the busy guard, then lose
+  // its response. The retry must recover the same server-side mutation.
+  const registrations: string[] = [];
+  let release = (): void => {};
+  const firstResponse = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/v1/projects', async (route) => {
+    if (route.request().method() !== 'POST') {
+      return route.continue();
+    }
+    registrations.push(route.request().headers()['idempotency-key'] ?? '');
+    if (registrations.length !== 1) {
+      return route.continue();
+    }
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    await firstResponse;
+    await route.abort('failed');
+  });
+  try {
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('register-button')).toBeDisabled();
+    await page.keyboard.press('Enter');
+  } finally {
+    release();
+  }
+  await expect(page.getByTestId('error-strip')).toHaveRole('alert');
+  await expect(page.getByTestId('retry-mutation')).toBeFocused();
+  await expect(page.getByTestId('reg-path')).toHaveValue(nonGit.path);
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('project-select')).toBeFocused({ timeout: 15_000 });
+  expect(registrations).toHaveLength(2);
+  expect(registrations[0]).toBeTruthy();
+  expect(registrations[1]).toBe(registrations[0]);
 
   // The freshly registered project is selected; the strip recognises it
   // as non-Git.
@@ -115,10 +167,12 @@ test('creates a card, opens it, runs an attempt, and returns to the board', asyn
   await expect(page.getByTestId('card-detail-details')).toHaveText('E2E board story card');
 
   // Start an attempt; the running attempt unlocks the finish controls.
-  await page.getByTestId('start-attempt').click();
+  await page.getByTestId('start-attempt').press('Enter');
   await expect(page.getByTestId('finish-controls')).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('finish-summary').fill('e2e pass');
-  await page.getByTestId(/finish-succeeded-/).click();
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId(/finish-succeeded-/)).toBeFocused();
+  await page.keyboard.press('Enter');
 
   // The attempt finished with its summary (history on the card screen).
   const attempt = page.locator('[data-testid^="attempt-"]').first();

@@ -136,6 +136,15 @@ async function openRetentionPanel(page: Page, alias: string): Promise<void> {
   await expect(page.getByTestId('retention-mode')).toContainText('retain', { timeout: 15_000 });
 }
 
+async function confirmWithKeyboard(page: Page): Promise<void> {
+  await expect(page.getByTestId('retention-confirm-no')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.getByTestId('retention-confirm-yes')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('retention-outcome')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('retention-preview-button')).toBeFocused();
+}
+
 test('the normal scoped workflow: preview -> confirmation shows the scope -> confirm -> success; protected + in-progress history survives', async ({
   page,
 }) => {
@@ -154,7 +163,7 @@ test('the normal scoped workflow: preview -> confirmation shows the scope -> con
   // The confirmation shows the PREVIEWED scope.
   await expect(page.getByTestId('confirm-scope')).toContainText('Deletable runs: 1');
   await expect(page.getByTestId('confirm-scope')).toContainText('never touched');
-  await page.getByTestId('retention-confirm-yes').click();
+  await confirmWithKeyboard(page);
 
   // The actual effects: the deletable run row + its 2 events + the
   // protected run's 2 event children (5 records, 2 categories) — never
@@ -233,7 +242,7 @@ test('stale confirmation: concurrent activity after the preview makes the 409 ou
   }
 
   await page.getByTestId('retention-delete-button').click();
-  await page.getByTestId('retention-confirm-yes').click();
+  await confirmWithKeyboard(page);
   await expect(page.getByTestId('retention-outcome')).toContainText('Confirmation is stale', {
     timeout: 15_000,
   });
@@ -263,7 +272,7 @@ test('protected active/unresolved history: the preview shows the exclusions with
   // (events etc.) are removed.
   await expect(page.getByTestId('confirm-scope')).toContainText('SURVIVE');
   await expect(page.getByTestId('confirm-scope')).toContainText('ARE REMOVED');
-  await page.getByTestId('retention-confirm-yes').click();
+  await confirmWithKeyboard(page);
   // The actual effects: the deletable run (1 row + 2 events) AND the
   // protected run's 2 event children = 5 records across 2 categories.
   await expect(page.getByTestId('retention-outcome')).toContainText(
@@ -342,7 +351,7 @@ test('denied (403) and partial-cleanup outcomes are visible', async ({ page }) =
     }),
   );
   await page.getByTestId('retention-delete-button').click();
-  await page.getByTestId('retention-confirm-yes').click();
+  await confirmWithKeyboard(page);
   await expect(page.getByTestId('retention-outcome')).toContainText('Deletion denied', {
     timeout: 15_000,
   });

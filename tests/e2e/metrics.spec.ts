@@ -207,14 +207,22 @@ test('a rejected filter keeps the form available (round-2 P2 regression)', async
   // An invalid from bound: the server refuses it (typed 400) — the
   // dashboard shows the alert BUT KEEPS the filter form so the user can
   // correct or clear the query without leaving and reopening the view.
-  await page.getByTestId('metrics-filter-from').fill('not-a-date');
-  await page.getByTestId('metrics-filters-apply').click();
+  await page.getByTestId('metrics-filter-project').focus();
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId('metrics-filter-from')).toBeFocused();
+  await page.keyboard.type('not-a-date');
+  await page.keyboard.press('Enter');
   await expect(page.getByTestId('metrics-error')).toBeVisible();
   await expect(page.getByTestId('metrics-filters')).toBeVisible();
   await expect(page.getByTestId('metrics-filters-clear')).toBeVisible();
+  await expect(page.getByTestId('metrics-filter-from')).toBeFocused();
+  await expect(page.getByTestId('metrics-error')).toHaveRole('alert');
   // Clearing recovers the full view — including the seeded run's row
   // (the reviewer's run-recovery verification for this scenario).
-  await page.getByTestId('metrics-filters-clear').click();
+  await page.getByTestId('metrics-filters-apply').focus();
+  await page.keyboard.press('Tab');
+  await expect(page.getByTestId('metrics-filters-clear')).toBeFocused();
+  await page.keyboard.press('Enter');
   await expect(page.getByTestId('metrics-error')).toHaveCount(0);
   await expect(
     page.locator(`[data-testid="metrics-task-row"][data-runid="${runId}"]`),

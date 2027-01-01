@@ -166,6 +166,9 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         >
           {signingOut ? 'Signing out…' : 'Sign out'}
         </button>
+        <span className="visually-hidden" role="status">
+          {signingOut ? 'Signing out…' : ''}
+        </span>
       </header>
       {logoutError !== null && (
         <p role="alert" data-testid="logout-error">

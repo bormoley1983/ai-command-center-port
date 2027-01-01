@@ -285,6 +285,19 @@ describe('App session states', () => {
 });
 
 describe('login flow', () => {
+  it('exposes the pending sign-in as polite status', async () => {
+    stubRouting({
+      [GET_SESSION]: () => jsonResponse({ status: 'anonymous' }),
+      [POST_SESSION]: () => new Promise<Response>(() => {}),
+    });
+    renderApp();
+    await flush();
+    setInput('login-username', 'operator');
+    setInput('login-password', 'fixture');
+    submitForm();
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Signing in');
+  });
+
   it('posts the CSRF header from the cookie and lands in the shell on success', async () => {
     document.cookie = `${CSRF_COOKIE_NAME}=csrf-token-abc`;
     const calls = stubRouting({
@@ -457,7 +470,7 @@ describe('login flow', () => {
 describe('logout flow', () => {
   /** Authenticated shell with a stateful session route (authenticated -> anonymous). */
   function stubAuthThenAnon(
-    routes: Record<string, (call: FetchCall, n: number) => Response>,
+    routes: Record<string, (call: FetchCall, n: number) => Response | Promise<Response>>,
   ): FetchCall[] {
     return stubRouting({
       [GET_SESSION]: (_call, callNumber) =>
@@ -469,6 +482,14 @@ describe('logout flow', () => {
       ...routes,
     });
   }
+
+  it('exposes pending sign-out as polite status', async () => {
+    stubAuthThenAnon({ [DELETE_SESSION]: () => new Promise<Response>(() => {}) });
+    renderApp();
+    await flush();
+    clickTestId('logout-button');
+    expect(container.querySelector('header [role="status"]')?.textContent).toContain('Signing out');
+  });
 
   it('204 ends at the login view', async () => {
     const calls = stubAuthThenAnon({
