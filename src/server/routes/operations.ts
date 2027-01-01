@@ -58,15 +58,13 @@ export async function operationsRoutes(
     assertCsrf(request);
     const key = request.headers['idempotency-key'];
     if (typeof key !== 'string' || key === '') {
-      return reply
-        .status(400)
-        .send({
-          ok: false,
-          error: {
-            code: 'idempotency-key-required',
-            message: 'Idempotency-Key header is required',
-          },
-        });
+      return reply.status(400).send({
+        ok: false,
+        error: {
+          code: 'idempotency-key-required',
+          message: 'Idempotency-Key header is required',
+        },
+      });
     }
     try {
       const { result } = runIdempotent(
@@ -136,15 +134,13 @@ export async function operationsRoutes(
       ? body.ledgerIds.filter((v): v is number => typeof v === 'number')
       : [];
     if (ids.length === 0) {
-      return reply
-        .status(400)
-        .send({
-          ok: false,
-          error: {
-            code: 'invalid-ledger-ids',
-            message: 'ledgerIds must be a non-empty number array',
-          },
-        });
+      return reply.status(400).send({
+        ok: false,
+        error: {
+          code: 'invalid-ledger-ids',
+          message: 'ledgerIds must be a non-empty number array',
+        },
+      });
     }
     return mutation(request, reply, 'coordinator.queue-remove', { ledgerIds: ids }, () =>
       removeQueueItems(options.db, ids, { now: options.now }),
