@@ -501,3 +501,65 @@ describe('ArchivePanel S16 second remediation', () => {
     expect(container.textContent).not.toContain('retention hold');
   });
 });
+
+describe('ArchivePanel S16 third remediation', () => {
+  it('walks 1->2->3->2->1 and failed fetches do not mutate history', async () => {
+    mockedSearch
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'c2', total: 3 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'c3', total: 3 } })
+      .mockRejectedValueOnce(new Error('page 3 flaked'))
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'c3', total: 3 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'c2', total: 3 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: 'c3', total: 3 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 3 } });
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Next page'));
+    await act(async () => clickByText('Next page')); // rejected
+    await flush();
+    await act(async () => clickByText('Next page')); // page 3 again
+    await act(async () => clickByText('Previous page')); // -> c2
+    expect(mockedSearch).toHaveBeenLastCalledWith('', 1, 'c2');
+    await act(async () => clickByText('Previous page')); // -> page 1
+    expect(mockedSearch).toHaveBeenLastCalledWith('', 1, undefined);
+  });
+
+  it('a successful search while detail is open clears the selection', async () => {
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    await act(async () => clickByText('Open'));
+    expect(container.textContent).toContain('Restore into area');
+    await act(async () => clickByText('Search archive'));
+    await flush();
+    expect(container.textContent).not.toContain('Restore into area');
+  });
+
+  it('a late restore success after changing selection does not close the newer selection', async () => {
+    let resolveRestore!: (v: unknown) => void;
+    mockedSearch.mockResolvedValue({
+      search: { hits: [HIT, { ...HIT, cardId: 9, title: 'Other' }], nextCursor: null, total: 2 },
+    });
+    mockedGetCard.mockResolvedValue({ card: HIT, attempts: [] } as never);
+    mockedRestore.mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolveRestore = res;
+        }),
+    );
+    await act(async () => root.render(createElement(ArchivePanel, { projectId: 1 })));
+    await act(async () => clickByText('Search archive'));
+    const opens = [...container.querySelectorAll('button')].filter((b) => b.textContent === 'Open');
+    await act(async () => opens[0].click());
+    const restoring = act(async () => clickByText('Restore'));
+    await act(async () => opens[1].click());
+    await act(async () => {
+      resolveRestore({ restored: {}, duplicate: false });
+    });
+    await restoring;
+    await flush();
+    expect(container.textContent).toContain('Restore into area');
+    expect(container.textContent).not.toContain('Restored card 7');
+  });
+});

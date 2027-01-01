@@ -708,6 +708,42 @@ describe('RetentionPanel — cleanup status (partial cleanup visibility)', () =>
   });
 });
 
+describe('RetentionPanel hold availability and refresh', () => {
+  it('shows unavailable (not no-hold) when the surfaces preview rejects', async () => {
+    mockedSurfaces.mockRejectedValue(new Error('surfaces down'));
+    await act(async () => root.render(createElement(RetentionPanel, { projectId: PROJECT_ID })));
+    await flush();
+    expect(
+      container.querySelector('[data-testid="retention-held-surfaces"]')?.textContent,
+    ).toContain('unavailable');
+  });
+  it('refreshes hold information on the navigation event', async () => {
+    mockedSurfaces.mockResolvedValue({
+      preview: { projectId: PROJECT_ID, held: [], affected: {}, excluded: [] },
+    } as never);
+    await act(async () => root.render(createElement(RetentionPanel, { projectId: PROJECT_ID })));
+    await flush();
+    expect(
+      container.querySelector('[data-testid="retention-held-surfaces"]')?.textContent,
+    ).toContain('No active retention holds');
+    mockedSurfaces.mockResolvedValue({
+      preview: {
+        projectId: PROJECT_ID,
+        held: ['conversation_entries'],
+        affected: {},
+        excluded: [],
+      },
+    } as never);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('retention-holds-refresh', { detail: PROJECT_ID }));
+    });
+    await flush();
+    expect(
+      container.querySelector('[data-testid="retention-held-surfaces"]')?.textContent,
+    ).toContain('conversation_entries');
+  });
+});
+
 describe('RetentionPanel active holds (S16 destination)', () => {
   it('renders the active hold surfaces and the no-hold state', async () => {
     await act(async () => root.render(createElement(RetentionPanel, { projectId: PROJECT_ID })));

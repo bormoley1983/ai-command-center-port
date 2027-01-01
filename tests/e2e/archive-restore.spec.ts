@@ -164,6 +164,8 @@ test.describe('S16 archive preview to restore', () => {
     });
     await expect(page.getByTestId('archive-results')).toBeFocused();
     await expect(page.getByText('No archived results on this page.')).toBeVisible();
+    await page.getByRole('button', { name: 'Previous page' }).click();
+    await expect(page.getByText('Archived ' + seed.token + ' #0')).toBeVisible({ timeout: 15_000 });
   });
 
   test('protected record explains the retention hold with a route to it', async ({ page }) => {

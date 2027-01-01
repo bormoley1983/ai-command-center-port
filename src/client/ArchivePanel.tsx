@@ -34,6 +34,7 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
   const [submittedQuery, setSubmittedQuery] = useState('');
   const selectedRef = useRef<ArchiveSearchHitRecord | null>(null);
   const currentCursorRef = useRef<string | undefined>(undefined);
+  const attemptGenRef = useRef(0);
   const resultsRef = useRef<HTMLDivElement | null>(null);
   const [selected, setSelected] = useState<ArchiveSearchHitRecord | null>(null);
   const [attempts, setAttempts] = useState<AttemptRecord[]>([]);
@@ -49,21 +50,30 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
       .catch(() => undefined);
   }, [projectId]);
 
-  async function runSearch(submitted = query, cursor?: string): Promise<boolean> {
+  async function runSearch(
+    submitted = query,
+    cursor?: string,
+    history: 'reset' | 'push' | 'pop' | 'preserve' = 'reset',
+  ): Promise<boolean> {
     setError(null);
     try {
       const res = await searchArchive(submitted, projectId, cursor);
       setSubmittedQuery(submitted);
-      // Commit page history only on success: a fresh search resets it,
-      // a cursor fetch pushes the previous cursor so Previous returns
-      // to the same submitted query's page.
-      if (cursor === undefined) {
+      // Commit page history only on success, by explicit mode: fresh
+      // resets, Next pushes the previous cursor, Previous pops the
+      // stack top, restore refresh preserves it.
+      if (history === 'reset') {
         setCursors([]);
-      } else {
-        setCursors((c) => [...c, currentCursorRef.current]);
+      } else if (history === 'push') {
+        const previous = currentCursorRef.current;
+        setCursors((c) => [...c, previous]);
+      } else if (history === 'pop') {
+        setCursors((c) => c.slice(0, -1));
       }
       currentCursorRef.current = cursor;
       setCurrentCursor(cursor);
+      attemptGenRef.current += 1;
+      setSelected(null);
       selectedRef.current = null;
       setHold(false);
       setHeldSurfaces([]);
@@ -79,15 +89,16 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
     if (nextCursor === null) {
       return;
     }
-    await runSearch(submittedQuery, nextCursor);
+    await runSearch(submittedQuery, nextCursor, 'push');
   }
   async function prevPage(): Promise<void> {
     if (cursors.length === 0) {
       return;
     }
-    await runSearch(submittedQuery, cursors[cursors.length - 1]);
+    await runSearch(submittedQuery, cursors[cursors.length - 1], 'pop');
   }
   async function openHit(hit: ArchiveSearchHitRecord): Promise<void> {
+    attemptGenRef.current += 1;
     selectedRef.current = hit;
     setError(null);
     setHold(false);
@@ -108,18 +119,22 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
     const restoredId = selected.cardId;
     const restoreQuery = submittedQuery;
     const restoreCursor = currentCursor;
+    const attemptGen = attemptGenRef.current;
     try {
       await restoreCard(crypto.randomUUID(), restoredId, {
         expectedRevision: selected.revision,
         archiveRevision: selected.archiveRevision,
         proposedArea,
       });
+      if (attemptGenRef.current !== attemptGen) {
+        return; // stale success: selection/search moved on
+      }
       setMessage(`Restored card ${String(restoredId)}`);
       setSelected(null);
       selectedRef.current = null;
       setHold(false);
       setHeldSurfaces([]);
-      if (!(await runSearch(restoreQuery, restoreCursor))) {
+      if (!(await runSearch(restoreQuery, restoreCursor, 'preserve'))) {
         // Restore committed server-side: never leave the restored hit
         // actionable even if the result-page refresh fails.
         setHits((h) => h.filter((x) => x.cardId !== restoredId));
@@ -127,7 +142,7 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
       }
       resultsRef.current?.focus();
     } catch (e) {
-      if (selectedRef.current?.cardId !== restoredId) {
+      if (attemptGenRef.current !== attemptGen) {
         return; // stale attempt: search/selection moved on
       }
       const msg = e instanceof Error ? e.message : 'Restore failed';
@@ -136,7 +151,10 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
         setHeldSurfaces([]);
         previewRetentionSurfaces(projectId)
           .then((r) => {
-            if (selectedRef.current?.cardId === restoredId) {
+            if (
+              attemptGenRef.current === attemptGen &&
+              selectedRef.current?.cardId === restoredId
+            ) {
               setHeldSurfaces(r.preview.held);
             }
           })
@@ -247,6 +265,9 @@ export function ArchivePanel({ projectId }: { projectId: number }): JSX.Element 
             data-testid="archive-hold-link"
             href="#retention-panel"
             onClick={() => {
+              window.dispatchEvent(
+                new CustomEvent('retention-holds-refresh', { detail: projectId }),
+              );
               document.querySelector('#retention-panel')?.scrollIntoView();
             }}
           >
