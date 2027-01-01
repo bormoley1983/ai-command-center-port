@@ -71,7 +71,7 @@ describe('MissingCardLookup (S12)', () => {
     setValue(container.querySelector('input')!, 'Old work');
     click('Search archive');
     await flush();
-    expect(mockedSearch).toHaveBeenCalledWith('Old work', 1);
+    expect(mockedSearch).toHaveBeenCalledWith('Old work', 1, undefined);
     expect(container.textContent).toContain('Old work');
     expect(container.textContent).not.toContain('Unrelated');
     expect(container.querySelector('[data-testid="missing-card-lookup"]')).not.toBeNull();
@@ -122,7 +122,7 @@ describe('MissingCardLookup (S12)', () => {
     click('Restore');
     await flush();
     expect(container.textContent).toContain('Stale revision');
-    expect(container.textContent).toContain('Old work');
+    expect(container.textContent).toContain('Search again');
     expect(onRestored).not.toHaveBeenCalled();
   });
   it('guards double-restore while restoring and handles non-Error restore failure', async () => {
@@ -168,6 +168,83 @@ describe('MissingCardLookup (S12)', () => {
     click('Restore');
     await flush();
     expect(container.textContent).toContain('Restore failed');
+  });
+  it('follows pagination to a second-page hit', async () => {
+    mockedSearch
+      .mockResolvedValueOnce({ search: { hits: [OTHER], nextCursor: 'c1', total: 2 } })
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 2 } });
+    await act(async () => {
+      root.render(
+        createElement(MissingCardLookup, {
+          cardId: 7,
+          projectId: 1,
+          onRestored: vi.fn(),
+          onDismiss: vi.fn(),
+        }),
+      );
+    });
+    setValue(container.querySelector('input')!, 'Old');
+    click('Search archive');
+    await flush();
+    expect(mockedSearch).toHaveBeenNthCalledWith(2, 'Old', 1, 'c1');
+    expect(container.textContent).toContain('Old work');
+  });
+  it('ignores a superseded deferred search', async () => {
+    let resolveFirst!: (v: { search: { hits: typeof HIT[]; nextCursor: string | null; total: number } }) => void;
+    mockedSearch
+      .mockReturnValueOnce(
+        new Promise((res) => {
+          resolveFirst = res;
+        }),
+      )
+      .mockResolvedValueOnce({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    await act(async () => {
+      root.render(
+        createElement(MissingCardLookup, {
+          cardId: 7,
+          projectId: 1,
+          onRestored: vi.fn(),
+          onDismiss: vi.fn(),
+        }),
+      );
+    });
+    setValue(container.querySelector('input')!, 'First');
+    click('Search archive');
+    setValue(container.querySelector('input')!, 'Old');
+    click('Search archive');
+    await flush();
+    expect(container.textContent).toContain('Old work');
+    await act(async () => {
+      resolveFirst({ search: { hits: [OTHER], nextCursor: null, total: 1 } });
+    });
+    await flush();
+    expect(container.textContent).toContain('Old work');
+    expect(container.textContent).not.toContain('Unrelated');
+  });
+  it('conflict on restore invalidates hit (one mutation, no stale retry)', async () => {
+    mockedSearch.mockResolvedValue({ search: { hits: [HIT], nextCursor: null, total: 1 } });
+    mockedRestore.mockRejectedValue(new Error('Stale revision'));
+    await act(async () => {
+      root.render(
+        createElement(MissingCardLookup, {
+          cardId: 7,
+          projectId: 1,
+          onRestored: vi.fn(),
+          onDismiss: vi.fn(),
+        }),
+      );
+    });
+    setValue(container.querySelector('input')!, 'Old');
+    click('Search archive');
+    await flush();
+    click('Restore');
+    await flush();
+    expect(mockedRestore).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('Stale revision');
+    expect(container.textContent).toContain('Search again');
+    expect(container.querySelectorAll('button')).not.toContainEqual(
+      expect.objectContaining({ textContent: 'Restore' }),
+    );
   });
   it('rejects empty query and reports search failure, dismiss works', async () => {
     const onDismiss = vi.fn();

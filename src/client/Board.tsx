@@ -1578,6 +1578,7 @@ export function Board(): JSX.Element {
 
           {view.name === 'card' && missingCardId !== null && selectedProjectId !== null && (
             <MissingCardLookup
+              key={`${String(missingCardId)}:${String(selectedProjectId)}`}
               cardId={missingCardId}
               projectId={selectedProjectId}
               onRestored={() => {

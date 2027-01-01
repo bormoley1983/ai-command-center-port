@@ -6,6 +6,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { ensureProjectWithPrefix, signIn } from './helpers.js';
+import AxeBuilder from '@axe-core/playwright';
 import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '../../src/server/auth/csrf.js';
 import { createNonGitProject, createSandbox, type Sandbox } from '../fixtures/harness.js';
 
@@ -66,3 +67,17 @@ test('archive then restore returns to the same card page via archive lookup', as
   await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('card-detail-title')).toHaveText(title);
 });
+
+for (const width of [1440, 768, 390, 320]) {
+  test(`workspace lifecycle axe + keyboard at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await signIn(page);
+    const project = createNonGitProject(sandbox);
+    await ensureProjectWithPrefix(page, `e2e-s12-axe-${width}-`, project.path);
+    await expect(page.getByTestId('board-view')).toBeVisible({ timeout: 15_000 });
+    const results = await new AxeBuilder({ page }).analyze();
+    expect(results.violations).toEqual([]);
+    await page.keyboard.press('Tab');
+    expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('BUTTON');
+  });
+}
