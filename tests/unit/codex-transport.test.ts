@@ -231,27 +231,33 @@ describe('attempt-7 taskkill failure paths', () => {
     };
     return { child, kills };
   };
-  it('signals the parent directly when taskkill emits an error', () => {
-    const { child, kills } = fakeChild();
-    const killer = new EventEmitter();
-    const spawnFn = vi.fn((cmd: string): unknown =>
-      cmd === 'taskkill' ? killer : child,
-    ) as unknown as never;
-    spawnStdioTransport('/fake/codex', spawnFn).close();
-    (killer as EventEmitter).emit('exit', 1);
-    expect(kills).toEqual(['SIGKILL']);
-  });
-  it('signals the parent directly when taskkill spawn throws', () => {
-    const { child, kills } = fakeChild();
-    const spawnFn = vi.fn((cmd: string): unknown => {
-      if (cmd === 'taskkill') {
-        throw new Error('no taskkill');
-      }
-      return child;
-    }) as unknown as never;
-    spawnStdioTransport('/fake/codex', spawnFn).close();
-    expect(kills).toEqual(['SIGKILL']);
-  });
+  it.skipIf(process.platform !== 'win32')(
+    'signals the parent directly when taskkill emits an error',
+    () => {
+      const { child, kills } = fakeChild();
+      const killer = new EventEmitter();
+      const spawnFn = vi.fn((cmd: string): unknown =>
+        cmd === 'taskkill' ? killer : child,
+      ) as unknown as never;
+      spawnStdioTransport('/fake/codex', spawnFn).close();
+      (killer as EventEmitter).emit('exit', 1);
+      expect(kills).toEqual(['SIGKILL']);
+    },
+  );
+  it.skipIf(process.platform !== 'win32')(
+    'signals the parent directly when taskkill spawn throws',
+    () => {
+      const { child, kills } = fakeChild();
+      const spawnFn = vi.fn((cmd: string): unknown => {
+        if (cmd === 'taskkill') {
+          throw new Error('no taskkill');
+        }
+        return child;
+      }) as unknown as never;
+      spawnStdioTransport('/fake/codex', spawnFn).close();
+      expect(kills).toEqual(['SIGKILL']);
+    },
+  );
 });
 
 describe('attempt-7 taskkill timeout and error handler', () => {

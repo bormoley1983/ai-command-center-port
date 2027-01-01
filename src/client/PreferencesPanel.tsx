@@ -1,4 +1,4 @@
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import {
   createSavedReply,
   deleteSavedReply,
@@ -43,6 +43,12 @@ export function PreferencesPanel({
   const [draftStack, setDraftStack] = useState(() => createUndoStack());
   const [preview, setPreview] = useState<string | null>(null);
   const [portrait, setPortrait] = useState('');
+  const [savingReply, setSavingReply] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  // Set once the user edits a profile field: a late initial fetchProfile
+  // response must not clobber in-progress edits (it previously reset a
+  // just-filled display name, so Save persisted '').
+  const profileEditedRef = useRef(false);
 
   const refresh = async (): Promise<void> => {
     try {
@@ -54,10 +60,12 @@ export function PreferencesPanel({
       const p = await fetchProfile();
       setProfile(p.profile);
       setRelease(p.release.version);
-      setDisplayName(p.profile.displayName);
-      setColorChoice(p.profile.colorChoice);
-      setReducedMotion(p.profile.reducedMotion);
-      setPortrait(p.profile.portrait ?? '');
+      if (!profileEditedRef.current) {
+        setDisplayName(p.profile.displayName);
+        setColorChoice(p.profile.colorChoice);
+        setReducedMotion(p.profile.reducedMotion);
+        setPortrait(p.profile.portrait ?? '');
+      }
     } catch {
       /* shown on save */
     }
@@ -74,6 +82,10 @@ export function PreferencesPanel({
   }, [projectId]);
 
   const saveReply = async (): Promise<void> => {
+    if (savingReply) {
+      return;
+    }
+    setSavingReply(true);
     setError(null);
     try {
       const body = { name, text, buttonLabel: buttonLabel || null };
@@ -89,17 +101,30 @@ export function PreferencesPanel({
       await refresh();
     } catch {
       setError('Could not save reply. A duplicate label needs a different name.');
+    } finally {
+      setSavingReply(false);
     }
   };
   const saveProfile = async (): Promise<void> => {
+    if (savingProfile) {
+      return;
+    }
+    setSavingProfile(true);
     try {
       const body: Record<string, unknown> = { displayName, colorChoice, reducedMotion };
       if (portrait !== (profile?.portrait ?? '')) {
         body.portrait = portrait || null;
       }
-      setProfile(await updateProfile(body));
+      const saved = await updateProfile(body);
+      setProfile(saved);
+      setDisplayName(saved.displayName);
+      setColorChoice(saved.colorChoice);
+      setReducedMotion(saved.reducedMotion);
+      profileEditedRef.current = false;
     } catch {
       setError('Could not save profile. Check portrait size/type and color contrast.');
+    } finally {
+      setSavingProfile(false);
     }
   };
   const insertReply = (reply: SavedReply): void => {
@@ -129,7 +154,10 @@ export function PreferencesPanel({
           <input
             data-testid="display-name"
             value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
+            onChange={(e) => {
+              profileEditedRef.current = true;
+              setDisplayName(e.target.value);
+            }}
           />
         </label>
         <label>
@@ -143,7 +171,10 @@ export function PreferencesPanel({
           <select
             data-testid="color-choice"
             value={colorChoice}
-            onChange={(e) => setColorChoice(e.target.value)}
+            onChange={(e) => {
+              profileEditedRef.current = true;
+              setColorChoice(e.target.value);
+            }}
           >
             {['default', 'dark', 'light', 'high-contrast'].map((c) => (
               <option key={c} value={c}>
@@ -157,7 +188,10 @@ export function PreferencesPanel({
             type="checkbox"
             data-testid="reduced-motion"
             checked={reducedMotion}
-            onChange={(e) => setReducedMotion(e.target.checked)}
+            onChange={(e) => {
+              profileEditedRef.current = true;
+              setReducedMotion(e.target.checked);
+            }}
           />{' '}
           Reduced motion
         </label>
@@ -166,10 +200,13 @@ export function PreferencesPanel({
           <input
             data-testid="portrait"
             value={portrait}
-            onChange={(e) => setPortrait(e.target.value)}
+            onChange={(e) => {
+              profileEditedRef.current = true;
+              setPortrait(e.target.value);
+            }}
           />
         </label>
-        <button type="submit" data-testid="save-profile">
+        <button type="submit" data-testid="save-profile" disabled={savingProfile}>
           Save profile
         </button>
         <button
@@ -236,7 +273,7 @@ export function PreferencesPanel({
             onChange={(e) => setText(e.target.value)}
           />
         </label>
-        <button type="submit" data-testid="save-reply">
+        <button type="submit" data-testid="save-reply" disabled={savingReply}>
           {editingId === null ? 'Add reply' : 'Save changes'}
         </button>
       </form>
