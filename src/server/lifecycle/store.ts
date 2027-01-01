@@ -103,26 +103,29 @@ export function createDrainRequest(
   const now = input.now ?? new Date();
   const deadline = new Date(now.getTime() + DRAIN_PROOF_MS).toISOString();
   const activeWork = collectActiveWork(db);
-  // A new drain supersedes any earlier unresolved one: mark it
-  // uncertain with recovery instructions so the newest request is the
-  // only gate authority.
-  db.prepare(
-    "UPDATE host_drain_requests SET status='uncertain', resolved_at=? WHERE status IN ('draining','reconciled')",
-  ).run(now.toISOString());
-  const info = db
-    .prepare(
-      `INSERT INTO host_drain_requests (requested_by, reason, status, proof_deadline, active_work_json, recovery_instructions, created_at)
-       VALUES (?, ?, 'draining', ?, ?, ?, ?)`,
-    )
-    .run(
-      input.requestedBy,
-      input.reason,
-      deadline,
-      JSON.stringify(activeWork),
-      RECOVERY,
-      now.toISOString(),
-    );
-  return getDrainRequest(db, Number(info.lastInsertRowid))!;
+  // A new drain supersedes any earlier unresolved one atomically with
+  // its own insert: mark earlier draining/reconciled/uncertain rows
+  // uncertain (resolved_at set) so the newest request is the only gate
+  // authority and no supersede/insert interleaving is possible.
+  return withWriteTransaction(db, () => {
+    db.prepare(
+      "UPDATE host_drain_requests SET status='uncertain', resolved_at=? WHERE status IN ('draining','reconciled','uncertain')",
+    ).run(now.toISOString());
+    const info = db
+      .prepare(
+        `INSERT INTO host_drain_requests (requested_by, reason, status, proof_deadline, active_work_json, recovery_instructions, created_at)
+         VALUES (?, ?, 'draining', ?, ?, ?, ?)`,
+      )
+      .run(
+        input.requestedBy,
+        input.reason,
+        deadline,
+        JSON.stringify(activeWork),
+        RECOVERY,
+        now.toISOString(),
+      );
+    return getDrainRequest(db, Number(info.lastInsertRowid))!;
+  });
 }
 
 export function getDrainRequest(db: AppDatabase, id: number): DrainRequest | null {

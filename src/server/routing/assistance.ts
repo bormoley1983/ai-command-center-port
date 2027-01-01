@@ -367,7 +367,7 @@ export class AssistanceService {
    * cleared. Returns false when no ambiguous lease exists for the id.
    */
   releaseAmbiguousDispatch(id: string): boolean {
-    return withLock(this.path, () => {
+    const cleared = withLock(this.path, () => {
       const s = load(this.path);
       const existing = s.dispatchLeases[id];
       if (!existing || existing.stage === 'claimed') {
@@ -377,6 +377,12 @@ export class AssistanceService {
       save(this.path, s);
       return true;
     });
+    if (cleared) {
+      // Trusted clearing also releases the in-flight lifecycle accounting
+      // so drain reconcile/confirm/release see activeAssistanceCalls === 0.
+      this.clearDispatchCall(id);
+    }
+    return cleared;
   }
   /**
    * Read-only outage scheduling status for a destination, computed
