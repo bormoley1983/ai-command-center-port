@@ -13,6 +13,7 @@ import {
   type Profile,
   type SavedReply,
 } from './preferences-api.js';
+import { HostPanel } from './HostPanel.js';
 import {
   applyInsertion,
   createUndoStack,
@@ -135,6 +136,7 @@ export function PreferencesPanel({
     <section aria-label="Preferences" data-testid="preferences-panel" style={themeStyle(theme)}>
       <h2>Preferences</h2>
       <p data-testid="release-info">Release: {release || 'unknown'}</p>
+      <HostPanel />
       <p data-testid="identity-preview">
         {profile?.portrait ? (
           <img alt="" src={profile.portrait} style={{ maxWidth: 48 }} />
