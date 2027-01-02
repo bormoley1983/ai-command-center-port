@@ -253,3 +253,21 @@ describe('coverage: remaining branches', () => {
     expect(promoteReply('x', { grantsAuthority: true }).grantsAuthority).toBe(false);
   });
 });
+
+describe('regression: sensitive-field casing', () => {
+  it('rejects projectConnections and other sensitive names regardless of case', () => {
+    for (const key of [
+      'projectConnections',
+      'projectconnections',
+      'ProjectConnections',
+      'apiKey',
+      'APIKEY',
+      'connection',
+      'history',
+    ]) {
+      const res = validateExport(JSON.stringify({ format: 'agent', version: 2, [key]: 'x' }));
+      expect(res.ok, key).toBe(false);
+      expect(res.reason, key).toBe('sensitive-fields');
+    }
+  });
+});

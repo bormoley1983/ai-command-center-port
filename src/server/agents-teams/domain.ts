@@ -52,15 +52,16 @@ export function undoProposal(p: GuidanceProposal): GuidanceProposal {
 }
 
 export const MAX_EXPORT_BYTES = 262_144; // 256 KiB
+// Stored lowercase: the check compares k.toLowerCase(), so entries
+// must be normalized the same way or camelCase names slip through.
 const SENSITIVE = new Set([
-  'apiKey',
   'apikey',
   'password',
   'secret',
   'token',
   'credentials',
   'connection',
-  'projectConnections',
+  'projectconnections',
   'history',
 ]);
 export function validateExport(raw: string): {

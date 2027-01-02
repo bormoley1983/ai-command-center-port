@@ -19,6 +19,18 @@ function bad(msg: string): Error {
   e.code = 'agents-teams-invalid';
   return e;
 }
+function conflict(msg: string): Error {
+  const e = new Error(msg) as Error & { statusCode: number; code: string };
+  e.statusCode = 409;
+  e.code = 'agents-teams-conflict';
+  return e;
+}
+function bodyObject(req: FastifyRequest): Record<string, unknown> {
+  if (typeof req.body !== 'object' || req.body === null || Array.isArray(req.body)) {
+    throw bad('Request body must be a JSON object.');
+  }
+  return req.body as Record<string, unknown>;
+}
 
 export async function agentsTeamsRoutes(
   server: FastifyInstance,
@@ -52,11 +64,31 @@ export async function agentsTeamsRoutes(
       .all();
     return { handoffs: rows };
   });
-  server.post('/api/agents-teams/guidance/preview', { preHandler: guard }, (req) =>
-    d.previewGuidance(req.body as never),
-  );
+  server.post('/api/agents-teams/guidance/preview', { preHandler: guard }, (req) => {
+    csrf(req);
+    const b = bodyObject(req);
+    if (typeof b.template !== 'string') {
+      throw bad('template must be a string.');
+    }
+    if (typeof b.card !== 'object' || b.card === null || Array.isArray(b.card)) {
+      throw bad('card must be a JSON object.');
+    }
+    return d.previewGuidance(b as never);
+  });
   server.post('/api/agents-teams/team/preview', { preHandler: guard }, (req) => {
-    const b = req.body as Record<string, unknown>;
+    csrf(req);
+    const b = bodyObject(req);
+    const modes: d.TeamMode[] = [
+      'solo',
+      'quota-based',
+      'parallel-analysis',
+      'ordered-handoff',
+      'bounded-alternating',
+      'independent-review',
+    ];
+    if (typeof b.mode !== 'string' || !modes.includes(b.mode as d.TeamMode)) {
+      throw bad('mode must be a supported team mode.');
+    }
     const mode = b.mode as d.TeamMode;
     const check = d.rejectUnsupportedTeam(mode, {
       reviewer: (b.reviewer ?? null) as string | null,
@@ -72,22 +104,32 @@ export async function agentsTeamsRoutes(
     });
   });
   server.post('/api/agents-teams/interchange/validate', { preHandler: guard }, (req) => {
-    const res = d.validateExport(((req.body as Record<string, unknown>).raw ?? '') as string);
+    csrf(req);
+    const b = bodyObject(req);
+    if (typeof b.raw !== 'string') {
+      throw bad('raw must be a string.');
+    }
+    const res = d.validateExport(b.raw);
     if (!res.ok) {
       throw bad(res.reason!);
     }
     return res.preview;
   });
-  server.post('/api/agents-teams/quota/decide', { preHandler: guard }, (req) =>
-    d.decideQuotaExhaustion(req.body as never),
-  );
+  server.post('/api/agents-teams/quota/decide', { preHandler: guard }, (req) => {
+    csrf(req);
+    const b = bodyObject(req);
+    if (typeof b.assistanceEnabled !== 'boolean') {
+      throw bad('assistanceEnabled must be a boolean.');
+    }
+    return d.decideQuotaExhaustion(b as never);
+  });
   server.post('/api/agents-teams/handoffs', { preHandler: guard }, (req, reply) => {
     csrf(req);
     const key = req.headers['idempotency-key'];
     if (typeof key !== 'string' || !key) {
       throw bad('idempotency-key required');
     }
-    const b = req.body as Record<string, unknown>;
+    const b = bodyObject(req);
     const fingerprint = JSON.stringify(b);
     // Validate before the idempotency transaction so a persisted failure
     // reason is not rolled back when the handler rejects.
@@ -118,11 +160,14 @@ export async function agentsTeamsRoutes(
     }
     return withWriteTransaction(db, () => {
       const hit = db
-        .statement<{ status_code: number; body: string }>(
-          'SELECT status_code, body FROM agents_teams_idempotency WHERE actor=? AND key=?',
+        .statement<{ fingerprint: string; status_code: number; body: string }>(
+          'SELECT fingerprint, status_code, body FROM agents_teams_idempotency WHERE actor=? AND key=?',
         )
         .get(actor(req), key);
       if (hit) {
+        if (hit.fingerprint !== fingerprint) {
+          throw conflict('Idempotency key was used with a different request.');
+        }
         reply.status(hit.status_code);
         return JSON.parse(hit.body);
       }

@@ -261,3 +261,111 @@ describe('agents-teams routes: defensive fallbacks', () => {
     expect(team.statusCode).toBe(200);
   });
 });
+
+describe('agents-teams routes: review remediation', () => {
+  it('rejects idempotency-key reuse with a different body (409)', async () => {
+    const { server, headers } = await build();
+    const payload = {
+      sourceCard: 'c1',
+      recipientId: 'a1',
+      projectId: 'p1',
+      agents,
+      targetRevision: 1,
+      currentRevision: 1,
+    };
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/agents-teams/handoffs',
+          payload,
+          headers: headers('dup'),
+        })
+      ).statusCode,
+    ).toBe(201);
+    const reuse = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/handoffs',
+      payload: { ...payload, brief: 'different' },
+      headers: headers('dup'),
+    });
+    expect(reuse.statusCode).toBe(409);
+  });
+  it('requires CSRF and valid body shapes on preview endpoints', async () => {
+    const { server, headers } = await build();
+    const noCsrf = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/guidance/preview',
+      payload: { template: 'x', card: {} },
+      headers: { cookie: headers().cookie, 'content-type': 'application/json' },
+    });
+    expect(noCsrf.statusCode).toBeGreaterThanOrEqual(400);
+    const arrayBody = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/quota/decide',
+      payload: [],
+      headers: headers(),
+    });
+    expect(arrayBody.statusCode).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/agents-teams/guidance/preview',
+          payload: { card: {} },
+          headers: headers(),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/agents-teams/guidance/preview',
+          payload: { template: 'x', card: [] },
+          headers: headers(),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/agents-teams/team/preview',
+          payload: { mode: 'nope' },
+          headers: headers(),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/agents-teams/quota/decide',
+          payload: {},
+          headers: headers(),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/agents-teams/interchange/validate',
+          payload: { raw: 42 },
+          headers: headers(),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/agents-teams/handoffs',
+          payload: [],
+          headers: headers('arr'),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+  });
+});
