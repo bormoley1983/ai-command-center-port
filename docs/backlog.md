@@ -102,3 +102,5 @@ Workspace import; existing PWA/relay compatibility; headless deployment; externa
 ## Development status and documentation organization
 
 F0?F6 merged through [#31](https://github.com/bormoley1983/ai-command-center-port/pull/31). M1-0 merged in #32. The provider contract and Codex adapter are on develop. See [development status](dev/status.md) for the checkpoint, evidence and archive policy. The [board cleanup plan](dev/board-cleanup.md) records the earlier sequence.
+
+- [ ] **H0-H4 (2027-01-02):** Integrated-acceptance evidence started on branch feat/h0h4-integrated-acceptance — automated H0 migration-order/offline-gating test + report-only live-operator probe + R3 offline software gate PASS (see docs/test-results/h0h4-integrated-acceptance.md). Live SSH/HTTPS clone, installed-auth CLI smoke, physical offline rehearsal and live team conflict correction remain PENDING (no authorized remote / pinned Codex mismatch) — do not close H0-H4 or M1-A03/A09 until operator evidence lands.
