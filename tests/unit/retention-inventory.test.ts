@@ -26,6 +26,8 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 const EXPECTED_TABLES = [
   'accounts',
   'agent_assignments',
+  'agents_teams_handoffs',
+  'agents_teams_idempotency',
   'agent_templates',
   'catalogue_idempotency',
   'app_meta',
@@ -152,15 +154,15 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 98 inventoried tables — no more, no less', () => {
+  it('creates exactly the 100 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 107 (the verified head)', () => {
+  it('tracks the schema marker at version 108 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('107');
+    expect(meta.value).toBe('108');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {

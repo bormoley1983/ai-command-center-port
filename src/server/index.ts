@@ -37,6 +37,7 @@ import { attachmentRoutes } from './routes/attachments.js';
 import { preferenceRoutes } from './routes/preferences.js';
 import { hostRoutes } from './routes/host.js';
 import { catalogueRoutes } from './routes/agent-catalogue.js';
+import { agentsTeamsRoutes } from './routes/agents-teams.js';
 import { lifecycleRoutes } from './routes/lifecycle.js';
 import { isDraining, setBootId } from './lifecycle/store.js';
 import { cleanupStagedAttachments } from './attachments/store.js';
@@ -631,6 +632,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       db: authDb,
       sessionDeps: options.sessionDeps,
     });
+    await server.register(agentsTeamsRoutes, { db: authDb, sessionDeps: options.sessionDeps });
     await server.register(lifecycleRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
