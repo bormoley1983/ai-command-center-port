@@ -4,11 +4,16 @@ import type { AppDatabase } from '../db/database.js';
 import { requireSession } from './auth.js';
 import type { SessionDeps } from '../auth/sessions.js';
 import { VERSION } from '../version.js';
-import { RELEASE_NOTES } from '../host/releases.js';
+import { getReleaseHistory } from '../host/releases.js';
+import { buildHostStatus } from '../host/status.js';
 
 export interface HostRoutesOptions {
   db: AppDatabase;
   sessionDeps?: SessionDeps;
+  /** Test override for the reported version (production: VERSION). */
+  version?: string;
+  /** Test override for the current-entry date (production: today). */
+  today?: () => string;
 }
 
 /**
@@ -25,42 +30,14 @@ export async function hostRoutes(
   options: HostRoutesOptions,
 ): Promise<void> {
   const guard = requireSession(options.db, options.sessionDeps ?? {});
+  const version = options.version ?? VERSION;
   server.get('/api/v1/host/status', { preHandler: guard }, async () => ({
-    host: {
-      platform: platform(),
-      architecture: arch(),
-      version: VERSION,
-      loopbackOnly: true,
-      lanEnabled: false,
-      hostActionsAvailable: false,
-      browserSessionSeparate: true,
-      limitations: [
-        'LAN access is not enabled (R1); the server binds to loopback only.',
-        'Host process control is not exposed over HTTP; use the local service controls on this machine.',
-      ],
-      unavailableActions: [
-        {
-          id: 'restart-service',
-          label: 'Restart service',
-          reason:
-            'Host process control is not exposed over HTTP; use the local service controls on this machine. LAN/host control requires explicit R1 enablement, which is not enabled.',
-        },
-        {
-          id: 'stop-service',
-          label: 'Stop service',
-          reason:
-            'Stopping the service would end this browser session. Host process control is not exposed over HTTP; use the local service controls on this machine.',
-        },
-        {
-          id: 'change-network',
-          label: 'Change network exposure',
-          reason:
-            'Network exposure changes require explicit R1 enablement (authenticated HTTPS and documented trust setup) and are not available from the browser.',
-        },
-      ],
-    },
+    host: buildHostStatus(platform(), arch(), version),
   }));
   server.get('/api/v1/host/releases', { preHandler: guard }, async () => ({
-    releases: RELEASE_NOTES,
+    releases: getReleaseHistory(
+      version,
+      options.today ?? ((): string => new Date().toISOString().slice(0, 10)),
+    ),
   }));
 }

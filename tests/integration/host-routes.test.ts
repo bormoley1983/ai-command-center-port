@@ -23,7 +23,7 @@ beforeEach(() => {
   runMigrations(app, allMigrations);
 });
 afterEach(() => app.close());
-async function build() {
+async function build(overrides: Record<string, unknown> = {}) {
   await createAccount(app, {
     username: 'owner',
     credential: await hashPassword('horse', {
@@ -43,7 +43,7 @@ async function build() {
     rateLimiter: new LoginRateLimiter(),
     cookieSecure: false,
   });
-  await server.register(hostRoutes, { db: app });
+  await server.register(hostRoutes, { db: app, ...overrides });
   await server.ready();
   const jar = new Map<string, string>();
   const collect = (res: { headers: Record<string, unknown> }) => {
@@ -135,5 +135,64 @@ describe('host routes (S17, R1 gated)', () => {
         })
       ).statusCode,
     ).toBe(404);
+  });
+});
+
+describe('host routes version pinning', () => {
+  it('keeps pinned 0.1.0 distinct from an unpinned current version', async () => {
+    const { server, headers } = await build({ version: '0.2.0', today: () => '2027-02-01' });
+    const res = await server.inject({
+      method: 'GET',
+      url: '/api/v1/host/releases',
+      headers: headers(),
+    });
+    const releases = (
+      JSON.parse(res.body) as { releases: Array<{ version: string; date: string }> }
+    ).releases;
+    expect(releases[0]).toEqual({ version: '0.2.0', date: '2027-02-01', notes: expect.any(Array) });
+    expect(releases[1]).toMatchObject({ version: '0.1.0', date: '2027-01-02' });
+    expect(new Set(releases.map((r) => r.version)).size).toBe(releases.length);
+  });
+  it('gives platform-specific restart guidance (not the old generic sentence)', async () => {
+    const { server, headers } = await build();
+    const res = await server.inject({
+      method: 'GET',
+      url: '/api/v1/host/status',
+      headers: headers(),
+    });
+    const h = (
+      JSON.parse(res.body) as {
+        host: { platform: string; unavailableActions: Array<{ id: string; reason: string }> };
+      }
+    ).host;
+    const restart = h.unavailableActions.find((a) => a.id === 'restart-service')!;
+    expect(restart.reason).not.toBe(
+      'Host process control is not exposed over HTTP; use the local service controls on this machine. LAN/host control requires explicit R1 enablement, which is not enabled.',
+    );
+    if (process.platform === 'win32') {
+      expect(restart.reason).toMatch(/services\.msc|sc\.exe/i);
+    }
+    if (process.platform === 'linux') {
+      expect(restart.reason).toMatch(/systemctl/i);
+    }
+    if (process.platform === 'darwin') {
+      expect(restart.reason).toMatch(/launchctl/i);
+    }
+  });
+});
+
+describe('host routes default date', () => {
+  it('dates an unpinned current entry with the default today()', async () => {
+    const { server, headers } = await build({ version: '9.9.9' });
+    const res = await server.inject({
+      method: 'GET',
+      url: '/api/v1/host/releases',
+      headers: headers(),
+    });
+    const releases = (
+      JSON.parse(res.body) as { releases: Array<{ version: string; date: string }> }
+    ).releases;
+    expect(releases[0].version).toBe('9.9.9');
+    expect(releases[0].date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
   });
 });

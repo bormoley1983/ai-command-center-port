@@ -1,4 +1,4 @@
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { fetchHostStatus, fetchReleases, type HostStatus, type ReleaseNote } from './host-api.js';
 
 /**
@@ -11,17 +11,31 @@ export function HostPanel(): JSX.Element {
   const [releases, setReleases] = useState<ReleaseNote[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  // Sequence guard: a superseded response must never overwrite a newer one.
+  const loadSeq = useRef(0);
   const load = async (): Promise<void> => {
+    const seq = ++loadSeq.current;
     setRefreshing(true);
-    setError(null);
     try {
       const [s, r] = await Promise.all([fetchHostStatus(), fetchReleases()]);
+      if (seq !== loadSeq.current) {
+        return;
+      }
+      setError(null);
       setStatus(s);
       setReleases(r);
     } catch {
+      if (seq !== loadSeq.current) {
+        return;
+      }
+      // Never leave stale host state beside an "unknown" alert: clear it.
+      setStatus(null);
+      setReleases(null);
       setError('Could not load host status. Host state is unknown; nothing was changed.');
     } finally {
-      setRefreshing(false);
+      if (seq === loadSeq.current) {
+        setRefreshing(false);
+      }
     }
   };
   useEffect(() => {
@@ -51,14 +65,6 @@ export function HostPanel(): JSX.Element {
             Browser session actions are separate from host controls. Refreshing this panel is
             browser only and does not change the host.
           </p>
-          <button
-            type="button"
-            data-testid="host-refresh"
-            onClick={() => void load()}
-            disabled={refreshing}
-          >
-            Refresh host status (browser only)
-          </button>
           <div>
             {status.unavailableActions.map((a) => (
               <div key={a.id}>
@@ -76,9 +82,18 @@ export function HostPanel(): JSX.Element {
           </div>
         </>
       )}
-      {error && (
-        <button type="button" data-testid="host-retry" onClick={() => void load()}>
+      {error ? (
+        <button
+          type="button"
+          data-testid="host-retry"
+          onClick={() => void load()}
+          disabled={refreshing}
+        >
           Retry
+        </button>
+      ) : (
+        <button type="button" data-testid="host-refresh" onClick={() => void load()}>
+          Refresh host status (browser only)
         </button>
       )}
       <h3>Release history</h3>
