@@ -25,6 +25,7 @@ import {
   parseNavigation,
   writeNavigation,
   restoreNavigation,
+  sanitizeInitialUrl,
   type ShellView,
 } from './navigation.js';
 
@@ -56,7 +57,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
       return 'board';
     }
     const nav = parseNavigation(window.location.search, window.location.hash);
-    if (nav.view && nav.view !== 'card') {
+    if (nav.view === 'card') {
+      return 'board';
+    }
+    if (nav.view) {
       return nav.view;
     }
     // S17: a bare metrics-filter deep link (no explicit view) still
@@ -65,6 +69,12 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
     const metricsKey = ['from', 'to', 'model', 'outcome', 'agent', 'service', 'runId', 'timeZone'];
     return metricsKey.some((k) => params.has(k)) ? 'metrics' : 'board';
   });
+  const initialUrlViewRef = useRef<ShellView | 'card' | undefined>(
+    parseNavigation(window.location.search, window.location.hash).view,
+  );
+  useEffect(() => {
+    sanitizeInitialUrl();
+  }, []);
   const navigate = (next: ShellView): void => {
     userNavigatedRef.current = true;
     writeNavigation({ view: next, scroll: window.scrollY, focus: `view-${next}` });
@@ -73,7 +83,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   useEffect(() => {
     const onPop = (): void => {
       const nav = parseNavigation(window.location.search, window.location.hash);
-      if (nav.view && nav.view !== 'card') {
+      if (nav.view === 'card') {
+        userNavigatedRef.current = true;
+        setView('board');
+      } else if (nav.view) {
         userNavigatedRef.current = true;
         setView(nav.view);
       }
@@ -99,10 +112,9 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           if (cancelled) {
             return;
           }
-          const urlView = parseNavigation(window.location.search, window.location.hash).view;
           if (
             !userNavigatedRef.current &&
-            !(urlView && urlView !== 'card') &&
+            initialUrlViewRef.current === undefined &&
             r.lastSafeScreen &&
             ['board', 'metrics', 'provider', 'operations', 'preferences', 'catalogue'].includes(
               r.lastSafeScreen,

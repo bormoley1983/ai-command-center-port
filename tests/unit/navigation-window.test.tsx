@@ -54,3 +54,16 @@ describe('navigation window integration', () => {
     expect(encodeNavigation({ view: 'board', scroll: 0 })).toBe('view=board&scroll=0');
   });
 });
+
+describe('sanitizeInitialUrl', () => {
+  it('strips private params and hash, preserves safe filters', async () => {
+    const { sanitizeInitialUrl } = await import('../../src/client/navigation.js');
+    window.history.pushState({}, '', '/?view=metrics&token=secret&from=2026-01-01&model=claude');
+    sanitizeInitialUrl();
+    expect(window.location.search).toBe('?view=metrics&from=2026-01-01&model=claude');
+    window.history.pushState({}, '', '/#view=operations&password=x');
+    sanitizeInitialUrl();
+    expect(window.location.hash).toBe('');
+    expect(window.location.search).toBe('?view=operations');
+  });
+});

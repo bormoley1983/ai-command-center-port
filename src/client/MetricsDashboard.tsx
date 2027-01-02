@@ -230,6 +230,8 @@ function syncUrl(filters: FilterState): void {
     return;
   }
   const params = new URLSearchParams();
+  const routeView = new URLSearchParams(window.location.search).get('view');
+  if (routeView) {params.set('view', routeView);}
   (Object.entries(filters) as [keyof FilterState, string][]).forEach(([k, v]) => {
     if (v !== '') {
       params.set(k, v);
@@ -620,6 +622,8 @@ export function MetricsDashboard(): JSX.Element {
   // One link builder for every History link: applied filters + runId.
   const historyHrefFor = (runId: string): string => {
     const params = new URLSearchParams();
+    const routeView = new URLSearchParams(window.location.search).get('view');
+    if (routeView) {params.set('view', routeView);}
     (Object.entries(applied) as [keyof FilterState, string][]).forEach(([k, v]) => {
       if (v !== '') {
         params.set(k, v);

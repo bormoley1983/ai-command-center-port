@@ -495,6 +495,7 @@ function setSelect(testId: string, value: string): void {
 beforeEach(() => {
   container = document.createElement('div');
   document.body.appendChild(container);
+  window.history.pushState({}, '', '/');
   resetState();
 });
 
@@ -3757,5 +3758,22 @@ describe('Task 10 deep-link popstate', () => {
     act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
     await settle();
     expect((byTestId('project-select') as HTMLSelectElement).value).toBe('1');
+  });
+});
+
+describe('Task 10 runId binding on traversal', () => {
+  it('popstate with runId opens that run on its card; board popstate clears it', async () => {
+    runDetailFixture = { run: { id: 7, cardId: 11, projectId: 1, goal: 'g', state: 'executing', stateVersion: 1, resumeState: null, resumeReason: null, createdAt: '2026-06-01T12:00:00.000Z', updatedAt: '2026-06-01T12:00:00.000Z', cycleExtension: 0 }, questions: [] };
+    state = { projects: [projectA], cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] }, detailByProject: { 1: detailA }, cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } } };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
+    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    await settle(10);
+    expect(byTestId('run-detail')).not.toBeNull();
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    await settle();
+    expect(byTestId('run-detail')).toBeNull();
   });
 });

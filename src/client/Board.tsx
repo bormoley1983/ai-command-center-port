@@ -160,12 +160,9 @@ export function retirePendingConversationDraft(
   }
 }
 
-let navBootConsumed = false;
 export function Board(): JSX.Element {
   const [projects, setProjects] = useState<ProjectRecord[] | null>(null);
-  const initialNav = !navBootConsumed
-    ? ((navBootConsumed = true), parseNavigation(window.location.search, window.location.hash))
-    : {};
+  const initialNav = parseNavigation(window.location.search, window.location.hash);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(
     initialNav.projectId ?? null,
   );
@@ -176,49 +173,6 @@ export function Board(): JSX.Element {
       ? { name: 'card', cardId: initialNav.cardId }
       : { name: 'board' },
   );
-  const navWrittenRef = useRef<string | null>(null);
-  useEffect(() => {
-    // Never overwrite a shell-view URL (metrics/preferences/...): the
-    // shell owns those entries, including their focus/scroll state.
-    const curView = currentNavigation().view;
-    if (curView !== undefined && curView !== 'board' && curView !== 'card') {
-      return;
-    }
-    const next =
-      view.name === 'card'
-        ? {
-            view: 'card' as const,
-            cardId: view.cardId,
-            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
-          }
-        : {
-            view: 'board' as const,
-            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
-          };
-    const key = JSON.stringify(next);
-    if (navWrittenRef.current === key || JSON.stringify(currentNavigation()) === key) {
-      navWrittenRef.current = key;
-      return;
-    }
-    navWrittenRef.current = key;
-    writeNavigation(next);
-  }, [view, selectedProjectId]);
-  useEffect(() => {
-    const onPop = (): void => {
-      const nav = parseNavigation(window.location.search, window.location.hash);
-      if (nav.projectId !== undefined) {
-        setSelectedProjectId(nav.projectId);
-      }
-      if (nav.view === 'card' && nav.cardId) {
-        setView({ name: 'card', cardId: nav.cardId });
-      } else if (nav.view === 'board') {
-        setView({ name: 'board' });
-      }
-      restoreNavigation(nav);
-    };
-    window.addEventListener('popstate', onPop);
-    return (): void => window.removeEventListener('popstate', onPop);
-  }, []);
   const [attentionOrigin, setAttentionOrigin] = useState<AttentionOrigin | null>(null);
   const [deskItems, setDeskItems] = useState<DeskItem[]>([]);
   const [deskNext, setDeskNext] = useState<string | null>(null);
@@ -315,6 +269,74 @@ export function Board(): JSX.Element {
       }
     })();
   }, []);
+  const navWrittenRef = useRef<string | null>(null);
+  const navBootRef = useRef(true);
+  const navTraversingRef = useRef(false);
+  useEffect(() => {
+    if (
+      initialNav.runId !== undefined &&
+      view.name === 'card' &&
+      view.cardId === initialNav.cardId
+    ) {
+      openRun(initialNav.runId);
+    }
+    // Initial deep link only.
+  }, []);
+  useEffect(() => {
+    const curView = currentNavigation().view;
+    if (curView !== undefined && curView !== 'board' && curView !== 'card') {
+      return;
+    }
+    if (navTraversingRef.current) {
+      navTraversingRef.current = false;
+      return;
+    }
+    const next =
+      view.name === 'card'
+        ? {
+            view: 'card' as const,
+            cardId: view.cardId,
+            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
+            ...(focusedRun?.runId ? { runId: focusedRun.runId } : {}),
+          }
+        : {
+            view: 'board' as const,
+            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
+          };
+    const key = JSON.stringify(next);
+    if (navWrittenRef.current === key || JSON.stringify(currentNavigation()) === key) {
+      navWrittenRef.current = key;
+      return;
+    }
+    navWrittenRef.current = key;
+    // Boot canonicalization replaces, never pushes, so Back never lands
+    // on a duplicate boot entry.
+    writeNavigation(next, navBootRef.current ? 'replace' : 'push');
+    navBootRef.current = false;
+  }, [view, selectedProjectId, focusedRun?.runId]);
+  useEffect(() => {
+    const onPop = (): void => {
+      navTraversingRef.current = true;
+      const nav = parseNavigation(window.location.search, window.location.hash);
+      if (nav.projectId !== undefined) {
+        setSelectedProjectId(nav.projectId);
+      }
+      if (nav.view === 'card' && nav.cardId) {
+        setView({ name: 'card', cardId: nav.cardId });
+        if (nav.runId !== undefined) {
+          openRun(nav.runId);
+        } else {
+          setFocusedRun(null);
+        }
+      } else if (nav.view === 'board') {
+        setView({ name: 'board' });
+        setFocusedRun(null);
+      }
+      restoreNavigation(nav);
+    };
+    window.addEventListener('popstate', onPop);
+    return (): void => window.removeEventListener('popstate', onPop);
+  }, [openRun]);
   const [cardDetail, setCardDetail] = useState<{
     card: CardRecord;
     attempts: AttemptRecord[];

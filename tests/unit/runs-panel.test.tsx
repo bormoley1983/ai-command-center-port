@@ -709,6 +709,7 @@ async function openCard(cardId: number): Promise<void> {
 beforeEach(() => {
   container = document.createElement('div');
   document.body.appendChild(container);
+  window.history.pushState({}, '', '/');
   resetState();
 });
 
