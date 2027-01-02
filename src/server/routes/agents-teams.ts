@@ -1,0 +1,68 @@
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { AppDatabase } from '../db/database.js';
+import { requireSession } from './auth.js';
+import type { SessionDeps } from '../auth/sessions.js';
+import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME, verifyCsrfToken } from '../auth/csrf.js';
+import { SESSION_COOKIE_NAME, verifySession } from '../auth/sessions.js';
+import { loadCredentialByAccountId } from '../auth/account-store.js';
+import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js';
+import { withWriteTransaction } from '../db/transaction.js';
+import * as d from '../agents-teams/domain.js';
+
+export interface AgentsTeamsRoutesOptions { db: AppDatabase; sessionDeps?: SessionDeps; }
+function bad(msg: string): Error { const e = new Error(msg) as Error & { statusCode: number; code: string }; e.statusCode = 422; e.code = 'agents-teams-invalid'; return e; }
+
+export async function agentsTeamsRoutes(server: FastifyInstance, options: AgentsTeamsRoutesOptions): Promise<void> {
+  const { db } = options;
+  const guard = requireSession(db, options.sessionDeps ?? {});
+  const actor = (req: FastifyRequest): string => {
+    const v = verifySession(db, req.cookies[SESSION_COOKIE_NAME] as string, options.sessionDeps ?? {});
+    const cred = v.valid ? loadCredentialByAccountId(db, v.session.accountId) : undefined;
+    if (!cred) {throw authenticationRequiredError();}
+    return cred.username;
+  };
+  const csrf = (req: FastifyRequest): void => {
+    if (!verifyCsrfToken(typeof req.headers[CSRF_HEADER_NAME] === 'string' ? (req.headers[CSRF_HEADER_NAME] as string) : undefined, req.cookies[CSRF_COOKIE_NAME])) {throw csrfFailedError();}
+  };
+  server.get('/api/agents-teams/handoffs', { preHandler: guard }, () => {
+    const rows = db.statement<Record<string, unknown>>('SELECT * FROM agents_teams_handoffs ORDER BY id').all();
+    return { handoffs: rows };
+  });
+  server.post('/api/agents-teams/guidance/preview', { preHandler: guard }, (req) => d.previewGuidance(req.body as never));
+  server.post('/api/agents-teams/team/preview', { preHandler: guard }, (req) => {
+    const b = req.body as Record<string, unknown>;
+    const mode = b.mode as d.TeamMode;
+    const check = d.rejectUnsupportedTeam(mode, { reviewer: (b.reviewer ?? null) as string | null });
+    if (!check.ok) {throw bad(check.reason ?? 'unsupported');}
+    return d.previewTeam(mode, { worker: b.worker as string | undefined, reviewer: (b.reviewer ?? null) as string | null, requestedAccess: b.requestedAccess as string[] | undefined, effectiveAccess: b.effectiveAccess as string[] | undefined });
+  });
+  server.post('/api/agents-teams/interchange/validate', { preHandler: guard }, (req) => {
+    const res = d.validateExport(((req.body as Record<string, unknown>).raw ?? '') as string);
+    if (!res.ok) {throw bad(res.reason ?? 'invalid-export');}
+    return res.preview;
+  });
+  server.post('/api/agents-teams/quota/decide', { preHandler: guard }, (req) => d.decideQuotaExhaustion(req.body as never));
+  server.post('/api/agents-teams/handoffs', { preHandler: guard }, (req, reply) => {
+    csrf(req);
+    const key = req.headers['idempotency-key'];
+    if (typeof key !== 'string' || !key) {throw bad('idempotency-key required');}
+    const b = req.body as Record<string, unknown>;
+    const fingerprint = JSON.stringify(b);
+    // Validate before the idempotency transaction so a persisted failure
+    // reason is not rolled back when the handler rejects.
+    const agents = (b.agents ?? []) as d.AgentRef[];
+    const check = d.validateHandoff({ recipientId: String(b.recipientId ?? ''), agents, targetRevision: Number(b.targetRevision ?? 0), currentRevision: Number(b.currentRevision ?? 0), projectId: b.projectId ? String(b.projectId) : undefined, blocked: Boolean(b.blocked) });
+    if (!check.ok) {
+      db.statement('INSERT INTO agents_teams_handoffs (source_card, recipient_id, project_id, brief, status, failure_reason, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)').run(String(b.sourceCard ?? ''), String(b.recipientId ?? ''), String(b.projectId ?? ''), String(b.brief ?? ''), 'failed', check.reason ?? 'invalid-handoff', actor(req), new Date().toISOString(), new Date().toISOString());
+      throw bad(check.reason ?? 'invalid-handoff');
+    }
+    return withWriteTransaction(db, () => {
+      const hit = db.statement<{ status_code: number; body: string }>('SELECT status_code, body FROM agents_teams_idempotency WHERE actor=? AND key=?').get(actor(req), key);
+      if (hit) { reply.status(hit.status_code); return JSON.parse(hit.body); }
+      const info = db.statement('INSERT INTO agents_teams_handoffs (source_card, recipient_id, project_id, brief, status, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)').run(String(b.sourceCard), String(b.recipientId), String(b.projectId), String(b.brief ?? ''), String(b.mode ?? 'saved'), actor(req), new Date().toISOString(), new Date().toISOString());
+      const body = { id: Number(info.lastInsertRowid), status: b.mode ?? 'saved' };
+      db.statement('INSERT INTO agents_teams_idempotency (actor,key,fingerprint,status_code,body,created_at) VALUES (?,?,?,?,?,?)').run(actor(req), key, fingerprint, 201, JSON.stringify(body), new Date().toISOString());
+      reply.status(201); return body;
+    });
+  });
+}
