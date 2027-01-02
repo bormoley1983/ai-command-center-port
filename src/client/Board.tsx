@@ -35,6 +35,13 @@
  * the settings storage milestone — deliberately NOT localStorage (A6).
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import {
+  parseNavigation,
+  writeNavigation,
+  restoreNavigation,
+  currentNavigation,
+  sanitizeInitialUrl,
+} from './navigation.js';
 import { getProviderAvailability, type ProviderAvailability } from './provider-api.js';
 import {
   BoardApiError,
@@ -154,12 +161,20 @@ export function retirePendingConversationDraft(
   }
 }
 
-export function Board(): JSX.Element {
+export function Board(props: { hidden?: boolean }): JSX.Element {
+  const hidden = props.hidden ?? false;
   const [projects, setProjects] = useState<ProjectRecord[] | null>(null);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const initialNav = parseNavigation(window.location.search, window.location.hash);
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(
+    initialNav.projectId ?? null,
+  );
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [cards, setCards] = useState<CardWithLatest[] | null>(null);
-  const [view, setView] = useState<View>({ name: 'board' });
+  const [view, setView] = useState<View>(
+    initialNav.view === 'card' && initialNav.cardId
+      ? { name: 'card', cardId: initialNav.cardId }
+      : { name: 'board' },
+  );
   const [attentionOrigin, setAttentionOrigin] = useState<AttentionOrigin | null>(null);
   const [deskItems, setDeskItems] = useState<DeskItem[]>([]);
   const [deskNext, setDeskNext] = useState<string | null>(null);
@@ -177,9 +192,17 @@ export function Board(): JSX.Element {
     revision?: number;
   } | null>(null);
   const openRunSeqRef = useRef(0);
+  // True while a run lookup is validating ownership; RunsPanel reports
+  // during this window must not publish a selection before validation.
+  const validatingRunRef = useRef(false);
+  // Dedicated to loadProjects: sharing genRef with the cards/desk
+  // effects let a concurrent load discard this one's response when
+  // initialNav preselects a project on reload.
+  const projectsGenRef = useRef(0);
   const pendingFocusRef = useRef<string | null>(null);
   const pendingFocusRunRef = useRef<number | null>(null);
   const lastFocusRef = useRef<string>('board-heading');
+  const lastFocusSeenRef = useRef(false);
   useEffect(() => {
     const onFocusIn = (event: FocusEvent): void => {
       const el = event.target as HTMLElement | null;
@@ -189,6 +212,7 @@ export function Board(): JSX.Element {
       const id = el?.dataset?.testid;
       if (id !== undefined && !id.startsWith('attention-')) {
         lastFocusRef.current = id;
+        lastFocusSeenRef.current = true;
       }
     };
     document.addEventListener('focusin', onFocusIn);
@@ -240,22 +264,255 @@ export function Board(): JSX.Element {
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
-  const openRun = useCallback((runId: number) => {
+  const openRun = useCallback((runId: number, expectedCardId?: number) => {
     const seq = ++openRunSeqRef.current;
+    validatingRunRef.current = true;
     void (async (): Promise<void> => {
       try {
         const detail = await getRun(runId);
         if (openRunSeqRef.current !== seq) {
           return; // a newer navigation superseded this response
         }
+        // A run bound to a different card must not yank the user
+        // onto that card while keeping the requested project.
+        if (expectedCardId !== undefined && detail.run.cardId !== expectedCardId) {
+          setFocusedRun(null); // roll back: never keep an unvalidated selection
+          return;
+        }
         setFocusedRun({ runId, cardId: detail.run.cardId });
         setView({ name: 'card', cardId: detail.run.cardId });
       } catch {
+        if (openRunSeqRef.current === seq) {
+          setFocusedRun(null); // roll back on failure
+        }
         // Leave the board where it is; the error strip belongs to
         // mutations, and recovery remains readable here.
+      } finally {
+        if (openRunSeqRef.current === seq) {
+          validatingRunRef.current = false;
+        }
       }
     })();
   }, []);
+  const navWrittenRef = useRef<string | null>(null);
+  const navBootRef = useRef(true);
+  const navTraversingRef = useRef(false);
+  // Keep the current board history entry's focus/scroll in sync when
+  // a card is focused, so Back from the card lands on an entry that
+  // points at that card (the boot entry predates any interaction).
+  useEffect(() => {
+    if (view.name !== 'board' || hidden) {
+      return;
+    }
+    const isCardEntry = (id: string | undefined): boolean =>
+      id?.startsWith('desk-card-') === true || id?.startsWith('card-') === true;
+    const syncEntry = (): void => {
+      const id = lastFocusRef.current;
+      if (!isCardEntry(id)) {
+        return;
+      }
+      writeNavigation(
+        {
+          view: 'board',
+          focus: id,
+          scroll: window.scrollY,
+          ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
+        },
+        'replace',
+      );
+    };
+    const onFocusIn = (event: FocusEvent): void => {
+      const id = (event.target as HTMLElement | null)?.dataset?.testid;
+      if (isCardEntry(id)) {
+        syncEntry();
+      }
+    };
+    // Scrolling after keyboard navigation must also be captured,
+    // not only the focus event itself.
+    let scrollRaf = 0;
+    const onScroll = (): void => {
+      if (scrollRaf !== 0) {
+        return;
+      }
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        syncEntry();
+      });
+    };
+    // Capture the scroll position synchronously on activation, before
+    // the view switch can cancel the queued animation frame.
+    const onActivate = (): void => {
+      syncEntry();
+    };
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('pointerdown', onActivate, true);
+    document.addEventListener('mousedown', onActivate, true);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return (): void => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('pointerdown', onActivate, true);
+      document.removeEventListener('mousedown', onActivate, true);
+      window.removeEventListener('scroll', onScroll);
+      if (scrollRaf !== 0) {
+        cancelAnimationFrame(scrollRaf);
+      }
+    };
+  }, [view, selectedProjectId, hidden]);
+  useEffect(() => {
+    // Board unmounts when the shell switches views, so on Back the
+    // shell handles popstate first and this instance mounts afterwards
+    // with no listener registered yet. Restore from the entry we
+    // mounted on (deferred/retried by restoreNavigation).
+    if (initialNav.focus !== undefined || initialNav.scroll !== undefined) {
+      restoreNavigation(initialNav);
+    }
+    // Initial deep link only.
+  }, []);
+  useEffect(() => {
+    if (
+      initialNav.runId !== undefined &&
+      view.name === 'card' &&
+      view.cardId === initialNav.cardId
+    ) {
+      openRun(initialNav.runId, initialNav.cardId);
+    }
+    // Initial deep link only.
+  }, []);
+  useEffect(() => {
+    // A hidden board (shell shows another view) must never write
+    // navigation: it would clobber e.g. legacy ?runId/?from filters.
+    if (hidden || projects === null) {
+      return;
+    }
+    const curView = currentNavigation().view;
+    if (curView !== undefined && curView !== 'board' && curView !== 'card') {
+      return;
+    }
+    if (navTraversingRef.current) {
+      navTraversingRef.current = false;
+      return;
+    }
+    // Consume the boot phase on every canonicalize run, including an
+    // already-canonical URL: later user transitions must push.
+    const isBoot = navBootRef.current;
+    navBootRef.current = false;
+    // The originating element unmounts with the view switch, so
+    // activeElement is body by effect time; use the tracked last
+    // focused testid instead (writeNavigation's capture is a fallback).
+    const focusToWrite = lastFocusSeenRef.current ? lastFocusRef.current : initialNav.focus;
+    const next =
+      view.name === 'card'
+        ? {
+            view: 'card' as const,
+            cardId: view.cardId,
+            ...(focusToWrite !== undefined ? { focus: focusToWrite } : {}),
+            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
+            ...((focusedRun?.runId ??
+            (isBoot && view.cardId === initialNav.cardId ? initialNav.runId : undefined))
+              ? {
+                  runId: focusedRun?.runId ?? initialNav.runId,
+                }
+              : {}),
+          }
+        : {
+            view: 'board' as const,
+            ...(focusToWrite !== undefined ? { focus: focusToWrite } : {}),
+            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
+          };
+    const key = JSON.stringify(next);
+    if (navWrittenRef.current === key || JSON.stringify(currentNavigation()) === key) {
+      navWrittenRef.current = key;
+      return;
+    }
+    navWrittenRef.current = key;
+    // Boot canonicalization replaces, never pushes, so Back never lands
+    // on a duplicate boot entry.
+    writeNavigation(next, isBoot ? 'replace' : 'push');
+  }, [view, selectedProjectId, focusedRun?.runId, hidden, projects]);
+  // Tab clicks (shell navigate) pushState without popstate: re-sync
+  // from the URL the same way traversal does.
+  useEffect(() => {
+    const onSync = (): void => {
+      openRunSeqRef.current += 1;
+      // Traversal/tab-sync supersedes the last written entry: drop the
+      // cache so the next user navigation is not suppressed by a stale key.
+      navWrittenRef.current = null;
+      const nav = currentNavigation();
+      if (nav.view === 'card' && nav.cardId) {
+        if (view.name !== 'card' || view.cardId !== nav.cardId) {
+          navTraversingRef.current = true;
+          setView({ name: 'card', cardId: nav.cardId });
+        }
+        if (nav.runId !== undefined) {
+          // Suppress the canonicalize write for the cleared selection;
+          // it re-runs once openRun publishes the validated run.
+          navTraversingRef.current = true;
+          // Clear first; openRun publishes only after ownership validates.
+          setFocusedRun(null);
+          openRun(nav.runId, nav.cardId);
+        } else if (focusedRun !== null) {
+          setFocusedRun(null);
+        }
+      } else if (nav.view === 'board') {
+        if (view.name !== 'board') {
+          navTraversingRef.current = true;
+          setView({ name: 'board' });
+        }
+        if (focusedRun !== null) {
+          setFocusedRun(null);
+        }
+      }
+    };
+    window.addEventListener('herdr:board-sync', onSync);
+    return (): void => window.removeEventListener('herdr:board-sync', onSync);
+  }, [openRun, view, focusedRun]);
+  useEffect(() => {
+    const onPop = (): void => {
+      sanitizeInitialUrl();
+      // Invalidate any pending run lookup: Back/Forward supersedes it.
+      openRunSeqRef.current += 1;
+      // Traversal supersedes the last written entry: drop the cache so
+      // reopening the same card pushes again instead of being suppressed.
+      navWrittenRef.current = null;
+      const nav = parseNavigation(window.location.search, window.location.hash);
+      // Suppress the next canonicalize write only when the rendered
+      // state actually changes; otherwise the flag would stick and
+      // swallow the following user navigation.
+      const runChanges =
+        nav.view === 'card' &&
+        nav.cardId !== undefined &&
+        (focusedRun?.runId ?? null) !== (nav.runId ?? null);
+      const stateChanges =
+        (nav.view === 'card' &&
+          nav.cardId !== undefined &&
+          (view.name !== 'card' || view.cardId !== nav.cardId || runChanges)) ||
+        (nav.view === 'board' && view.name !== 'board') ||
+        (nav.projectId !== undefined && nav.projectId !== selectedProjectId);
+      if (stateChanges) {
+        navTraversingRef.current = true;
+      }
+      if (nav.projectId !== undefined) {
+        setSelectedProjectId(nav.projectId);
+      }
+      if (nav.view === 'card' && nav.cardId) {
+        setView({ name: 'card', cardId: nav.cardId });
+        if (nav.runId !== undefined) {
+          // Clear first so the previous run never lingers; openRun
+          // publishes the selection only after ownership validates.
+          setFocusedRun(null);
+          openRun(nav.runId, nav.cardId);
+        } else {
+          setFocusedRun(null);
+        }
+      } else if (nav.view === 'board') {
+        setView({ name: 'board' });
+        setFocusedRun(null);
+      }
+      restoreNavigation(nav);
+    };
+    window.addEventListener('popstate', onPop);
+    return (): void => window.removeEventListener('popstate', onPop);
+  }, [openRun, view, selectedProjectId, focusedRun]);
   const [cardDetail, setCardDetail] = useState<{
     card: CardRecord;
     attempts: AttemptRecord[];
@@ -830,18 +1087,18 @@ export function Board(): JSX.Element {
   );
 
   const loadProjects = useCallback(async (): Promise<void> => {
-    const gen = ++genRef.current;
+    const gen = ++projectsGenRef.current;
     try {
       const { projects: list } = await listProjects();
-      if (genRef.current !== gen) {
+      if (projectsGenRef.current !== gen) {
         return;
       }
       const recovered = await applyAuthoritativeList(list);
-      if (!recovered && genRef.current === gen) {
+      if (!recovered && projectsGenRef.current === gen) {
         setLoadError(null);
       }
     } catch (error) {
-      if (genRef.current === gen) {
+      if (projectsGenRef.current === gen) {
         setLoadError(toErrorInfo(error));
       }
     }
@@ -1790,6 +2047,9 @@ export function Board(): JSX.Element {
                   onSubmit={submitMutation}
                   refreshTick={runsTick}
                   onSelectedRunChange={(runId) => {
+                    if (validatingRunRef.current) {
+                      return; // openRun is validating; do not publish yet
+                    }
                     if (
                       focusedRun !== null &&
                       focusedRun.cardId === cardDetail.card.id &&

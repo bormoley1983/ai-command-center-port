@@ -8,7 +8,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement, StrictMode } from 'react';
+import { act, createElement, StrictMode, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Board, retirePendingConversationDraft } from '../../src/client/Board.js';
 import { registerProject } from '../../src/client/board-api.js';
@@ -495,6 +495,7 @@ function setSelect(testId: string, value: string): void {
 beforeEach(() => {
   container = document.createElement('div');
   document.body.appendChild(container);
+  window.history.pushState({}, '', '/');
   resetState();
 });
 
@@ -3718,5 +3719,397 @@ describe('S10 workspace recovery', () => {
     expect(text('missing-project-recovery')).toContain('No projects remain');
     expect(byTestId('registration-panel')).not.toBeNull();
     expect(document.activeElement?.getAttribute('data-testid')).toBe('reg-path');
+  });
+});
+
+describe('Task 10 deep-link popstate', () => {
+  beforeEach(() => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })], 2: [] },
+      detailByProject: {
+        1: detailA,
+        2: {
+          project: projectB,
+          exclusions: detailA.exclusions,
+          capabilities: detailA.capabilities,
+        },
+      },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+  });
+
+  it('popstate restores project, card view, then board view', async () => {
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=board&projectId=2');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('2');
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    expect(text('card-detail-title')).toContain('Card Eleven');
+    window.history.pushState({}, '', '/?view=card&cardId=11');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    expect(text('card-detail-title')).toContain('Card Eleven');
+    window.history.pushState({}, '', '/?view=card');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    window.history.pushState({}, '', '/?view=metrics');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('1');
+  });
+});
+
+describe('Task 10 runId binding on traversal', () => {
+  it('popstate with runId opens that run on its card; board popstate clears it', async () => {
+    runDetailFixture = {
+      run: {
+        id: 7,
+        cardId: 11,
+        projectId: 1,
+        goal: 'g',
+        state: 'executing',
+        stateVersion: 1,
+        resumeState: null,
+        resumeReason: null,
+        createdAt: '2026-06-01T12:00:00.000Z',
+        updatedAt: '2026-06-01T12:00:00.000Z',
+        cycleExtension: 0,
+      },
+      questions: [],
+    };
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle(10);
+    expect(byTestId('run-detail')).not.toBeNull();
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    expect(byTestId('run-detail')).toBeNull();
+  });
+});
+
+describe('Review 35dc0028 remediation', () => {
+  const runFixture = {
+    run: {
+      id: 7,
+      cardId: 11,
+      projectId: 1,
+      goal: 'g',
+      state: 'executing',
+      stateVersion: 1,
+      resumeState: null,
+      resumeReason: null,
+      createdAt: '2026-06-01T12:00:00.000Z',
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      cycleExtension: 0,
+    },
+    questions: [],
+  };
+
+  it('canonical boot URL: first card navigation pushes, not replaces', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    window.history.replaceState({}, '', '/?view=board&projectId=1');
+    renderBoard();
+    await settle();
+    const before = window.history.length;
+    act(() => {
+      (byTestId('desk-card-11') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(window.location.search).toContain('view=card');
+    expect(window.history.length).toBe(before + 1);
+  });
+
+  it('traversal flag is scoped: Board->Preferences->Back->Board->card writes URL', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=preferences');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    act(() => {
+      (byTestId('desk-card-11') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(window.location.search).toContain('view=card');
+    expect(window.location.search).toContain('cardId=11');
+  });
+
+  it('Back to board while getRun is pending invalidates the lookup', async () => {
+    runDetailFixture = runFixture;
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    // Back before the getRun response resolves.
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle(10);
+    expect(byTestId('run-detail')).toBeNull();
+    expect(byTestId('card-detail-title')).toBeNull();
+  });
+
+  it('traversal run 7 -> run 8 on the same card selects run 8', async () => {
+    runDetailFixture = runFixture;
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle(10);
+    expect(text('run-detail-state')).toBe('Executing');
+    runDetailFixture = {
+      ...runFixture,
+      run: { ...runFixture.run, id: 8, state: 'paused' },
+    };
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=8');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle(10);
+    expect(text('run-detail-state')).toBe('Paused');
+  });
+
+  it('hidden board does not write navigation', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    window.history.replaceState({}, '', '/?from=2026-01-01');
+    const HiddenBoard = (): JSX.Element => createElement(Board, { hidden: true });
+    const r = createRoot(container);
+    act(() => {
+      r.render(createElement(HiddenBoard));
+    });
+    await settle();
+    expect(window.location.search).toBe('?from=2026-01-01');
+    act(() => {
+      r.unmount();
+    });
+  });
+
+  it('board-sync event resets a mounted card view to the board URL', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    act(() => {
+      (byTestId('desk-card-11') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(text('card-detail-title')).toContain('Card Eleven');
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new CustomEvent('herdr:board-sync'));
+    });
+    await settle();
+    expect(text('card-detail-title')).toBe('');
+    expect(byTestId('desk-card-11')).not.toBeNull();
+  });
+
+  it('board-sync to a card URL opens the card and clears run when absent', async () => {
+    runDetailFixture = {
+      run: {
+        id: 7,
+        cardId: 11,
+        projectId: 1,
+        goal: 'g',
+        state: 'executing',
+        stateVersion: 1,
+        resumeState: null,
+        resumeReason: null,
+        createdAt: '2026-06-01T12:00:00.000Z',
+        updatedAt: '2026-06-01T12:00:00.000Z',
+        cycleExtension: 0,
+      },
+      questions: [],
+    };
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
+    act(() => {
+      window.dispatchEvent(new CustomEvent('herdr:board-sync'));
+    });
+    await settle(10);
+    expect(byTestId('run-detail')).not.toBeNull();
+    expect(text('run-detail-state')).toBe('Executing');
+  });
+
+  it('scroll after card focus syncs the board entry scroll', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    window.history.replaceState({}, '', '/?view=board&projectId=1');
+    renderBoard();
+    await settle();
+    const gridBtn = byTestId('card-11') as HTMLElement;
+    act(() => {
+      gridBtn.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      gridBtn.focus();
+    });
+    act(() => {
+      window.dispatchEvent(new Event('scroll'));
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(window.location.search).toContain('focus=card-11');
+  });
+
+  it('focusing a grid card button syncs the board entry', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    window.history.replaceState({}, '', '/?view=board&projectId=1');
+    renderBoard();
+    await settle();
+    const gridBtn = byTestId('card-11') as HTMLElement;
+    act(() => {
+      gridBtn.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      gridBtn.focus();
+    });
+    expect(window.location.search).toContain('focus=card-11');
+  });
+
+  it('mismatched run detail does not switch cards', async () => {
+    runDetailFixture = {
+      ...runFixture,
+      run: { ...runFixture.run, cardId: 99 },
+    };
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle(10);
+    // The requested card stays on screen; no switch to card 99, and
+    // no unvalidated run selection is published.
+    expect(text('card-detail-title')).toContain('Card Eleven');
+    expect(window.location.search).toContain('cardId=11');
+    expect(byTestId('run-detail')).toBeNull();
+  });
+
+  it('reopening the same card after Back pushes a fresh entry', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    window.history.replaceState({}, '', '/?view=board&projectId=1');
+    renderBoard();
+    await settle();
+    const openCard = (): void => {
+      act(() => {
+        (byTestId('desk-card-11') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    openCard();
+    await settle();
+    expect(window.location.search).toContain('view=card');
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    const afterBack = window.history.length;
+    openCard();
+    await settle();
+    expect(window.location.search).toContain('view=card');
+    expect(window.history.length).toBe(afterBack + 1);
   });
 });

@@ -108,6 +108,15 @@ export async function ensureProjectWithPrefix(
 ): Promise<string> {
   const panel = page.getByTestId('registration-panel');
   if (!(await panel.isVisible())) {
+    // A prior test may have persisted a last-safe-screen (e.g.
+    // preferences) server-side; start from the board explicitly.
+    const boardTab = page.getByTestId('view-board');
+    if (!(await boardTab.isVisible().catch(() => false))) {
+      await page.waitForTimeout(500);
+    }
+    if ((await boardTab.getAttribute('aria-pressed')) !== 'true') {
+      await boardTab.press('Enter');
+    }
     // A populated board: look for an existing option with our prefix.
     const picker = page.getByTestId('project-select');
     await expect(picker).toBeVisible({ timeout: 15_000 });
