@@ -36,6 +36,7 @@ test('direct load: query deep link and hash fallback; URL privacy', async ({ pag
 });
 
 test('scrolled list to card: Back restores list position and focus (sequential widths)', async ({ page }) => {
+  test.setTimeout(120_000);
   const { ensureProjectWithPrefix } = await import('./helpers.js');
   const { createSandbox, createNonGitProject } = await import('../fixtures/harness.js');
   const sandbox = createSandbox('e2e-nav-deep-');

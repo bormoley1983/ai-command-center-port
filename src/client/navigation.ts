@@ -7,7 +7,7 @@
  * Allowlist only: view + positive integer ids + scroll + a safe focus testid.
  * Never goal text, folder/root paths, or credentials/secrets.
  */
-export const SHELL_VIEWS = ['board', 'metrics', 'provider', 'operations', 'preferences'] as const;
+export const SHELL_VIEWS = ['board', 'metrics', 'provider', 'operations', 'preferences', 'catalogue'] as const;
 export type ShellView = (typeof SHELL_VIEWS)[number];
 export type NavView = ShellView | 'card';
 
