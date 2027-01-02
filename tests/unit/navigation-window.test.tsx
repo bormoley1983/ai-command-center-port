@@ -12,18 +12,19 @@ import {
 
 describe('navigation window integration', () => {
   it('writes push and replace entries and reads them back', () => {
+    // Outgoing scroll (0 in jsdom) is captured into every entry.
     writeNavigation({ view: 'metrics', projectId: 2 }, 'push');
-    expect(currentNavigation()).toEqual({ view: 'metrics', projectId: 2 });
-    expect(window.location.search).toBe('?view=metrics&projectId=2');
+    expect(currentNavigation()).toEqual({ view: 'metrics', projectId: 2, scroll: 0 });
     writeNavigation({ view: 'board' }, 'replace');
-    expect(currentNavigation()).toEqual({ view: 'board' });
+    expect(currentNavigation()).toEqual({ view: 'board', scroll: 0 });
   });
-  it('restores scroll and focus, no-ops without focus/scroll', () => {
+  it('restores scroll and focus (deferred), no-ops without focus/scroll', async () => {
     const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
     const el = document.createElement('button');
     el.dataset.testid = 'target-1';
     document.body.appendChild(el);
     restoreNavigation({ scroll: 42, focus: 'target-1' });
+    await new Promise((r) => setTimeout(r, 20));
     expect(scrollTo).toHaveBeenCalledWith(0, 42);
     expect(document.activeElement).toBe(el);
     restoreNavigation({});
@@ -65,5 +66,28 @@ describe('sanitizeInitialUrl', () => {
     sanitizeInitialUrl();
     expect(window.location.hash).toBe('');
     expect(window.location.search).toBe('?view=operations');
+  });
+});
+
+describe('writeNavigation / restoreNavigation focus capture', () => {
+  it('records outgoing scroll + focused testid and restores after mount', async () => {
+    const nav = await import('../../src/client/navigation.js');
+    const src = document.createElement('button');
+    src.dataset.testid = 'desk-card-42';
+    document.body.appendChild(src);
+    src.focus();
+    nav.writeNavigation({ view: 'card', cardId: 42 });
+    expect(window.location.search).toContain('focus=desk-card-42');
+    // Simulate destination render delay: remove source, restore, then mount target.
+    src.remove();
+    nav.restoreNavigation({ view: 'board', focus: 'desk-card-42' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect((document.activeElement as HTMLElement | null)?.dataset.testid).not.toBe('desk-card-42');
+    const dst = document.createElement('button');
+    dst.dataset.testid = 'desk-card-42';
+    document.body.appendChild(dst);
+    await new Promise((r) => setTimeout(r, 120));
+    expect((document.activeElement as HTMLElement | null)?.dataset.testid).toBe('desk-card-42');
+    dst.remove();
   });
 });

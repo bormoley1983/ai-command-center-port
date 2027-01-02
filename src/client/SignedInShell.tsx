@@ -77,7 +77,9 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   }, []);
   const navigate = (next: ShellView): void => {
     userNavigatedRef.current = true;
-    writeNavigation({ view: next, scroll: window.scrollY, focus: `view-${next}` });
+    // No explicit focus/scroll: writeNavigation records the outgoing
+    // screen's scroll + focused element so Back restores the origin.
+    writeNavigation({ view: next });
     setView(next);
   };
   useEffect(() => {

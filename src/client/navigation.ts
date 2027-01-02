@@ -7,7 +7,14 @@
  * Allowlist only: view + positive integer ids + scroll + a safe focus testid.
  * Never goal text, folder/root paths, or credentials/secrets.
  */
-export const SHELL_VIEWS = ['board', 'metrics', 'provider', 'operations', 'preferences', 'catalogue'] as const;
+export const SHELL_VIEWS = [
+  'board',
+  'metrics',
+  'provider',
+  'operations',
+  'preferences',
+  'catalogue',
+] as const;
 export type ShellView = (typeof SHELL_VIEWS)[number];
 export type NavView = ShellView | 'card';
 
@@ -145,12 +152,21 @@ export function writeNavigation(state: NavigationState, mode: 'push' | 'replace'
   if (typeof window === 'undefined') {
     return;
   }
-  const qs = encodeNavigation(state);
+  // Capture the outgoing screen's scroll + focused element so Back can
+  // restore it. Explicit scroll/focus in `state` (the destination)
+  // wins; otherwise record where the user actually was.
+  const outgoing: NavigationState = { scroll: window.scrollY };
+  const active = document.activeElement as HTMLElement | null;
+  if (active?.dataset?.testid) {
+    outgoing.focus = active.dataset.testid;
+  }
+  const merged = { ...outgoing, ...state };
+  const qs = encodeNavigation(merged);
   const url = qs === '' ? window.location.pathname : `${window.location.pathname}?${qs}`;
   if (mode === 'push') {
-    window.history.pushState(state, '', url);
+    window.history.pushState(merged, '', url);
   } else {
-    window.history.replaceState(state, '', url);
+    window.history.replaceState(merged, '', url);
   }
 }
 
@@ -165,14 +181,32 @@ export function restoreNavigation(state: NavigationState): void {
   if (typeof window === 'undefined') {
     return;
   }
-  if (state.scroll !== undefined) {
-    window.scrollTo(0, state.scroll);
-  }
-  if (state.focus) {
-    const el = document.querySelector(`[data-testid="${state.focus}"]`);
-    el?.scrollIntoView?.();
-    (el as HTMLElement | null)?.focus?.();
-  }
+  // Deferred + retried: popstate fires before React renders (and before
+  // async data loads) the destination, so the target may not exist yet.
+  // focus({preventScroll:true}) avoids scrollIntoView undoing the
+  // restored offset; scroll is re-applied after a successful focus.
+  let attempts = 0;
+  const attempt = (): void => {
+    if (state.scroll !== undefined) {
+      window.scrollTo(0, state.scroll);
+    }
+    if (!state.focus) {
+      return;
+    }
+    const el = document.querySelector(`[data-testid="${state.focus}"]`) as HTMLElement | null;
+    if (el !== null) {
+      el.focus({ preventScroll: true });
+      if (document.activeElement === el && state.scroll !== undefined) {
+        window.scrollTo(0, state.scroll);
+      }
+      return;
+    }
+    attempts += 1;
+    if (attempts < 40) {
+      setTimeout(attempt, 50);
+    }
+  };
+  setTimeout(attempt, 0);
 }
 
 export function isDeniedKey(key: string): boolean {
@@ -192,9 +226,13 @@ export const SAFE_FILTER_KEYS = [
 
 /** Replace the boot entry with a sanitized route (query or hash), preserving safe filters. */
 export function sanitizeInitialUrl(): void {
-  if (typeof window === 'undefined') {return;}
+  if (typeof window === 'undefined') {
+    return;
+  }
   const raw = window.location.search + window.location.hash;
-  if (raw === '') {return;}
+  if (raw === '') {
+    return;
+  }
   const params = new URLSearchParams(window.location.search);
   const before = params.toString();
   for (const key of [...params.keys()]) {
@@ -204,15 +242,18 @@ export function sanitizeInitialUrl(): void {
       key.toLowerCase().includes('password') ||
       key.toLowerCase().includes('token') ||
       key.toLowerCase().includes('secret')
-    )
-      {params.delete(key);}
+    ) {
+      params.delete(key);
+    }
   }
   const nav = parseNavigation(window.location.search, window.location.hash);
   const qs = encodeNavigation(nav);
   const merged = new URLSearchParams(qs);
   for (const k of SAFE_FILTER_KEYS) {
     const v = params.get(k);
-    if (v) {merged.set(k, v);}
+    if (v) {
+      merged.set(k, v);
+    }
   }
   const finalQs = merged.toString();
   if (finalQs !== before || window.location.hash !== '') {

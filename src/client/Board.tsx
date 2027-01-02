@@ -190,9 +190,14 @@ export function Board(): JSX.Element {
     revision?: number;
   } | null>(null);
   const openRunSeqRef = useRef(0);
+  // Dedicated to loadProjects: sharing genRef with the cards/desk
+  // effects let a concurrent load discard this one's response when
+  // initialNav preselects a project on reload.
+  const projectsGenRef = useRef(0);
   const pendingFocusRef = useRef<string | null>(null);
   const pendingFocusRunRef = useRef<number | null>(null);
   const lastFocusRef = useRef<string>('board-heading');
+  const lastFocusSeenRef = useRef(false);
   useEffect(() => {
     const onFocusIn = (event: FocusEvent): void => {
       const el = event.target as HTMLElement | null;
@@ -202,6 +207,7 @@ export function Board(): JSX.Element {
       const id = el?.dataset?.testid;
       if (id !== undefined && !id.startsWith('attention-')) {
         lastFocusRef.current = id;
+        lastFocusSeenRef.current = true;
       }
     };
     document.addEventListener('focusin', onFocusIn);
@@ -272,6 +278,40 @@ export function Board(): JSX.Element {
   const navWrittenRef = useRef<string | null>(null);
   const navBootRef = useRef(true);
   const navTraversingRef = useRef(false);
+  // Keep the current board history entry's focus/scroll in sync when
+  // a card is focused, so Back from the card lands on an entry that
+  // points at that card (the boot entry predates any interaction).
+  useEffect(() => {
+    if (view.name !== 'board') {
+      return;
+    }
+    const onFocusIn = (event: FocusEvent): void => {
+      const id = (event.target as HTMLElement | null)?.dataset?.testid;
+      if (id?.startsWith('desk-card-')) {
+        writeNavigation(
+          {
+            view: 'board',
+            focus: id,
+            scroll: window.scrollY,
+            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
+          },
+          'replace',
+        );
+      }
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return (): void => document.removeEventListener('focusin', onFocusIn);
+  }, [view, selectedProjectId]);
+  useEffect(() => {
+    // Board unmounts when the shell switches views, so on Back the
+    // shell handles popstate first and this instance mounts afterwards
+    // with no listener registered yet. Restore from the entry we
+    // mounted on (deferred/retried by restoreNavigation).
+    if (initialNav.focus !== undefined || initialNav.scroll !== undefined) {
+      restoreNavigation(initialNav);
+    }
+    // Initial deep link only.
+  }, []);
   useEffect(() => {
     if (
       initialNav.runId !== undefined &&
@@ -291,16 +331,22 @@ export function Board(): JSX.Element {
       navTraversingRef.current = false;
       return;
     }
+    // The originating element unmounts with the view switch, so
+    // activeElement is body by effect time; use the tracked last
+    // focused testid instead (writeNavigation's capture is a fallback).
+    const focusToWrite = lastFocusSeenRef.current ? lastFocusRef.current : initialNav.focus;
     const next =
       view.name === 'card'
         ? {
             view: 'card' as const,
             cardId: view.cardId,
+            ...(focusToWrite !== undefined ? { focus: focusToWrite } : {}),
             ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
             ...(focusedRun?.runId ? { runId: focusedRun.runId } : {}),
           }
         : {
             view: 'board' as const,
+            ...(focusToWrite !== undefined ? { focus: focusToWrite } : {}),
             ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
           };
     const key = JSON.stringify(next);
@@ -911,18 +957,18 @@ export function Board(): JSX.Element {
   );
 
   const loadProjects = useCallback(async (): Promise<void> => {
-    const gen = ++genRef.current;
+    const gen = ++projectsGenRef.current;
     try {
       const { projects: list } = await listProjects();
-      if (genRef.current !== gen) {
+      if (projectsGenRef.current !== gen) {
         return;
       }
       const recovered = await applyAuthoritativeList(list);
-      if (!recovered && genRef.current === gen) {
+      if (!recovered && projectsGenRef.current === gen) {
         setLoadError(null);
       }
     } catch (error) {
-      if (genRef.current === gen) {
+      if (projectsGenRef.current === gen) {
         setLoadError(toErrorInfo(error));
       }
     }

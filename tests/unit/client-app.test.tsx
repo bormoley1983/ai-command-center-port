@@ -328,17 +328,27 @@ describe('SignedInShell card deep links', () => {
     window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
     vi.stubGlobal('fetch', apiFetchRouter({ version: '9.9.9' }));
     renderShell();
-    for (let i = 0; i < 6; i += 1) {await flush();}
+    for (let i = 0; i < 6; i += 1) {
+      await flush();
+    }
     const boardTab = container.querySelector('[data-testid="view-board"]') as HTMLElement | null;
     expect(boardTab?.getAttribute('aria-pressed')).toBe('true');
     expect(window.location.search).not.toContain('view=metrics');
     window.history.pushState({}, '', '/?view=board&projectId=2');
-    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
     await flush();
-    expect(container.querySelector('[data-testid="view-board"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(
+      container.querySelector('[data-testid="view-board"]')?.getAttribute('aria-pressed'),
+    ).toBe('true');
     window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
-    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
     await flush();
-    expect(container.querySelector('[data-testid="view-board"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(
+      container.querySelector('[data-testid="view-board"]')?.getAttribute('aria-pressed'),
+    ).toBe('true');
   });
 });

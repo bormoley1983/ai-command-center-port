@@ -559,7 +559,8 @@ for (const width of [1440, 768, 390, 320]) {
       pendingCommand: command,
     };
     await page.reload();
-    await page.getByTestId('card-11').click();
+    // Deep links restore the card view on reload (no board-grid click).
+    await expect(page.getByTestId('run-detail-state')).toBeVisible({ timeout: 15_000 });
     await capture('command-approval', 'command-approvals');
     await expect(page.getByTestId('pending-execution')).toHaveCount(0);
     const approve = page.getByRole('button', { name: 'Approve', exact: true });
@@ -582,7 +583,8 @@ for (const width of [1440, 768, 390, 320]) {
       pendingExecution: [{ ...command, status: 'granted', resolvedAt: timestamp }],
     };
     await page.reload();
-    await page.getByTestId('card-11').click();
+    // Deep links restore the card view on reload (no board-grid click).
+    await expect(page.getByTestId('run-detail-state')).toBeVisible({ timeout: 15_000 });
     await capture('pending-execution', 'pending-execution');
     await expect(page.getByTestId('pending-execution')).toHaveAccessibleName(/Granted/);
     await expect(page.getByTestId('execute-command-check-release')).toBeEnabled();
@@ -611,6 +613,8 @@ for (const width of [1440, 768, 390, 320]) {
       cycleCapPause: true,
     };
     await page.reload();
+    // Deep links restore the metrics view; return to the board first.
+    await page.getByTestId('view-board').press('Enter');
     await page.getByTestId('card-11').press('Enter');
     await capture('cycle-cap', 'cycle-cap-panel');
     const consent = page.getByRole('checkbox', { name: /explicitly consent/ });
