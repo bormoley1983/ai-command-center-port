@@ -35,6 +35,12 @@
  * the settings storage milestone — deliberately NOT localStorage (A6).
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import {
+  parseNavigation,
+  writeNavigation,
+  restoreNavigation,
+  currentNavigation,
+} from './navigation.js';
 import { getProviderAvailability, type ProviderAvailability } from './provider-api.js';
 import {
   BoardApiError,
@@ -154,12 +160,65 @@ export function retirePendingConversationDraft(
   }
 }
 
+let navBootConsumed = false;
 export function Board(): JSX.Element {
   const [projects, setProjects] = useState<ProjectRecord[] | null>(null);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const initialNav = !navBootConsumed
+    ? ((navBootConsumed = true), parseNavigation(window.location.search, window.location.hash))
+    : {};
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(
+    initialNav.projectId ?? null,
+  );
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [cards, setCards] = useState<CardWithLatest[] | null>(null);
-  const [view, setView] = useState<View>({ name: 'board' });
+  const [view, setView] = useState<View>(
+    initialNav.view === 'card' && initialNav.cardId
+      ? { name: 'card', cardId: initialNav.cardId }
+      : { name: 'board' },
+  );
+  const navWrittenRef = useRef<string | null>(null);
+  useEffect(() => {
+    // Never overwrite a shell-view URL (metrics/preferences/...): the
+    // shell owns those entries, including their focus/scroll state.
+    const curView = currentNavigation().view;
+    if (curView !== undefined && curView !== 'board' && curView !== 'card') {
+      return;
+    }
+    const next =
+      view.name === 'card'
+        ? {
+            view: 'card' as const,
+            cardId: view.cardId,
+            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
+          }
+        : {
+            view: 'board' as const,
+            ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
+          };
+    const key = JSON.stringify(next);
+    if (navWrittenRef.current === key || JSON.stringify(currentNavigation()) === key) {
+      navWrittenRef.current = key;
+      return;
+    }
+    navWrittenRef.current = key;
+    writeNavigation(next);
+  }, [view, selectedProjectId]);
+  useEffect(() => {
+    const onPop = (): void => {
+      const nav = parseNavigation(window.location.search, window.location.hash);
+      if (nav.projectId !== undefined) {
+        setSelectedProjectId(nav.projectId);
+      }
+      if (nav.view === 'card' && nav.cardId) {
+        setView({ name: 'card', cardId: nav.cardId });
+      } else if (nav.view === 'board') {
+        setView({ name: 'board' });
+      }
+      restoreNavigation(nav);
+    };
+    window.addEventListener('popstate', onPop);
+    return (): void => window.removeEventListener('popstate', onPop);
+  }, []);
   const [attentionOrigin, setAttentionOrigin] = useState<AttentionOrigin | null>(null);
   const [deskItems, setDeskItems] = useState<DeskItem[]>([]);
   const [deskNext, setDeskNext] = useState<string | null>(null);

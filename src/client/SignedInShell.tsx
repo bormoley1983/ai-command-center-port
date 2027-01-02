@@ -21,6 +21,12 @@ import { CoordinatorPanel } from './CoordinatorPanel.js';
 import { SessionActionsPanel } from './SessionActionsPanel.js';
 import { fetchActiveWork, saveLastSafeScreen } from './lifecycle-api.js';
 import { getBoardLifecycle } from './d6c-bridge.js';
+import {
+  parseNavigation,
+  writeNavigation,
+  restoreNavigation,
+  type ShellView,
+} from './navigation.js';
 
 type ApiStatus =
   | { state: 'connecting' }
@@ -45,16 +51,37 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   // A History deep link (runId in the URL) boots straight to Metrics so
   // the dashboard can restore the applied filters instead of landing on
   // the board and dropping the selection.
-  const [view, setView] = useState<
-    'board' | 'metrics' | 'provider' | 'operations' | 'preferences' | 'catalogue'
-  >(() =>
-    typeof window !== 'undefined' &&
-    ['projectId', 'from', 'to', 'model', 'outcome', 'agent', 'service', 'runId', 'timeZone'].some(
-      (k) => new URLSearchParams(window.location.search).has(k),
-    )
-      ? 'metrics'
-      : 'board',
-  );
+  const [view, setView] = useState<ShellView>(() => {
+    if (typeof window === 'undefined') {
+      return 'board';
+    }
+    const nav = parseNavigation(window.location.search, window.location.hash);
+    if (nav.view && nav.view !== 'card') {
+      return nav.view;
+    }
+    // S17: a bare metrics-filter deep link (no explicit view) still
+    // boots straight to Metrics so the dashboard restores the filters.
+    const params = new URLSearchParams(window.location.search);
+    const metricsKey = ['from', 'to', 'model', 'outcome', 'agent', 'service', 'runId', 'timeZone'];
+    return metricsKey.some((k) => params.has(k)) ? 'metrics' : 'board';
+  });
+  const navigate = (next: ShellView): void => {
+    userNavigatedRef.current = true;
+    writeNavigation({ view: next, scroll: window.scrollY, focus: `view-${next}` });
+    setView(next);
+  };
+  useEffect(() => {
+    const onPop = (): void => {
+      const nav = parseNavigation(window.location.search, window.location.hash);
+      if (nav.view && nav.view !== 'card') {
+        userNavigatedRef.current = true;
+        setView(nav.view);
+      }
+      restoreNavigation(nav);
+    };
+    window.addEventListener('popstate', onPop);
+    return (): void => window.removeEventListener('popstate', onPop);
+  }, []);
   // D6c: restore the last safe screen first; only persist view changes
   // after restoration completes, so the default 'board' write cannot
   // race and overwrite the saved screen, and a late response cannot
@@ -72,8 +99,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           if (cancelled) {
             return;
           }
+          const urlView = parseNavigation(window.location.search, window.location.hash).view;
           if (
             !userNavigatedRef.current &&
+            !(urlView && urlView !== 'card') &&
             r.lastSafeScreen &&
             ['board', 'metrics', 'provider', 'operations', 'preferences', 'catalogue'].includes(
               r.lastSafeScreen,
@@ -153,10 +182,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'board'}
-            onClick={() => {
-              userNavigatedRef.current = true;
-              setView('board');
-            }}
+            onClick={() => navigate('board')}
             data-testid="view-board"
           >
             Board
@@ -164,10 +190,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'provider'}
-            onClick={() => {
-              userNavigatedRef.current = true;
-              setView('provider');
-            }}
+            onClick={() => navigate('provider')}
             data-testid="view-provider"
           >
             Provider setup
@@ -175,10 +198,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'metrics'}
-            onClick={() => {
-              userNavigatedRef.current = true;
-              setView('metrics');
-            }}
+            onClick={() => navigate('metrics')}
             data-testid="view-metrics"
           >
             Metrics
@@ -186,10 +206,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'operations'}
-            onClick={() => {
-              userNavigatedRef.current = true;
-              setView('operations');
-            }}
+            onClick={() => navigate('operations')}
             data-testid="view-operations"
           >
             Coordinator
@@ -197,10 +214,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           <button
             type="button"
             aria-pressed={view === 'preferences'}
-            onClick={() => {
-              userNavigatedRef.current = true;
-              setView('preferences');
-            }}
+            onClick={() => navigate('preferences')}
             data-testid="view-preferences"
           >
             Preferences

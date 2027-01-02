@@ -546,6 +546,8 @@ describe('SignedInShell restoration races', () => {
   });
 
   it('a transient active-work failure retries and restores the saved screen', async () => {
+    // Deep-link URLs written by earlier tests must not mask restoration.
+    window.history.pushState({}, '', '/');
     vi.useFakeTimers();
     const { SignedInShell } = await import('../../src/client/SignedInShell.js');
     let calls = 0;

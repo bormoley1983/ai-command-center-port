@@ -3720,3 +3720,42 @@ describe('S10 workspace recovery', () => {
     expect(document.activeElement?.getAttribute('data-testid')).toBe('reg-path');
   });
 });
+
+describe('Task 10 deep-link popstate', () => {
+  beforeEach(() => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })], 2: [] },
+      detailByProject: {
+        1: detailA,
+        2: { project: projectB, exclusions: detailA.exclusions, capabilities: detailA.capabilities },
+      },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+  });
+
+  it('popstate restores project, card view, then board view', async () => {
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=board&projectId=2');
+    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    await settle();
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('2');
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11');
+    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    await settle();
+    expect(text('card-detail-title')).toContain('Card Eleven');
+    window.history.pushState({}, '', '/?view=card&cardId=11');
+    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    await settle();
+    expect(text('card-detail-title')).toContain('Card Eleven');
+    window.history.pushState({}, '', '/?view=card');
+    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    window.history.pushState({}, '', '/?view=metrics');
+    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    await settle();
+    expect((byTestId('project-select') as HTMLSelectElement).value).toBe('1');
+  });
+});
