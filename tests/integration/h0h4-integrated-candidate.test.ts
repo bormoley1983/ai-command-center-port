@@ -39,14 +39,28 @@ describe('H0/H2 adapter inventory gating (offline)', () => {
         offline: true,
       }),
     ).toEqual({ kind: 'litellm', provider: 'litellm' });
-    expect(() =>
-      selectProvider({
-        role: 'worker',
-        preset: 'local-worker',
-        explicitProvider: 'codex',
-        probeStates: { codex: 'ready-read-only' },
-        offline: true,
-      }),
-    ).toThrow(ProviderSelectionError);
+    // Each CLI must be selectable online (preset permits it, probe is
+    // ready), so the offline throw below can only be the offline gate
+    // itself — not a preset/readiness rejection masking a missing gate.
+    for (const provider of ['codex', 'claude'] as const) {
+      const base = {
+        role: 'worker' as const,
+        preset: 'local-worker-with-cloud-assistance' as const,
+        explicitProvider: provider,
+        probeStates: { [provider]: 'ready-read-only' as const },
+      };
+      expect(selectProvider({ ...base, offline: false })).toEqual({
+        kind: 'external',
+        provider,
+      });
+      let caught: unknown;
+      try {
+        selectProvider({ ...base, offline: true });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ProviderSelectionError);
+      expect((caught as ProviderSelectionError).reason).toBe('local-only');
+    }
   });
 });
