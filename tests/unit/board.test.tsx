@@ -8,7 +8,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement, StrictMode } from 'react';
+import { act, createElement, StrictMode, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Board, retirePendingConversationDraft } from '../../src/client/Board.js';
 import { registerProject } from '../../src/client/board-api.js';
@@ -3945,9 +3945,10 @@ describe('Review 35dc0028 remediation', () => {
       cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
     };
     window.history.replaceState({}, '', '/?from=2026-01-01');
+    const HiddenBoard = (): JSX.Element => createElement(Board, { hidden: true });
     const r = createRoot(container);
     act(() => {
-      r.render(createElement(Board, { hidden: true }));
+      r.render(createElement(HiddenBoard));
     });
     await settle();
     expect(window.location.search).toBe('?from=2026-01-01');
