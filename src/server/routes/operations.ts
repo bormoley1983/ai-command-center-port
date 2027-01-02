@@ -7,6 +7,17 @@ import { requireSession } from './auth.js';
 import type { SessionDeps } from '../auth/sessions.js';
 import { buildActiveRunsView } from '../operations/active-runs.js';
 import { getCapacityStatus } from '../operations/capacity.js';
+import {
+  clearQueue,
+  CoordinatorActionError,
+  recheckRun,
+  removeQueueItems,
+  stopRun,
+} from '../operations/coordinator-actions.js';
+import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME, verifyCsrfToken } from '../auth/csrf.js';
+import { csrfFailedError } from '../auth/errors.js';
+import { runIdempotent } from '../board/idempotency.js';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 
 export class OperationsFilterError extends Error {
   readonly statusCode = 400;
@@ -27,6 +38,119 @@ export async function operationsRoutes(
   options: OperationsRoutesOptions,
 ): Promise<void> {
   const guard = requireSession(options.db, options.sessionDeps);
+  function assertCsrf(request: FastifyRequest): void {
+    if (
+      !verifyCsrfToken(
+        request.headers[CSRF_HEADER_NAME] as string | undefined,
+        request.cookies[CSRF_COOKIE_NAME],
+      )
+    ) {
+      throw csrfFailedError();
+    }
+  }
+  function mutation<T>(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    resourceType: string,
+    intent: unknown,
+    apply: () => T,
+  ): unknown {
+    assertCsrf(request);
+    const key = request.headers['idempotency-key'];
+    if (typeof key !== 'string' || key === '') {
+      return reply.status(400).send({
+        ok: false,
+        error: {
+          code: 'idempotency-key-required',
+          message: 'Idempotency-Key header is required',
+        },
+      });
+    }
+    try {
+      const { result } = runIdempotent(
+        options.db,
+        { key, resourceType, intent, apply },
+        { now: options.now },
+      );
+      return reply.send({ ok: true, data: result });
+    } catch (error) {
+      if (error instanceof CoordinatorActionError) {
+        return reply
+          .status(error.statusCode)
+          .send({ ok: false, error: { code: 'coordinator-action', message: error.message } });
+      }
+      throw error;
+    }
+  }
+  const expected = (
+    body: Record<string, unknown>,
+  ): { expectedReservationId?: number; expectedOwnerPid?: number } => ({
+    ...(typeof body.expectedReservationId === 'number'
+      ? { expectedReservationId: body.expectedReservationId }
+      : {}),
+    ...(typeof body.expectedOwnerPid === 'number'
+      ? { expectedOwnerPid: body.expectedOwnerPid }
+      : {}),
+  });
+  server.post<{ Params: { runId: string } }>(
+    '/api/v1/operations/runs/:runId/stop',
+    { preHandler: guard },
+    async (request, reply) => {
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      return mutation(
+        request,
+        reply,
+        'coordinator.stop',
+        { runId: request.params.runId, ...body },
+        () =>
+          stopRun(options.db, Number(request.params.runId), {
+            ...expected(body),
+            now: options.now,
+          }),
+      );
+    },
+  );
+  server.post<{ Params: { runId: string } }>(
+    '/api/v1/operations/runs/:runId/recheck',
+    { preHandler: guard },
+    async (request, reply) => {
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      return mutation(
+        request,
+        reply,
+        'coordinator.recheck',
+        { runId: request.params.runId, ...body },
+        () =>
+          recheckRun(options.db, Number(request.params.runId), {
+            ...expected(body),
+            now: options.now,
+          }),
+      );
+    },
+  );
+  server.post('/api/v1/operations/queue/remove', { preHandler: guard }, async (request, reply) => {
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const ids = Array.isArray(body.ledgerIds)
+      ? body.ledgerIds.filter((v): v is number => typeof v === 'number')
+      : [];
+    if (ids.length === 0) {
+      return reply.status(400).send({
+        ok: false,
+        error: {
+          code: 'invalid-ledger-ids',
+          message: 'ledgerIds must be a non-empty number array',
+        },
+      });
+    }
+    return mutation(request, reply, 'coordinator.queue-remove', { ledgerIds: ids }, () =>
+      removeQueueItems(options.db, ids, { now: options.now }),
+    );
+  });
+  server.post('/api/v1/operations/queue/clear', { preHandler: guard }, async (request, reply) => {
+    return mutation(request, reply, 'coordinator.queue-clear', {}, () =>
+      clearQueue(options.db, { now: options.now }),
+    );
+  });
   server.get<{ Querystring: { projectId?: string } }>(
     '/api/v1/operations/active-runs',
     { preHandler: guard },
