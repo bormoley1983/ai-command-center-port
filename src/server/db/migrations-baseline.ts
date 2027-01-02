@@ -86,6 +86,8 @@ import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 import { attachmentsMigration } from './migrations-attachments.js';
 import { preferencesMigration } from './migrations-preferences.js';
+import { agentCatalogueMigration } from './migrations-agent-catalogue.js';
+import { agentCatalogueAutoincrementMigration } from './migrations-agent-catalogue-autoincrement.js';
 import { retentionSurfacesMigration } from './migrations-retention-surfaces.js';
 import {
   capacityElapsedMigration,
@@ -225,4 +227,6 @@ export const allMigrations: readonly Migration[] = [
   lifecycleMigration,
   drainReleaseMigration,
   drainRestartProofMigration,
+  agentCatalogueMigration,
+  agentCatalogueAutoincrementMigration,
 ];

@@ -15,6 +15,7 @@ import { useEffect, useRef, useState, type JSX } from 'react';
 import { Board } from './Board.js';
 import { ProviderSettings } from './ProviderSettings.js';
 import { PreferencesPanel } from './PreferencesPanel.js';
+import { AgentCataloguePanel } from './AgentCataloguePanel.js';
 import { MetricsDashboard } from './MetricsDashboard.js';
 import { CoordinatorPanel } from './CoordinatorPanel.js';
 import { SessionActionsPanel } from './SessionActionsPanel.js';
@@ -44,14 +45,15 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   // A History deep link (runId in the URL) boots straight to Metrics so
   // the dashboard can restore the applied filters instead of landing on
   // the board and dropping the selection.
-  const [view, setView] = useState<'board' | 'metrics' | 'provider' | 'operations' | 'preferences'>(
-    () =>
-      typeof window !== 'undefined' &&
-      ['projectId', 'from', 'to', 'model', 'outcome', 'agent', 'service', 'runId', 'timeZone'].some(
-        (k) => new URLSearchParams(window.location.search).has(k),
-      )
-        ? 'metrics'
-        : 'board',
+  const [view, setView] = useState<
+    'board' | 'metrics' | 'provider' | 'operations' | 'preferences' | 'catalogue'
+  >(() =>
+    typeof window !== 'undefined' &&
+    ['projectId', 'from', 'to', 'model', 'outcome', 'agent', 'service', 'runId', 'timeZone'].some(
+      (k) => new URLSearchParams(window.location.search).has(k),
+    )
+      ? 'metrics'
+      : 'board',
   );
   // D6c: restore the last safe screen first; only persist view changes
   // after restoration completes, so the default 'board' write cannot
@@ -73,7 +75,9 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           if (
             !userNavigatedRef.current &&
             r.lastSafeScreen &&
-            ['board', 'metrics', 'provider', 'operations', 'preferences'].includes(r.lastSafeScreen)
+            ['board', 'metrics', 'provider', 'operations', 'preferences', 'catalogue'].includes(
+              r.lastSafeScreen,
+            )
           ) {
             setView(r.lastSafeScreen as typeof view);
           }
@@ -201,6 +205,17 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           >
             Preferences
           </button>
+          <button
+            type="button"
+            aria-pressed={view === 'catalogue'}
+            onClick={() => {
+              userNavigatedRef.current = true;
+              setView('catalogue');
+            }}
+            data-testid="view-catalogue"
+          >
+            Agent catalogue
+          </button>
         </nav>
         <SessionActionsPanel
           username={username}
@@ -242,6 +257,12 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
       {view === 'operations' && <CoordinatorPanel />}
       {view === 'provider' && <ProviderSettings />}
       {view === 'preferences' && <PreferencesPanel username={username} />}
+      {/* S15: the catalogue editor stays MOUNTED across view switches
+          (hidden, not unmounted) so unsaved template/create drafts
+          survive a visit to another view. */}
+      <div data-testid="catalogue-view" hidden={view !== 'catalogue'}>
+        <AgentCataloguePanel />
+      </div>
     </section>
   );
 }
