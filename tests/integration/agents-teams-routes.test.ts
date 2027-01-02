@@ -43,6 +43,31 @@ async function build() {
       "INSERT INTO agent_assignments (id, template_id, project_id, guidance_override, enabled, revision, created_at, updated_at) VALUES (1, 1, 1, NULL, 1, 1, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
     )
     .run();
+  app
+    .statement(
+      "INSERT INTO agent_assignments (id, template_id, project_id, guidance_override, enabled, revision, created_at, updated_at) VALUES (2, 1, 2, NULL, 1, 1, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+    )
+    .run();
+  app
+    .statement(
+      "INSERT INTO projects (id, alias, root_path, git_detected, registered_at, revision) VALUES (1, 'one', '/tmp/proj-one', 0, '2027-01-01T00:00:00Z', 1)",
+    )
+    .run();
+  app
+    .statement(
+      "INSERT INTO projects (id, alias, root_path, git_detected, registered_at, revision) VALUES (2, 'two', '/tmp/proj-two', 0, '2027-01-01T00:00:00Z', 1)",
+    )
+    .run();
+  app
+    .statement(
+      "INSERT INTO cards (id, project_id, area, title, details, status, revision, created_at, updated_at) VALUES (10, 1, 'default', 'Card ten', '', 'open', 1, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+    )
+    .run();
+  app
+    .statement(
+      "INSERT INTO cards (id, project_id, area, title, details, status, revision, created_at, updated_at) VALUES (11, 2, 'default', 'Card eleven', '', 'open', 1, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+    )
+    .run();
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
   server.setErrorHandler((e, _r, reply) => {
@@ -101,11 +126,9 @@ describe('agents-teams routes', () => {
     });
     expect(badTeam.statusCode).toBeGreaterThanOrEqual(400);
     const payload = {
-      sourceCard: 'c1',
       recipientId: 1,
-      projectId: '1',
+      sourceCard: 10,
       targetRevision: 1,
-      currentRevision: 1,
       brief: 'go',
     };
     const h = await server.inject({
@@ -125,7 +148,7 @@ describe('agents-teams routes', () => {
     const stale = await server.inject({
       method: 'POST',
       url: '/api/v1/agents-teams/handoffs',
-      payload: { ...payload, targetRevision: 1, currentRevision: 2 },
+      payload: { ...payload, targetRevision: 2 },
       headers: headers('h2'),
     });
     expect(stale.statusCode).toBeGreaterThanOrEqual(400);
@@ -162,7 +185,7 @@ describe('agents-teams routes: guards and remaining endpoints', () => {
     const noKey = await server.inject({
       method: 'POST',
       url: '/api/v1/agents-teams/handoffs',
-      payload: { recipientId: 1, projectId: '1' },
+      payload: { recipientId: 1, sourceCard: 10, targetRevision: 1 },
       headers: {
         cookie: headers().cookie,
         'x-csrf-token': headers()['x-csrf-token'],
@@ -221,11 +244,9 @@ describe('agents-teams routes: guards and remaining endpoints', () => {
       method: 'POST',
       url: '/api/v1/agents-teams/handoffs',
       payload: {
-        sourceCard: 'c2',
+        sourceCard: 10,
         recipientId: 1,
-        projectId: '1',
-        targetRevision: 3,
-        currentRevision: 3,
+        targetRevision: 1,
         mode: 'started',
       },
       headers: headers('h9'),
@@ -241,7 +262,7 @@ describe('agents-teams routes: defensive fallbacks', () => {
     const h = await server.inject({
       method: 'POST',
       url: '/api/v1/agents-teams/handoffs',
-      payload: { recipientId: 1, projectId: '1', targetRevision: 1, currentRevision: 1 },
+      payload: { recipientId: 1, sourceCard: 10, targetRevision: 1 },
       headers: headers('min1'),
     });
     expect(h.statusCode).toBe(201);
@@ -249,14 +270,14 @@ describe('agents-teams routes: defensive fallbacks', () => {
     const bare = await server.inject({
       method: 'POST',
       url: '/api/v1/agents-teams/handoffs',
-      payload: { recipientId: 1, projectId: '1' },
+      payload: { recipientId: 1, sourceCard: 10, targetRevision: 1 },
       headers: headers('min3'),
     });
     expect(bare.statusCode).toBe(201);
     const fail = await server.inject({
       method: 'POST',
       url: '/api/v1/agents-teams/handoffs',
-      payload: { recipientId: 1, projectId: '1', targetRevision: 1, currentRevision: 2 },
+      payload: { recipientId: 1, sourceCard: 10, targetRevision: 2 },
       headers: headers('min2'),
     });
     expect(fail.statusCode).toBeGreaterThanOrEqual(400);
@@ -274,11 +295,9 @@ describe('agents-teams routes: review remediation', () => {
   it('rejects idempotency-key reuse with a different body (409)', async () => {
     const { server, headers } = await build();
     const payload = {
-      sourceCard: 'c1',
       recipientId: 1,
-      projectId: '1',
+      sourceCard: 10,
       targetRevision: 1,
-      currentRevision: 1,
     };
     expect(
       (
@@ -383,14 +402,14 @@ describe('agents-teams routes: DB-authoritative recipients', () => {
     const unknown = await server.inject({
       method: 'POST',
       url: '/api/v1/agents-teams/handoffs',
-      payload: { recipientId: 999, projectId: '1', targetRevision: 1, currentRevision: 1 },
+      payload: { recipientId: 999, sourceCard: 10, targetRevision: 1 },
       headers: headers('db1'),
     });
     expect(unknown.statusCode).toBeGreaterThanOrEqual(400);
     const wrongProject = await server.inject({
       method: 'POST',
       url: '/api/v1/agents-teams/handoffs',
-      payload: { recipientId: 1, projectId: '2', targetRevision: 1, currentRevision: 1 },
+      payload: { recipientId: 2, sourceCard: 10, targetRevision: 1 },
       headers: headers('db2'),
     });
     expect(wrongProject.statusCode).toBeGreaterThanOrEqual(400);
@@ -399,13 +418,204 @@ describe('agents-teams routes: DB-authoritative recipients', () => {
       url: '/api/v1/agents-teams/handoffs',
       payload: {
         recipientId: 1,
-        projectId: '1',
+        sourceCard: 10,
         targetRevision: 1,
-        currentRevision: 1,
         mode: 'completed',
       },
       headers: headers('db3'),
     });
     expect(badMode.statusCode).toBeGreaterThanOrEqual(400);
+  });
+});
+
+describe('agents-teams routes: attempt-3 review findings', () => {
+  it('rejects nested credentials in interchange/validate and 422 on malformed guidance maps', async () => {
+    const { server, headers } = await build();
+    const nested = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/interchange/validate',
+      payload: {
+        raw: JSON.stringify({ format: 'agent', version: 2, access: [{ token: 'secret' }] }),
+      },
+      headers: headers(),
+    });
+    expect(nested.statusCode).toBeGreaterThanOrEqual(400);
+    const badOverride = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/guidance/preview',
+      payload: { template: 'x', card: {}, overrides: { template: 42 } },
+      headers: headers(),
+    });
+    expect(badOverride.statusCode).toBe(422);
+    const badDefaults = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/guidance/preview',
+      payload: { template: 'x', card: {}, defaults: 'nope' },
+      headers: headers(),
+    });
+    expect(badDefaults.statusCode).toBe(422);
+    const badCardValue = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/guidance/preview',
+      payload: { template: 'x', card: { title: 42 } },
+      headers: headers(),
+    });
+    expect(badCardValue.statusCode).toBe(422);
+  });
+  it('replays 201 after recipient disabled, dedupes invalid rows, 409 on changed invalid payload', async () => {
+    const { server, headers } = await build();
+    const payload = { sourceCard: 10, recipientId: 1, targetRevision: 1, brief: 'go' };
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/handoffs',
+          payload,
+          headers: headers('rep1'),
+        })
+      ).statusCode,
+    ).toBe(201);
+    app.statement('UPDATE agent_assignments SET enabled = 0 WHERE id = 1').run();
+    const replay = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/handoffs',
+      payload,
+      headers: headers('rep1'),
+    });
+    expect(replay.statusCode).toBe(201);
+    const changedInvalid = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/handoffs',
+      payload: { ...payload, brief: 'other' },
+      headers: headers('rep1'),
+    });
+    expect(changedInvalid.statusCode).toBe(409);
+    // Repeated identical invalid submissions record only one failure row.
+    const invalid = { sourceCard: 10, recipientId: 1, targetRevision: 99 };
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/handoffs',
+          payload: invalid,
+          headers: headers('rep2'),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/handoffs',
+          payload: invalid,
+          headers: headers('rep2'),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    const list = await server.inject({
+      method: 'GET',
+      url: '/api/v1/agents-teams/handoffs',
+      headers: headers(),
+    });
+    const rows = JSON.parse(list.body).handoffs as Array<{ failure_reason?: string }>;
+    expect(rows.filter((r) => r.failure_reason === 'stale-target')).toHaveLength(1);
+  });
+  it('requires targetRevision, rejects stale/concurrent revisions and bad source cards', async () => {
+    const { server, headers } = await build();
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/handoffs',
+          payload: { sourceCard: 10, recipientId: 1 },
+          headers: headers('rev1'),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/handoffs',
+          payload: { sourceCard: 999, recipientId: 1, targetRevision: 1 },
+          headers: headers('rev2'),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/handoffs',
+          payload: { sourceCard: 11, recipientId: 1, targetRevision: 1 },
+          headers: headers('rev3'),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    app.statement('UPDATE agent_assignments SET revision = 2 WHERE id = 1').run();
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/handoffs',
+          payload: { sourceCard: 10, recipientId: 1, targetRevision: 1 },
+          headers: headers('rev4'),
+        })
+      ).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/handoffs',
+          payload: { sourceCard: 10, recipientId: 1, targetRevision: 2 },
+          headers: headers('rev5'),
+        })
+      ).statusCode,
+    ).toBe(201);
+  });
+});
+
+describe('agents-teams routes: handoff shape validation branches', () => {
+  it('rejects each malformed handoff shape with 422', async () => {
+    const { server, headers } = await build();
+    const cases: Array<Record<string, unknown>> = [
+      { recipientId: 0, sourceCard: 10, targetRevision: 1 },
+      { recipientId: 'x', sourceCard: 10, targetRevision: 1 },
+      { recipientId: 1, sourceCard: 0, targetRevision: 1 },
+      { recipientId: 1, sourceCard: 10, targetRevision: -1 },
+      { recipientId: 1, sourceCard: 10, targetRevision: 'x' },
+      { recipientId: 1, sourceCard: 10, targetRevision: 1, brief: 42 },
+      { recipientId: 1, sourceCard: 10, targetRevision: 1, mode: 'draft' },
+    ];
+    for (let i = 0; i < cases.length; i += 1) {
+      const res = await server.inject({
+        method: 'POST',
+        url: '/api/v1/agents-teams/handoffs',
+        payload: cases[i],
+        headers: headers(`shape${i}`),
+      });
+      expect(res.statusCode, JSON.stringify(cases[i])).toBe(422);
+    }
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/guidance/preview',
+          payload: { template: 'x', card: {}, overrides: 'nope' },
+          headers: headers(),
+        })
+      ).statusCode,
+    ).toBe(422);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/agents-teams/guidance/preview',
+          payload: { template: 'x', card: {}, defaults: [] },
+          headers: headers(),
+        })
+      ).statusCode,
+    ).toBe(422);
   });
 });

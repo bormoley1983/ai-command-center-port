@@ -174,23 +174,32 @@ describe('coverage: remaining branches', () => {
   it('validateExport edge shapes', () => {
     expect(validateExport(JSON.stringify({ format: 'other', version: 2 })).ok).toBe(false);
     expect(validateExport(JSON.stringify({ format: 'agent', version: '2' })).ok).toBe(false);
+    expect(validateExport(JSON.stringify({ format: 'agent', version: 2, model: 1 })).reason).toBe(
+      'malformed',
+    );
+    expect(validateExport(JSON.stringify({ format: 'agent', version: 2, prompt: 2 })).reason).toBe(
+      'malformed',
+    );
+    expect(
+      validateExport(JSON.stringify({ format: 'agent', version: 2, access: 'read' })).reason,
+    ).toBe('invalid-access');
     expect(
       validateExport(
         JSON.stringify({
           format: 'agent',
           version: 2,
-          model: 1,
-          prompt: 2,
-          access: 'read',
+          model: 'm',
+          prompt: 'p',
+          access: ['read'],
           extra: 1,
         }),
       ).preview,
     ).toEqual({
       format: 'agent',
       version: 2,
-      models: [],
-      promptChanges: [],
-      accessSubstitutions: [],
+      models: ['m'],
+      promptChanges: ['prompt'],
+      accessSubstitutions: ['read'],
       unsupportedFields: ['extra'],
     });
     expect(validateExport(JSON.stringify({ format: 'agent', version: 2, PASSWORD: 'x' })).ok).toBe(
@@ -277,5 +286,23 @@ describe('regression: non-object export JSON', () => {
     for (const raw of ['null', '[]', '"x"', '42', 'true']) {
       expect(validateExport(raw)).toEqual({ ok: false, reason: 'malformed' });
     }
+  });
+});
+
+describe('regression: nested sensitive fields in exports', () => {
+  it('rejects nested credentials anywhere in the export', () => {
+    expect(
+      validateExport(
+        JSON.stringify({ format: 'agent', version: 2, access: [{ token: 'secret' }] }),
+      ),
+    ).toEqual({ ok: false, reason: 'sensitive-fields' });
+    expect(
+      validateExport(
+        JSON.stringify({ format: 'agent', version: 2, guidance: { nested: { apiKey: 'x' } } }),
+      ).reason,
+    ).toBe('sensitive-fields');
+    expect(
+      validateExport(JSON.stringify({ format: 'agent', version: 2, access: [1] })).reason,
+    ).toBe('invalid-access');
   });
 });

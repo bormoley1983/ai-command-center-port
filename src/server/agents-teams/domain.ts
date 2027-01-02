@@ -94,8 +94,33 @@ export function validateExport(raw: string): {
   if (parsed.version < 2) {
     return { ok: false, reason: 'legacy-format' };
   }
-  if (Object.keys(parsed).some((k) => SENSITIVE.has(k.toLowerCase()))) {
+  // Recursive scan: sensitive keys at any depth (nested objects/arrays),
+  // not just the root, must be rejected before any preview is returned.
+  const hasSensitive = (v: unknown): boolean => {
+    if (typeof v !== 'object' || v === null) {
+      return false;
+    }
+    if (Array.isArray(v)) {
+      return v.some(hasSensitive);
+    }
+    return Object.entries(v).some(
+      ([k, val]) => SENSITIVE.has(k.toLowerCase()) || hasSensitive(val),
+    );
+  };
+  if (hasSensitive(parsed)) {
     return { ok: false, reason: 'sensitive-fields' };
+  }
+  if (
+    (parsed.model !== undefined && typeof parsed.model !== 'string') ||
+    (parsed.prompt !== undefined && typeof parsed.prompt !== 'string')
+  ) {
+    return { ok: false, reason: 'malformed' };
+  }
+  if (
+    parsed.access !== undefined &&
+    (!Array.isArray(parsed.access) || parsed.access.some((a) => typeof a !== 'string'))
+  ) {
+    return { ok: false, reason: 'invalid-access' };
   }
   const allowed = new Set(['format', 'version', 'name', 'model', 'prompt', 'access', 'guidance']);
   const unsupportedFields = Object.keys(parsed).filter((k) => !allowed.has(k));

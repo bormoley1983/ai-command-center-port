@@ -70,8 +70,25 @@ export async function agentsTeamsRoutes(
     if (typeof b.template !== 'string') {
       throw bad('template must be a string.');
     }
-    if (typeof b.card !== 'object' || b.card === null || Array.isArray(b.card)) {
-      throw bad('card must be a JSON object.');
+    const isStringMap = (v: unknown): boolean =>
+      typeof v === 'object' &&
+      v !== null &&
+      !Array.isArray(v) &&
+      Object.values(v).every((x) => typeof x === 'string');
+    if (!isStringMap(b.card)) {
+      throw bad('card must be a JSON object with string values.');
+    }
+    if (b.defaults !== undefined && !isStringMap(b.defaults)) {
+      throw bad('defaults must be a JSON object with string values.');
+    }
+    if (b.overrides !== undefined) {
+      if (typeof b.overrides !== 'object' || b.overrides === null || Array.isArray(b.overrides)) {
+        throw bad('overrides must be a JSON object.');
+      }
+      const o = b.overrides as Record<string, unknown>;
+      if (o.template !== undefined && typeof o.template !== 'string') {
+        throw bad('overrides.template must be a string.');
+      }
     }
     return d.previewGuidance(b as never);
   });
@@ -131,66 +148,30 @@ export async function agentsTeamsRoutes(
     }
     const b = bodyObject(req);
     const fingerprint = JSON.stringify(b);
-    // Server-authoritative recipient state: eligibility is loaded from
-    // agent_assignments (joined to agent_templates), never from a
-    // client-supplied agents list.
+    // Shape validation only here; authoritative state (card, project,
+    // assignment revision) is loaded inside the write transaction, after
+    // the idempotency replay check.
     const recipientId = Number(b.recipientId);
     if (!Number.isSafeInteger(recipientId) || recipientId <= 0) {
       throw bad('recipientId must be a positive integer assignment id.');
     }
-    if (typeof b.projectId !== 'string' || !b.projectId) {
-      throw bad('projectId must be a non-empty string.');
+    const sourceCard = Number(b.sourceCard);
+    if (!Number.isSafeInteger(sourceCard) || sourceCard <= 0) {
+      throw bad('sourceCard must be a positive integer card id.');
     }
-    const targetRevision = b.targetRevision === undefined ? 0 : Number(b.targetRevision);
-    const currentRevision = b.currentRevision === undefined ? 0 : Number(b.currentRevision);
-    if (
-      !Number.isSafeInteger(targetRevision) ||
-      targetRevision < 0 ||
-      !Number.isSafeInteger(currentRevision) ||
-      currentRevision < 0
-    ) {
-      throw bad('targetRevision and currentRevision must be non-negative integers.');
+    if (b.targetRevision === undefined) {
+      throw bad('targetRevision is required.');
+    }
+    const targetRevision = Number(b.targetRevision);
+    if (!Number.isSafeInteger(targetRevision) || targetRevision < 0) {
+      throw bad('targetRevision must be a non-negative integer.');
+    }
+    if (b.brief !== undefined && typeof b.brief !== 'string') {
+      throw bad('brief must be a string.');
     }
     const mode = b.mode === undefined ? 'saved' : b.mode;
     if (mode !== 'saved' && mode !== 'started') {
       throw bad("mode must be 'saved' or 'started'.");
-    }
-    const rows = db
-      .statement<{ id: number; project_id: number; enabled: number }>(
-        'SELECT a.id, a.project_id, a.enabled FROM agent_assignments a JOIN agent_templates t ON t.id = a.template_id',
-      )
-      .all();
-    const agents: d.AgentRef[] = rows.map((r) => ({
-      id: String(r.id),
-      projectId: String(r.project_id),
-      archived: r.enabled !== 1,
-      liveTasks: 0,
-      access: [],
-    }));
-    // Validate before the idempotency transaction so a persisted failure
-    // reason is not rolled back when the handler rejects.
-    const check = d.validateHandoff({
-      recipientId: String(recipientId),
-      agents,
-      targetRevision,
-      currentRevision,
-      projectId: b.projectId,
-    });
-    if (!check.ok) {
-      db.statement(
-        'INSERT INTO agents_teams_handoffs (source_card, recipient_id, project_id, brief, status, failure_reason, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
-      ).run(
-        String(b.sourceCard ?? ''),
-        String(recipientId),
-        String(b.projectId),
-        String(b.brief ?? ''),
-        'failed',
-        check.reason ?? 'invalid-handoff',
-        actor(req),
-        new Date().toISOString(),
-        new Date().toISOString(),
-      );
-      throw bad(check.reason ?? 'invalid-handoff');
     }
     return withWriteTransaction(db, () => {
       const hit = db
@@ -205,14 +186,76 @@ export async function agentsTeamsRoutes(
         reply.status(hit.status_code);
         return JSON.parse(hit.body);
       }
+      const card = db
+        .statement<{ id: number; project_id: number }>(
+          'SELECT id, project_id FROM cards WHERE id = ?',
+        )
+        .get(sourceCard);
+      const assignment = db
+        .statement<{ id: number; project_id: number; enabled: number; revision: number }>(
+          'SELECT a.id, a.project_id, a.enabled, a.revision FROM agent_assignments a JOIN agent_templates t ON t.id = a.template_id WHERE a.id = ?',
+        )
+        .get(recipientId);
+      const recordOutcome = (
+        status: number,
+        body: Record<string, unknown>,
+        failureReason: string | null,
+      ): Record<string, unknown> => {
+        db.statement(
+          'INSERT INTO agents_teams_handoffs (source_card, recipient_id, project_id, brief, status, failure_reason, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
+        ).run(
+          String(sourceCard),
+          String(recipientId),
+          card ? String(card.project_id) : '',
+          String(b.brief ?? ''),
+          failureReason ? 'failed' : (mode as string),
+          failureReason,
+          actor(req),
+          new Date().toISOString(),
+          new Date().toISOString(),
+        );
+        db.statement(
+          'INSERT INTO agents_teams_idempotency (actor,key,fingerprint,status_code,body,created_at) VALUES (?,?,?,?,?,?)',
+        ).run(actor(req), key, fingerprint, status, JSON.stringify(body), new Date().toISOString());
+        reply.status(status);
+        return body;
+      };
+      if (!card) {
+        return recordOutcome(422, { error: 'source-card-not-found' }, 'source-card-not-found');
+      }
+      if (!assignment) {
+        return recordOutcome(422, { error: 'no-eligible-recipient' }, 'no-eligible-recipient');
+      }
+      const check = d.validateHandoff({
+        recipientId: String(recipientId),
+        agents: [
+          {
+            id: String(assignment.id),
+            projectId: String(assignment.project_id),
+            archived: assignment.enabled !== 1,
+            liveTasks: 0,
+            access: [],
+          },
+        ],
+        targetRevision,
+        currentRevision: assignment.revision,
+        projectId: String(card.project_id),
+      });
+      if (!check.ok) {
+        return recordOutcome(
+          422,
+          { error: check.reason ?? 'invalid-handoff' },
+          check.reason ?? 'invalid-handoff',
+        );
+      }
       const info = db
         .statement(
           'INSERT INTO agents_teams_handoffs (source_card, recipient_id, project_id, brief, status, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)',
         )
         .run(
-          String(b.sourceCard ?? ''),
+          String(sourceCard),
           String(recipientId),
-          String(b.projectId),
+          String(card.project_id),
           String(b.brief ?? ''),
           mode as string,
           actor(req),
