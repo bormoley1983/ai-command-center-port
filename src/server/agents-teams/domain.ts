@@ -85,6 +85,9 @@ export function validateExport(raw: string): {
   } catch {
     return { ok: false, reason: 'malformed' };
   }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: 'malformed' };
+  }
   if (parsed.format !== 'agent' || typeof parsed.version !== 'number') {
     return { ok: false, reason: 'malformed' };
   }

@@ -32,6 +32,17 @@ async function build() {
       p: SCRYPT_P,
     }),
   });
+  // Server-authoritative recipient: assignment id 1 (template 1, project 1, enabled).
+  app
+    .statement(
+      "INSERT INTO agent_templates (id, name, role, model, guidance, settings_json, revision, created_at, updated_at) VALUES (1, 'Reviewer', 'review', '', '', '{}', 1, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+    )
+    .run();
+  app
+    .statement(
+      "INSERT INTO agent_assignments (id, template_id, project_id, guidance_override, enabled, revision, created_at, updated_at) VALUES (1, 1, 1, NULL, 1, 1, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+    )
+    .run();
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
   server.setErrorHandler((e, _r, reply) => {
@@ -72,57 +83,55 @@ async function build() {
   });
   return { server, headers };
 }
-const agents = [{ id: 'a1', projectId: 'p1', archived: false, liveTasks: 0, access: ['read'] }];
 describe('agents-teams routes', () => {
   it('guidance preview, team rejection, handoff idempotency, stale failure persisted', async () => {
     const { server, headers } = await build();
     const g = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/guidance/preview',
+      url: '/api/v1/agents-teams/guidance/preview',
       payload: { template: 'Hi {{card.title}}', card: { title: 'X' } },
       headers: headers(),
     });
     expect(JSON.parse(g.body).text).toBe('Hi X');
     const badTeam = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/team/preview',
+      url: '/api/v1/agents-teams/team/preview',
       payload: { mode: 'independent-review', reviewer: null },
       headers: headers(),
     });
     expect(badTeam.statusCode).toBeGreaterThanOrEqual(400);
     const payload = {
       sourceCard: 'c1',
-      recipientId: 'a1',
-      projectId: 'p1',
-      agents,
+      recipientId: 1,
+      projectId: '1',
       targetRevision: 1,
       currentRevision: 1,
       brief: 'go',
     };
     const h = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
+      url: '/api/v1/agents-teams/handoffs',
       payload,
       headers: headers('h1'),
     });
     expect(h.statusCode).toBe(201);
     const replay = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
+      url: '/api/v1/agents-teams/handoffs',
       payload,
       headers: headers('h1'),
     });
     expect(JSON.parse(replay.body).id).toBe(JSON.parse(h.body).id);
     const stale = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
+      url: '/api/v1/agents-teams/handoffs',
       payload: { ...payload, targetRevision: 1, currentRevision: 2 },
       headers: headers('h2'),
     });
     expect(stale.statusCode).toBeGreaterThanOrEqual(400);
     const list = await server.inject({
       method: 'GET',
-      url: '/api/agents-teams/handoffs',
+      url: '/api/v1/agents-teams/handoffs',
       headers: headers(),
     });
     expect(
@@ -137,11 +146,11 @@ describe('agents-teams routes: guards and remaining endpoints', () => {
   it('rejects unauthenticated, no-CSRF and missing idempotency-key requests', async () => {
     const { server, headers } = await build();
     expect(
-      (await server.inject({ method: 'GET', url: '/api/agents-teams/handoffs' })).statusCode,
+      (await server.inject({ method: 'GET', url: '/api/v1/agents-teams/handoffs' })).statusCode,
     ).toBeGreaterThanOrEqual(400);
     const noCsrf = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
+      url: '/api/v1/agents-teams/handoffs',
       payload: {},
       headers: {
         cookie: headers().cookie,
@@ -152,8 +161,8 @@ describe('agents-teams routes: guards and remaining endpoints', () => {
     expect(noCsrf.statusCode).toBeGreaterThanOrEqual(400);
     const noKey = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
-      payload: { recipientId: 'a1' },
+      url: '/api/v1/agents-teams/handoffs',
+      payload: { recipientId: 1, projectId: '1' },
       headers: {
         cookie: headers().cookie,
         'x-csrf-token': headers()['x-csrf-token'],
@@ -166,7 +175,7 @@ describe('agents-teams routes: guards and remaining endpoints', () => {
     const { server, headers } = await build();
     const good = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/interchange/validate',
+      url: '/api/v1/agents-teams/interchange/validate',
       payload: {
         raw: JSON.stringify({
           format: 'agent',
@@ -182,40 +191,39 @@ describe('agents-teams routes: guards and remaining endpoints', () => {
     expect(good.statusCode).toBe(200);
     const badExport = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/interchange/validate',
+      url: '/api/v1/agents-teams/interchange/validate',
       payload: { raw: 'nope' },
       headers: headers(),
     });
     expect(badExport.statusCode).toBeGreaterThanOrEqual(400);
     const noRaw = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/interchange/validate',
+      url: '/api/v1/agents-teams/interchange/validate',
       payload: {},
       headers: headers(),
     });
     expect(noRaw.statusCode).toBeGreaterThanOrEqual(400);
     const quota = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/quota/decide',
+      url: '/api/v1/agents-teams/quota/decide',
       payload: { assistanceEnabled: false },
       headers: headers(),
     });
     expect(JSON.parse(quota.body).action).toBe('pause');
     const team = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/team/preview',
+      url: '/api/v1/agents-teams/team/preview',
       payload: { mode: 'solo', worker: 'a1' },
       headers: headers(),
     });
     expect(JSON.parse(team.body).stopCondition).toBeTruthy();
     const h = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
+      url: '/api/v1/agents-teams/handoffs',
       payload: {
         sourceCard: 'c2',
-        recipientId: 'a1',
-        projectId: 'p1',
-        agents,
+        recipientId: 1,
+        projectId: '1',
         targetRevision: 3,
         currentRevision: 3,
         mode: 'started',
@@ -232,29 +240,29 @@ describe('agents-teams routes: defensive fallbacks', () => {
     const { server, headers } = await build();
     const h = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
-      payload: { recipientId: 'a1', agents, targetRevision: 1, currentRevision: 1 },
+      url: '/api/v1/agents-teams/handoffs',
+      payload: { recipientId: 1, projectId: '1', targetRevision: 1, currentRevision: 1 },
       headers: headers('min1'),
     });
     expect(h.statusCode).toBe(201);
     expect(JSON.parse(h.body).status).toBe('saved');
     const bare = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
-      payload: { recipientId: 'a1', agents },
+      url: '/api/v1/agents-teams/handoffs',
+      payload: { recipientId: 1, projectId: '1' },
       headers: headers('min3'),
     });
     expect(bare.statusCode).toBe(201);
     const fail = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
-      payload: { agents, targetRevision: 1, currentRevision: 2 },
+      url: '/api/v1/agents-teams/handoffs',
+      payload: { recipientId: 1, projectId: '1', targetRevision: 1, currentRevision: 2 },
       headers: headers('min2'),
     });
     expect(fail.statusCode).toBeGreaterThanOrEqual(400);
     const team = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/team/preview',
+      url: '/api/v1/agents-teams/team/preview',
       payload: { mode: 'quota-based' },
       headers: headers(),
     });
@@ -267,9 +275,8 @@ describe('agents-teams routes: review remediation', () => {
     const { server, headers } = await build();
     const payload = {
       sourceCard: 'c1',
-      recipientId: 'a1',
-      projectId: 'p1',
-      agents,
+      recipientId: 1,
+      projectId: '1',
       targetRevision: 1,
       currentRevision: 1,
     };
@@ -277,7 +284,7 @@ describe('agents-teams routes: review remediation', () => {
       (
         await server.inject({
           method: 'POST',
-          url: '/api/agents-teams/handoffs',
+          url: '/api/v1/agents-teams/handoffs',
           payload,
           headers: headers('dup'),
         })
@@ -285,7 +292,7 @@ describe('agents-teams routes: review remediation', () => {
     ).toBe(201);
     const reuse = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/handoffs',
+      url: '/api/v1/agents-teams/handoffs',
       payload: { ...payload, brief: 'different' },
       headers: headers('dup'),
     });
@@ -295,14 +302,14 @@ describe('agents-teams routes: review remediation', () => {
     const { server, headers } = await build();
     const noCsrf = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/guidance/preview',
+      url: '/api/v1/agents-teams/guidance/preview',
       payload: { template: 'x', card: {} },
       headers: { cookie: headers().cookie, 'content-type': 'application/json' },
     });
     expect(noCsrf.statusCode).toBeGreaterThanOrEqual(400);
     const arrayBody = await server.inject({
       method: 'POST',
-      url: '/api/agents-teams/quota/decide',
+      url: '/api/v1/agents-teams/quota/decide',
       payload: [],
       headers: headers(),
     });
@@ -311,7 +318,7 @@ describe('agents-teams routes: review remediation', () => {
       (
         await server.inject({
           method: 'POST',
-          url: '/api/agents-teams/guidance/preview',
+          url: '/api/v1/agents-teams/guidance/preview',
           payload: { card: {} },
           headers: headers(),
         })
@@ -321,7 +328,7 @@ describe('agents-teams routes: review remediation', () => {
       (
         await server.inject({
           method: 'POST',
-          url: '/api/agents-teams/guidance/preview',
+          url: '/api/v1/agents-teams/guidance/preview',
           payload: { template: 'x', card: [] },
           headers: headers(),
         })
@@ -331,7 +338,7 @@ describe('agents-teams routes: review remediation', () => {
       (
         await server.inject({
           method: 'POST',
-          url: '/api/agents-teams/team/preview',
+          url: '/api/v1/agents-teams/team/preview',
           payload: { mode: 'nope' },
           headers: headers(),
         })
@@ -341,7 +348,7 @@ describe('agents-teams routes: review remediation', () => {
       (
         await server.inject({
           method: 'POST',
-          url: '/api/agents-teams/quota/decide',
+          url: '/api/v1/agents-teams/quota/decide',
           payload: {},
           headers: headers(),
         })
@@ -351,7 +358,7 @@ describe('agents-teams routes: review remediation', () => {
       (
         await server.inject({
           method: 'POST',
-          url: '/api/agents-teams/interchange/validate',
+          url: '/api/v1/agents-teams/interchange/validate',
           payload: { raw: 42 },
           headers: headers(),
         })
@@ -361,11 +368,44 @@ describe('agents-teams routes: review remediation', () => {
       (
         await server.inject({
           method: 'POST',
-          url: '/api/agents-teams/handoffs',
+          url: '/api/v1/agents-teams/handoffs',
           payload: [],
           headers: headers('arr'),
         })
       ).statusCode,
     ).toBeGreaterThanOrEqual(400);
+  });
+});
+
+describe('agents-teams routes: DB-authoritative recipients', () => {
+  it('rejects unknown recipient and invalid initial mode from authoritative state', async () => {
+    const { server, headers } = await build();
+    const unknown = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/handoffs',
+      payload: { recipientId: 999, projectId: '1', targetRevision: 1, currentRevision: 1 },
+      headers: headers('db1'),
+    });
+    expect(unknown.statusCode).toBeGreaterThanOrEqual(400);
+    const wrongProject = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/handoffs',
+      payload: { recipientId: 1, projectId: '2', targetRevision: 1, currentRevision: 1 },
+      headers: headers('db2'),
+    });
+    expect(wrongProject.statusCode).toBeGreaterThanOrEqual(400);
+    const badMode = await server.inject({
+      method: 'POST',
+      url: '/api/v1/agents-teams/handoffs',
+      payload: {
+        recipientId: 1,
+        projectId: '1',
+        targetRevision: 1,
+        currentRevision: 1,
+        mode: 'completed',
+      },
+      headers: headers('db3'),
+    });
+    expect(badMode.statusCode).toBeGreaterThanOrEqual(400);
   });
 });

@@ -271,3 +271,11 @@ describe('regression: sensitive-field casing', () => {
     }
   });
 });
+
+describe('regression: non-object export JSON', () => {
+  it('returns malformed instead of throwing for null/array/primitive JSON', () => {
+    for (const raw of ['null', '[]', '"x"', '42', 'true']) {
+      expect(validateExport(raw)).toEqual({ ok: false, reason: 'malformed' });
+    }
+  });
+});

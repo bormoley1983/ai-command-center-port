@@ -58,13 +58,13 @@ export async function agentsTeamsRoutes(
       throw csrfFailedError();
     }
   };
-  server.get('/api/agents-teams/handoffs', { preHandler: guard }, () => {
+  server.get('/api/v1/agents-teams/handoffs', { preHandler: guard }, () => {
     const rows = db
       .statement<Record<string, unknown>>('SELECT * FROM agents_teams_handoffs ORDER BY id')
       .all();
     return { handoffs: rows };
   });
-  server.post('/api/agents-teams/guidance/preview', { preHandler: guard }, (req) => {
+  server.post('/api/v1/agents-teams/guidance/preview', { preHandler: guard }, (req) => {
     csrf(req);
     const b = bodyObject(req);
     if (typeof b.template !== 'string') {
@@ -75,7 +75,7 @@ export async function agentsTeamsRoutes(
     }
     return d.previewGuidance(b as never);
   });
-  server.post('/api/agents-teams/team/preview', { preHandler: guard }, (req) => {
+  server.post('/api/v1/agents-teams/team/preview', { preHandler: guard }, (req) => {
     csrf(req);
     const b = bodyObject(req);
     const modes: d.TeamMode[] = [
@@ -103,7 +103,7 @@ export async function agentsTeamsRoutes(
       effectiveAccess: b.effectiveAccess as string[] | undefined,
     });
   });
-  server.post('/api/agents-teams/interchange/validate', { preHandler: guard }, (req) => {
+  server.post('/api/v1/agents-teams/interchange/validate', { preHandler: guard }, (req) => {
     csrf(req);
     const b = bodyObject(req);
     if (typeof b.raw !== 'string') {
@@ -115,7 +115,7 @@ export async function agentsTeamsRoutes(
     }
     return res.preview;
   });
-  server.post('/api/agents-teams/quota/decide', { preHandler: guard }, (req) => {
+  server.post('/api/v1/agents-teams/quota/decide', { preHandler: guard }, (req) => {
     csrf(req);
     const b = bodyObject(req);
     if (typeof b.assistanceEnabled !== 'boolean') {
@@ -123,7 +123,7 @@ export async function agentsTeamsRoutes(
     }
     return d.decideQuotaExhaustion(b as never);
   });
-  server.post('/api/agents-teams/handoffs', { preHandler: guard }, (req, reply) => {
+  server.post('/api/v1/agents-teams/handoffs', { preHandler: guard }, (req, reply) => {
     csrf(req);
     const key = req.headers['idempotency-key'];
     if (typeof key !== 'string' || !key) {
@@ -131,24 +131,58 @@ export async function agentsTeamsRoutes(
     }
     const b = bodyObject(req);
     const fingerprint = JSON.stringify(b);
+    // Server-authoritative recipient state: eligibility is loaded from
+    // agent_assignments (joined to agent_templates), never from a
+    // client-supplied agents list.
+    const recipientId = Number(b.recipientId);
+    if (!Number.isSafeInteger(recipientId) || recipientId <= 0) {
+      throw bad('recipientId must be a positive integer assignment id.');
+    }
+    if (typeof b.projectId !== 'string' || !b.projectId) {
+      throw bad('projectId must be a non-empty string.');
+    }
+    const targetRevision = b.targetRevision === undefined ? 0 : Number(b.targetRevision);
+    const currentRevision = b.currentRevision === undefined ? 0 : Number(b.currentRevision);
+    if (
+      !Number.isSafeInteger(targetRevision) ||
+      targetRevision < 0 ||
+      !Number.isSafeInteger(currentRevision) ||
+      currentRevision < 0
+    ) {
+      throw bad('targetRevision and currentRevision must be non-negative integers.');
+    }
+    const mode = b.mode === undefined ? 'saved' : b.mode;
+    if (mode !== 'saved' && mode !== 'started') {
+      throw bad("mode must be 'saved' or 'started'.");
+    }
+    const rows = db
+      .statement<{ id: number; project_id: number; enabled: number }>(
+        'SELECT a.id, a.project_id, a.enabled FROM agent_assignments a JOIN agent_templates t ON t.id = a.template_id',
+      )
+      .all();
+    const agents: d.AgentRef[] = rows.map((r) => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      archived: r.enabled !== 1,
+      liveTasks: 0,
+      access: [],
+    }));
     // Validate before the idempotency transaction so a persisted failure
     // reason is not rolled back when the handler rejects.
-    const agents = (b.agents ?? []) as d.AgentRef[];
     const check = d.validateHandoff({
-      recipientId: String(b.recipientId ?? ''),
+      recipientId: String(recipientId),
       agents,
-      targetRevision: Number(b.targetRevision ?? 0),
-      currentRevision: Number(b.currentRevision ?? 0),
-      projectId: b.projectId ? String(b.projectId) : undefined,
-      blocked: Boolean(b.blocked),
+      targetRevision,
+      currentRevision,
+      projectId: b.projectId,
     });
     if (!check.ok) {
       db.statement(
         'INSERT INTO agents_teams_handoffs (source_card, recipient_id, project_id, brief, status, failure_reason, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
       ).run(
         String(b.sourceCard ?? ''),
-        String(b.recipientId ?? ''),
-        String(b.projectId ?? ''),
+        String(recipientId),
+        String(b.projectId),
         String(b.brief ?? ''),
         'failed',
         check.reason ?? 'invalid-handoff',
@@ -176,16 +210,16 @@ export async function agentsTeamsRoutes(
           'INSERT INTO agents_teams_handoffs (source_card, recipient_id, project_id, brief, status, actor, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)',
         )
         .run(
-          String(b.sourceCard),
-          String(b.recipientId),
+          String(b.sourceCard ?? ''),
+          String(recipientId),
           String(b.projectId),
           String(b.brief ?? ''),
-          String(b.mode ?? 'saved'),
+          mode as string,
           actor(req),
           new Date().toISOString(),
           new Date().toISOString(),
         );
-      const body = { id: Number(info.lastInsertRowid), status: b.mode ?? 'saved' };
+      const body = { id: Number(info.lastInsertRowid), status: mode };
       db.statement(
         'INSERT INTO agents_teams_idempotency (actor,key,fingerprint,status_code,body,created_at) VALUES (?,?,?,?,?,?)',
       ).run(actor(req), key, fingerprint, 201, JSON.stringify(body), new Date().toISOString());
