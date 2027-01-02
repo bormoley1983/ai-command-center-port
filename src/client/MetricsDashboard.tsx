@@ -233,6 +233,10 @@ function syncUrl(filters: FilterState): void {
   const routeView = new URLSearchParams(window.location.search).get('view');
   if (routeView) {
     params.set('view', routeView);
+  } else if (Object.values(filters).some((v) => v !== '')) {
+    // Legacy filter-only URLs belong to Metrics; make the view
+    // explicit so traversal restores this screen.
+    params.set('view', 'metrics');
   }
   (Object.entries(filters) as [keyof FilterState, string][]).forEach(([k, v]) => {
     if (v !== '') {

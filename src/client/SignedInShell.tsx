@@ -84,6 +84,9 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   };
   useEffect(() => {
     const onPop = (): void => {
+      // Fragment/query cleanup is not mount-only: a same-document
+      // #token= link must not survive traversal in the address bar.
+      sanitizeInitialUrl();
       const nav = parseNavigation(window.location.search, window.location.hash);
       if (nav.view === 'card') {
         userNavigatedRef.current = true;
@@ -91,6 +94,24 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
       } else if (nav.view) {
         userNavigatedRef.current = true;
         setView(nav.view);
+      } else {
+        // Legacy filter-only entries (no view) belong to Metrics,
+        // matching the boot rule, so Board never rewrites them.
+        const params = new URLSearchParams(window.location.search);
+        const metricsKey = [
+          'from',
+          'to',
+          'model',
+          'outcome',
+          'agent',
+          'service',
+          'runId',
+          'timeZone',
+        ];
+        if (metricsKey.some((k) => params.has(k))) {
+          userNavigatedRef.current = true;
+          setView('metrics');
+        }
       }
       restoreNavigation(nav);
     };

@@ -40,6 +40,7 @@ import {
   writeNavigation,
   restoreNavigation,
   currentNavigation,
+  sanitizeInitialUrl,
 } from './navigation.js';
 import { getProviderAvailability, type ProviderAvailability } from './provider-api.js';
 import {
@@ -259,13 +260,18 @@ export function Board(): JSX.Element {
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
-  const openRun = useCallback((runId: number) => {
+  const openRun = useCallback((runId: number, expectedCardId?: number) => {
     const seq = ++openRunSeqRef.current;
     void (async (): Promise<void> => {
       try {
         const detail = await getRun(runId);
         if (openRunSeqRef.current !== seq) {
           return; // a newer navigation superseded this response
+        }
+        // A run bound to a different card must not yank the user
+        // onto that card while keeping the requested project.
+        if (expectedCardId !== undefined && detail.run.cardId !== expectedCardId) {
+          return;
         }
         setFocusedRun({ runId, cardId: detail.run.cardId });
         setView({ name: 'card', cardId: detail.run.cardId });
@@ -318,7 +324,7 @@ export function Board(): JSX.Element {
       view.name === 'card' &&
       view.cardId === initialNav.cardId
     ) {
-      openRun(initialNav.runId);
+      openRun(initialNav.runId, initialNav.cardId);
     }
     // Initial deep link only.
   }, []);
@@ -331,6 +337,10 @@ export function Board(): JSX.Element {
       navTraversingRef.current = false;
       return;
     }
+    // Consume the boot phase on every canonicalize run, including an
+    // already-canonical URL: later user transitions must push.
+    const isBoot = navBootRef.current;
+    navBootRef.current = false;
     // The originating element unmounts with the view switch, so
     // activeElement is body by effect time; use the tracked last
     // focused testid instead (writeNavigation's capture is a fallback).
@@ -342,7 +352,12 @@ export function Board(): JSX.Element {
             cardId: view.cardId,
             ...(focusToWrite !== undefined ? { focus: focusToWrite } : {}),
             ...(selectedProjectId !== null ? { projectId: selectedProjectId } : {}),
-            ...(focusedRun?.runId ? { runId: focusedRun.runId } : {}),
+            ...((focusedRun?.runId ??
+            (view.cardId === initialNav.cardId ? initialNav.runId : undefined))
+              ? {
+                  runId: focusedRun?.runId ?? initialNav.runId,
+                }
+              : {}),
           }
         : {
             view: 'board' as const,
@@ -357,20 +372,33 @@ export function Board(): JSX.Element {
     navWrittenRef.current = key;
     // Boot canonicalization replaces, never pushes, so Back never lands
     // on a duplicate boot entry.
-    writeNavigation(next, navBootRef.current ? 'replace' : 'push');
-    navBootRef.current = false;
+    writeNavigation(next, isBoot ? 'replace' : 'push');
   }, [view, selectedProjectId, focusedRun?.runId]);
   useEffect(() => {
     const onPop = (): void => {
-      navTraversingRef.current = true;
+      sanitizeInitialUrl();
+      // Invalidate any pending run lookup: Back/Forward supersedes it.
+      openRunSeqRef.current += 1;
       const nav = parseNavigation(window.location.search, window.location.hash);
+      // Suppress the next canonicalize write only when the rendered
+      // state actually changes; otherwise the flag would stick and
+      // swallow the following user navigation.
+      const stateChanges =
+        (nav.view === 'card' &&
+          nav.cardId !== undefined &&
+          (view.name !== 'card' || view.cardId !== nav.cardId)) ||
+        (nav.view === 'board' && view.name !== 'board') ||
+        (nav.projectId !== undefined && nav.projectId !== selectedProjectId);
+      if (stateChanges) {
+        navTraversingRef.current = true;
+      }
       if (nav.projectId !== undefined) {
         setSelectedProjectId(nav.projectId);
       }
       if (nav.view === 'card' && nav.cardId) {
         setView({ name: 'card', cardId: nav.cardId });
         if (nav.runId !== undefined) {
-          openRun(nav.runId);
+          openRun(nav.runId, nav.cardId);
         } else {
           setFocusedRun(null);
         }
@@ -382,7 +410,7 @@ export function Board(): JSX.Element {
     };
     window.addEventListener('popstate', onPop);
     return (): void => window.removeEventListener('popstate', onPop);
-  }, [openRun]);
+  }, [openRun, view, selectedProjectId]);
   const [cardDetail, setCardDetail] = useState<{
     card: CardRecord;
     attempts: AttemptRecord[];

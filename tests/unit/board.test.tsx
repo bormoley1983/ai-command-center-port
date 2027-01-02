@@ -3817,3 +3817,118 @@ describe('Task 10 runId binding on traversal', () => {
     expect(byTestId('run-detail')).toBeNull();
   });
 });
+
+describe('Review 35dc0028 remediation', () => {
+  const runFixture = {
+    run: {
+      id: 7,
+      cardId: 11,
+      projectId: 1,
+      goal: 'g',
+      state: 'executing',
+      stateVersion: 1,
+      resumeState: null,
+      resumeReason: null,
+      createdAt: '2026-06-01T12:00:00.000Z',
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      cycleExtension: 0,
+    },
+    questions: [],
+  };
+
+  it('canonical boot URL: first card navigation pushes, not replaces', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    window.history.replaceState({}, '', '/?view=board&projectId=1');
+    renderBoard();
+    await settle();
+    const before = window.history.length;
+    act(() => {
+      (byTestId('desk-card-11') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(window.location.search).toContain('view=card');
+    expect(window.history.length).toBe(before + 1);
+  });
+
+  it('traversal flag is scoped: Board->Preferences->Back->Board->card writes URL', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=preferences');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    act(() => {
+      (byTestId('desk-card-11') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(window.location.search).toContain('view=card');
+    expect(window.location.search).toContain('cardId=11');
+  });
+
+  it('Back to board while getRun is pending invalidates the lookup', async () => {
+    runDetailFixture = runFixture;
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    // Back before the getRun response resolves.
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle(10);
+    expect(byTestId('run-detail')).toBeNull();
+    expect(byTestId('card-detail-title')).toBeNull();
+  });
+
+  it('mismatched run detail does not switch cards', async () => {
+    runDetailFixture = {
+      ...runFixture,
+      run: { ...runFixture.run, cardId: 99 },
+    };
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    window.history.pushState({}, '', '/?view=card&projectId=1&cardId=11&runId=7');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle(10);
+    // The requested card stays on screen; no switch to card 99.
+    expect(text('card-detail-title')).toContain('Card Eleven');
+    expect(window.location.search).toContain('cardId=11');
+  });
+});
