@@ -69,8 +69,17 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
     const metricsKey = ['from', 'to', 'model', 'outcome', 'agent', 'service', 'runId', 'timeZone'];
     return metricsKey.some((k) => params.has(k)) ? 'metrics' : 'board';
   });
+  // Capture the implicit Metrics choice for filter-only URLs too:
+  // otherwise a delayed lastSafeScreen restore would discard the
+  // filters by replacing the URL with a bare view.
+  const initialNavView = parseNavigation(window.location.search, window.location.hash).view;
   const initialUrlViewRef = useRef<ShellView | 'card' | undefined>(
-    parseNavigation(window.location.search, window.location.hash).view,
+    initialNavView ??
+      (['from', 'to', 'model', 'outcome', 'agent', 'service', 'runId', 'timeZone'].some((k) =>
+        new URLSearchParams(window.location.search).has(k),
+      )
+        ? 'metrics'
+        : undefined),
   );
   useEffect(() => {
     sanitizeInitialUrl();

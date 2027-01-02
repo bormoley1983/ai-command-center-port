@@ -4074,8 +4074,42 @@ describe('Review 35dc0028 remediation', () => {
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
     await settle(10);
-    // The requested card stays on screen; no switch to card 99.
+    // The requested card stays on screen; no switch to card 99, and
+    // no unvalidated run selection is published.
     expect(text('card-detail-title')).toContain('Card Eleven');
     expect(window.location.search).toContain('cardId=11');
+    expect(byTestId('run-detail')).toBeNull();
+  });
+
+  it('reopening the same card after Back pushes a fresh entry', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Card Eleven' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] } },
+    };
+    window.history.replaceState({}, '', '/?view=board&projectId=1');
+    renderBoard();
+    await settle();
+    const openCard = (): void => {
+      act(() => {
+        (byTestId('desk-card-11') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    openCard();
+    await settle();
+    expect(window.location.search).toContain('view=card');
+    window.history.pushState({}, '', '/?view=board&projectId=1');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await settle();
+    const afterBack = window.history.length;
+    openCard();
+    await settle();
+    expect(window.location.search).toContain('view=card');
+    expect(window.history.length).toBe(afterBack + 1);
   });
 });

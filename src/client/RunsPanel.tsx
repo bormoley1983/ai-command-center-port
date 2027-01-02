@@ -266,21 +266,29 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     void loadRuns();
   }, [loadRuns, refreshTick]);
 
-  const loadDetail = useCallback(async (runId: number): Promise<void> => {
-    const gen = ++detailGenRef.current;
-    try {
-      const runDetail = await getRun(runId);
-      if (detailGenRef.current !== gen) {
-        return;
+  const loadDetail = useCallback(
+    async (runId: number): Promise<void> => {
+      const gen = ++detailGenRef.current;
+      try {
+        const runDetail = await getRun(runId);
+        if (detailGenRef.current !== gen) {
+          return;
+        }
+        // A run belonging to another card must never render under this one.
+        if (runDetail.run.cardId !== cardId) {
+          setDetail(null);
+          return;
+        }
+        setDetail(runDetail);
+        setLoadError(null);
+      } catch (error) {
+        if (detailGenRef.current === gen) {
+          setLoadError(error instanceof Error ? error.message : 'Failed to load the run');
+        }
       }
-      setDetail(runDetail);
-      setLoadError(null);
-    } catch (error) {
-      if (detailGenRef.current === gen) {
-        setLoadError(error instanceof Error ? error.message : 'Failed to load the run');
-      }
-    }
-  }, []);
+    },
+    [cardId],
+  );
 
   // Card switch: reset the selection/state (the list effect above
   // refetches via the loadRuns identity change).

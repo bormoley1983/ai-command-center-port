@@ -192,6 +192,9 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
     revision?: number;
   } | null>(null);
   const openRunSeqRef = useRef(0);
+  // True while a run lookup is validating ownership; RunsPanel reports
+  // during this window must not publish a selection before validation.
+  const validatingRunRef = useRef(false);
   // Dedicated to loadProjects: sharing genRef with the cards/desk
   // effects let a concurrent load discard this one's response when
   // initialNav preselects a project on reload.
@@ -263,6 +266,7 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
   // and let RunsPanel select the run (no /runs/:id route exists).
   const openRun = useCallback((runId: number, expectedCardId?: number) => {
     const seq = ++openRunSeqRef.current;
+    validatingRunRef.current = true;
     void (async (): Promise<void> => {
       try {
         const detail = await getRun(runId);
@@ -272,13 +276,21 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
         // A run bound to a different card must not yank the user
         // onto that card while keeping the requested project.
         if (expectedCardId !== undefined && detail.run.cardId !== expectedCardId) {
+          setFocusedRun(null); // roll back: never keep an unvalidated selection
           return;
         }
         setFocusedRun({ runId, cardId: detail.run.cardId });
         setView({ name: 'card', cardId: detail.run.cardId });
       } catch {
+        if (openRunSeqRef.current === seq) {
+          setFocusedRun(null); // roll back on failure
+        }
         // Leave the board where it is; the error strip belongs to
         // mutations, and recovery remains readable here.
+      } finally {
+        if (openRunSeqRef.current === seq) {
+          validatingRunRef.current = false;
+        }
       }
     })();
   }, []);
@@ -327,10 +339,19 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
         syncEntry();
       });
     };
+    // Capture the scroll position synchronously on activation, before
+    // the view switch can cancel the queued animation frame.
+    const onActivate = (): void => {
+      syncEntry();
+    };
     document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('pointerdown', onActivate, true);
+    document.addEventListener('mousedown', onActivate, true);
     window.addEventListener('scroll', onScroll, { passive: true });
     return (): void => {
       document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('pointerdown', onActivate, true);
+      document.removeEventListener('mousedown', onActivate, true);
       window.removeEventListener('scroll', onScroll);
       if (scrollRaf !== 0) {
         cancelAnimationFrame(scrollRaf);
@@ -413,6 +434,9 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
   useEffect(() => {
     const onSync = (): void => {
       openRunSeqRef.current += 1;
+      // Traversal/tab-sync supersedes the last written entry: drop the
+      // cache so the next user navigation is not suppressed by a stale key.
+      navWrittenRef.current = null;
       const nav = currentNavigation();
       if (nav.view === 'card' && nav.cardId) {
         if (view.name !== 'card' || view.cardId !== nav.cardId) {
@@ -420,7 +444,11 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
           setView({ name: 'card', cardId: nav.cardId });
         }
         if (nav.runId !== undefined) {
-          setFocusedRun({ runId: nav.runId, cardId: nav.cardId });
+          // Suppress the canonicalize write for the cleared selection;
+          // it re-runs once openRun publishes the validated run.
+          navTraversingRef.current = true;
+          // Clear first; openRun publishes only after ownership validates.
+          setFocusedRun(null);
           openRun(nav.runId, nav.cardId);
         } else if (focusedRun !== null) {
           setFocusedRun(null);
@@ -443,6 +471,9 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
       sanitizeInitialUrl();
       // Invalidate any pending run lookup: Back/Forward supersedes it.
       openRunSeqRef.current += 1;
+      // Traversal supersedes the last written entry: drop the cache so
+      // reopening the same card pushes again instead of being suppressed.
+      navWrittenRef.current = null;
       const nav = parseNavigation(window.location.search, window.location.hash);
       // Suppress the next canonicalize write only when the rendered
       // state actually changes; otherwise the flag would stick and
@@ -466,9 +497,9 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
       if (nav.view === 'card' && nav.cardId) {
         setView({ name: 'card', cardId: nav.cardId });
         if (nav.runId !== undefined) {
-          // Set synchronously so the previous run never lingers
-          // while getRun resolves; openRun re-validates.
-          setFocusedRun({ runId: nav.runId, cardId: nav.cardId });
+          // Clear first so the previous run never lingers; openRun
+          // publishes the selection only after ownership validates.
+          setFocusedRun(null);
           openRun(nav.runId, nav.cardId);
         } else {
           setFocusedRun(null);
@@ -2016,6 +2047,9 @@ export function Board(props: { hidden?: boolean }): JSX.Element {
                   onSubmit={submitMutation}
                   refreshTick={runsTick}
                   onSelectedRunChange={(runId) => {
+                    if (validatingRunRef.current) {
+                      return; // openRun is validating; do not publish yet
+                    }
                     if (
                       focusedRun !== null &&
                       focusedRun.cardId === cardDetail.card.id &&

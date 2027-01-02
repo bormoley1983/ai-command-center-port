@@ -91,12 +91,15 @@ test('keyboard focus on a card then scroll is captured for Back', async ({ page 
     await expect(card).toBeVisible({ timeout: 15_000 });
     await card.focus();
     await page.evaluate(() => window.scrollTo(0, 180));
-    await page.waitForTimeout(300);
+    // Prove a non-zero offset exists before activation; click without
+    // waiting for a frame so the synchronous capture must save it.
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
     await card.click();
     await expect(page).toHaveURL(/view=card/);
     await page.goBack();
     await expect(page).toHaveURL(/view=board/);
     await expect(card).toBeFocused({ timeout: 15_000 });
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
   } finally {
     sandbox.cleanup();
   }
@@ -130,11 +133,13 @@ test('scrolled list to card: Back restores list position and focus (sequential w
       const card = page.getByTestId('board').locator('button', { hasText: title }).first();
       await expect(card).toBeVisible({ timeout: 15_000 });
       await page.evaluate(() => window.scrollTo(0, 240));
+      expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
       await card.click();
       await expect(page).toHaveURL(/view=card/);
       await page.goBack();
       await expect(page).toHaveURL(/view=board/);
       await expect(card).toBeFocused({ timeout: 15_000 });
+      expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
     }
   } finally {
     sandbox.cleanup();
