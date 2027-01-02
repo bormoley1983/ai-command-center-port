@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   chmodSync,
   existsSync,
@@ -25,6 +25,11 @@ import {
   REQUIRED_CHECK_OPERATIONS,
   type PlatformProof,
 } from '../../../src/server/workspace/platform-proof.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, renameSync: vi.fn(fs.renameSync) };
+});
 
 /** No-op backend: writes via fs, never deletes/moves, never rejects a swap. */
 const fakeBackend: ApplyBackend = {
@@ -482,6 +487,34 @@ describe('P05 enablement gate', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+  it.each([
+    { code: 'EBUSY', attempts: 5 },
+    { code: 'EIO', attempts: 1 },
+  ])('reports a failed swap after $attempts rename attempts for $code', ({ code, attempts }) => {
+    const ws = mkdtempSync(join(tmpdir(), 'p05-lock-'));
+    const rename = vi.mocked(renameSync);
+    const original = rename.getMockImplementation()!;
+    let calls = 0;
+    rename.mockImplementation((from, to) => {
+      if (String(from).endsWith('attacker.txt')) {
+        calls += 1;
+        throw Object.assign(new Error('swap failed'), { code });
+      }
+      original(from, to);
+    });
+    try {
+      const proof = collectPlatformProof(ws, fakeBackend, { probe: injectedAvailableProbe });
+      expect(calls).toBe(attempts);
+      expect(proof.checks.find((check) => check.id === 'edit-target-swap-rejected')).toMatchObject({
+        passed: false,
+        evidence: expect.stringContaining('swap failed'),
+      });
+    } finally {
+      rename.mockRestore();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   it('substituted target is rejected by an identity check on live ino/mode', () => {
     const identityRejecting: ApplyBackend = {
       id: 'identity-rejecting',

@@ -339,6 +339,8 @@ for (const width of [1440, 768, 390, 320]) {
           items: [],
           next: null,
         },
+        '/api/v1/agent-catalogue/templates': { templates: [] },
+        '/api/v1/agent-catalogue/assignments': { assignments: [] },
         // D6a ArchivePanel loads settings when a project is populated.
         '/api/v1/projects/1/archive-settings': {
           settings: { projectId: 1, autoArchiveEnabled: false, autoAfterDays: 30, revision: 1 },

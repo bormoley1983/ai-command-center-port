@@ -337,6 +337,34 @@ describe('ReviewSurface', () => {
     expect(document.activeElement).toBe(container.querySelector('[data-testid="review-stale"]'));
   });
 
+  it('steps through proposal history with arrow keys and stops at both ends', async () => {
+    mocked.mockResolvedValue(surface);
+    await render();
+    const picker = container.querySelector<HTMLSelectElement>(
+      '[data-testid="review-proposal-picker"]',
+    )!;
+    const press = async (key: string): Promise<boolean> => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      await act(async () => {
+        picker.dispatchEvent(event);
+      });
+      return event.defaultPrevented;
+    };
+
+    expect(picker.value).toBe('p1');
+    expect(await press('Tab')).toBe(false);
+    expect(await press('ArrowDown')).toBe(true);
+    expect(picker.value).toBe('p1');
+    expect(await press('ArrowUp')).toBe(true);
+    expect(picker.value).toBe('p0');
+    expect(container.textContent).toContain('old analysis');
+    expect(await press('ArrowUp')).toBe(true);
+    expect(picker.value).toBe('p0');
+    expect(await press('ArrowDown')).toBe(true);
+    expect(picker.value).toBe('p1');
+    expect(container.querySelector('[data-testid="review-accept-analysis"]')).not.toBeNull();
+  });
+
   it('selecting a superseded revision shows and focuses a warning', async () => {
     mocked.mockResolvedValue(surface);
     await render();
