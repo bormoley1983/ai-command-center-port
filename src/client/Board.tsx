@@ -161,7 +161,8 @@ export function retirePendingConversationDraft(
   }
 }
 
-export function Board({ hidden = false }: { hidden?: boolean } = {}): JSX.Element {
+export function Board(props: { hidden?: boolean }): JSX.Element {
+  const hidden = props.hidden ?? false;
   const [projects, setProjects] = useState<ProjectRecord[] | null>(null);
   const initialNav = parseNavigation(window.location.search, window.location.hash);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(
