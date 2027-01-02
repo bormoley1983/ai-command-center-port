@@ -541,8 +541,27 @@ export function collectPlatformProof(
           hooks: {
             beforeMutation: () => {
               hookRan = true;
-              renameSync(join(root, 'attacker.txt'), join(root, 's.txt'));
-              substituted = identityOf(join(root, 's.txt'));
+              // Renaming onto an existing target can hit a transient OS
+              // lock (e.g. antivirus scanning the just-written attacker
+              // file) on CI runners; retry only those transient codes,
+              // then let a real failure surface as a thrown error.
+              for (let attempt = 0; ; attempt += 1) {
+                try {
+                  renameSync(join(root, 'attacker.txt'), join(root, 's.txt'));
+                  substituted = identityOf(join(root, 's.txt'));
+                  break;
+                } catch (e) {
+                  const code = (e as NodeJS.ErrnoException).code;
+                  if (attempt < 4 && (code === 'EPERM' || code === 'EBUSY' || code === 'ETXTBSY')) {
+                    const end = Date.now() + 50 * (attempt + 1);
+                    while (Date.now() < end) {
+                      /* bounded busy-wait for the transient lock to clear */
+                    }
+                    continue;
+                  }
+                  throw e;
+                }
+              }
             },
           },
         });

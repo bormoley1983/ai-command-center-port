@@ -246,6 +246,20 @@ export function ReviewSurface({
                   data-testid="review-proposal-picker"
                   value={selected.id}
                   onChange={(e) => setSelectedProposalId(e.target.value)}
+                  onKeyDown={(e) => {
+                    // Native select arrow-key behaviour is platform-
+                    // dependent (some platforms open a popup instead of
+                    // stepping), so drive the selection explicitly.
+                    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') {
+                      return;
+                    }
+                    e.preventDefault();
+                    const currentIndex = history.findIndex((pr) => pr.id === selected.id);
+                    const nextIndex = e.key === 'ArrowDown' ? currentIndex + 1 : currentIndex - 1;
+                    if (nextIndex >= 0 && nextIndex < history.length) {
+                      setSelectedProposalId(history[nextIndex]?.id ?? selected.id);
+                    }
+                  }}
                 >
                   {history.map((pr) => (
                     <option key={pr.id} value={pr.id}>

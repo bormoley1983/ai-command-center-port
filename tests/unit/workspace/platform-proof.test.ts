@@ -508,12 +508,12 @@ describe('P05 enablement gate', () => {
     };
     const ws = mkdtempSync(join(tmpdir(), 'p05-idreject-'));
     try {
-      const byId = Object.fromEntries(
-        collectPlatformProof(ws, identityRejecting, { probe: injectedAvailableProbe }).checks.map(
-          (c) => [c.id, c.passed],
-        ),
-      );
-      expect(byId['edit-target-swap-rejected']).toBe(true);
+      const proof = collectPlatformProof(ws, identityRejecting, {
+        probe: injectedAvailableProbe,
+      });
+      const byId = Object.fromEntries(proof.checks.map((c) => [c.id, c.passed]));
+      const evidence = proof.checks.find((c) => c.id === 'edit-target-swap-rejected')?.evidence;
+      expect(byId['edit-target-swap-rejected'], evidence).toBe(true);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
