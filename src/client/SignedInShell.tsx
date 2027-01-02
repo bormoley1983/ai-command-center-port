@@ -81,6 +81,10 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
     // screen's scroll + focused element so Back restores the origin.
     writeNavigation({ view: next });
     setView(next);
+    // pushState does not dispatch popstate, and Board stays mounted
+    // (hidden) across tab clicks: tell it to re-sync its own view
+    // from the URL, exactly as traversal would.
+    window.dispatchEvent(new CustomEvent('herdr:board-sync'));
   };
   useEffect(() => {
     const onPop = (): void => {
@@ -143,6 +147,9 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
               r.lastSafeScreen,
             )
           ) {
+            // Keep the URL deterministic: the boot entry is replaced
+            // (not left as view=board while state alone changes).
+            writeNavigation({ view: r.lastSafeScreen as typeof view }, 'replace');
             setView(r.lastSafeScreen as typeof view);
           }
           setRestored(true);
@@ -300,7 +307,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           visit. The read-only dashboard mounts fresh (its GETs
           re-derive on every visit). */}
       <div data-testid="board-view" hidden={view !== 'board'}>
-        <Board />
+        <Board hidden={view !== 'board'} />
       </div>
       {view === 'metrics' && <MetricsDashboard />}
       {view === 'operations' && <CoordinatorPanel />}

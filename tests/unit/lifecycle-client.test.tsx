@@ -312,6 +312,9 @@ describe('SignedInShell last-safe-screen', () => {
           return new Response('{}', { status: 200 });
         }) as unknown as typeof fetch,
       );
+      // The shell now persists a restored screen into the URL;
+      // start each render from a clean boot URL.
+      window.history.replaceState({}, '', '/');
       const c = document.createElement('div');
       document.body.appendChild(c);
       const r = createRoot(c);

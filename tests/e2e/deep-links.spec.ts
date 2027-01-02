@@ -35,6 +35,73 @@ test('direct load: query deep link and hash fallback; URL privacy', async ({ pag
   expect(page.url()).not.toMatch(/goal|password|%2Fhome/);
 });
 
+test('boot / produces a single deterministic entry (no replace-then-push)', async ({ page }) => {
+  await signIn(page);
+  await expect(page.getByTestId('view-board')).toHaveAttribute('aria-pressed', 'true');
+  const length = await page.evaluate(() => window.history.length);
+  await page.waitForTimeout(1_500);
+  expect(await page.evaluate(() => window.history.length)).toBe(length);
+  expect(page.url()).toMatch(/view=board/);
+});
+
+test('card -> Preferences -> Board reveals the board list, not the card', async ({ page }) => {
+  const { ensureProjectWithPrefix } = await import('./helpers.js');
+  const { createSandbox, createNonGitProject } = await import('../fixtures/harness.js');
+  const sandbox = createSandbox('e2e-nav-tab-');
+  try {
+    await signIn(page);
+    await ensureProjectWithPrefix(page, 'nav-tab-', createNonGitProject(sandbox, 1).path);
+    await page.getByTestId('new-title').fill('NavTabCard');
+    await page.getByTestId('create-card-button').click();
+    const card = page.getByTestId('board').locator('button', { hasText: 'NavTabCard' }).first();
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.click();
+    await expect(page).toHaveURL(/view=card/);
+    await page.getByTestId('view-preferences').click();
+    await expect(page.getByTestId('preferences-panel')).toBeVisible();
+    await page.getByTestId('view-board').click();
+    await expect(page).toHaveURL(/view=board/);
+    await expect(card).toBeVisible();
+    await expect(page.getByTestId('card-detail-title')).toHaveCount(0);
+  } finally {
+    sandbox.cleanup();
+  }
+});
+
+test('legacy filter-only boot selects Metrics and keeps filters', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/?from=2026-01-01&to=2026-01-31');
+  await expect(page.getByTestId('view-metrics')).toHaveAttribute('aria-pressed', 'true', {
+    timeout: 15_000,
+  });
+  await expect(page).toHaveURL(/from=2026-01-01/);
+  expect(page.url()).not.toMatch(/view=board/);
+});
+
+test('keyboard focus on a card then scroll is captured for Back', async ({ page }) => {
+  const { ensureProjectWithPrefix } = await import('./helpers.js');
+  const { createSandbox, createNonGitProject } = await import('../fixtures/harness.js');
+  const sandbox = createSandbox('e2e-nav-focus-');
+  try {
+    await signIn(page);
+    await ensureProjectWithPrefix(page, 'nav-focus-', createNonGitProject(sandbox, 1).path);
+    await page.getByTestId('new-title').fill('NavFocusCard');
+    await page.getByTestId('create-card-button').click();
+    const card = page.getByTestId('board').locator('button', { hasText: 'NavFocusCard' }).first();
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.focus();
+    await page.evaluate(() => window.scrollTo(0, 180));
+    await page.waitForTimeout(300);
+    await card.click();
+    await expect(page).toHaveURL(/view=card/);
+    await page.goBack();
+    await expect(page).toHaveURL(/view=board/);
+    await expect(card).toBeFocused({ timeout: 15_000 });
+  } finally {
+    sandbox.cleanup();
+  }
+});
+
 test('scrolled list to card: Back restores list position and focus (sequential widths)', async ({
   page,
 }) => {
