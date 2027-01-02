@@ -132,3 +132,132 @@ describe('agents-teams routes', () => {
     ).toBe(true);
   });
 });
+
+describe('agents-teams routes: guards and remaining endpoints', () => {
+  it('rejects unauthenticated, no-CSRF and missing idempotency-key requests', async () => {
+    const { server, headers } = await build();
+    expect(
+      (await server.inject({ method: 'GET', url: '/api/agents-teams/handoffs' })).statusCode,
+    ).toBeGreaterThanOrEqual(400);
+    const noCsrf = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/handoffs',
+      payload: {},
+      headers: {
+        cookie: headers().cookie,
+        'content-type': 'application/json',
+        'idempotency-key': 'x',
+      },
+    });
+    expect(noCsrf.statusCode).toBeGreaterThanOrEqual(400);
+    const noKey = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/handoffs',
+      payload: { recipientId: 'a1' },
+      headers: {
+        cookie: headers().cookie,
+        'x-csrf-token': headers()['x-csrf-token'],
+        'content-type': 'application/json',
+      },
+    });
+    expect(noKey.statusCode).toBeGreaterThanOrEqual(400);
+  });
+  it('interchange, quota, valid team preview and started handoff', async () => {
+    const { server, headers } = await build();
+    const good = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/interchange/validate',
+      payload: {
+        raw: JSON.stringify({
+          format: 'agent',
+          version: 2,
+          name: 'R',
+          model: 'm',
+          prompt: 'p',
+          access: ['read'],
+        }),
+      },
+      headers: headers(),
+    });
+    expect(good.statusCode).toBe(200);
+    const badExport = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/interchange/validate',
+      payload: { raw: 'nope' },
+      headers: headers(),
+    });
+    expect(badExport.statusCode).toBeGreaterThanOrEqual(400);
+    const noRaw = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/interchange/validate',
+      payload: {},
+      headers: headers(),
+    });
+    expect(noRaw.statusCode).toBeGreaterThanOrEqual(400);
+    const quota = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/quota/decide',
+      payload: { assistanceEnabled: false },
+      headers: headers(),
+    });
+    expect(JSON.parse(quota.body).action).toBe('pause');
+    const team = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/team/preview',
+      payload: { mode: 'solo', worker: 'a1' },
+      headers: headers(),
+    });
+    expect(JSON.parse(team.body).stopCondition).toBeTruthy();
+    const h = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/handoffs',
+      payload: {
+        sourceCard: 'c2',
+        recipientId: 'a1',
+        projectId: 'p1',
+        agents,
+        targetRevision: 3,
+        currentRevision: 3,
+        mode: 'started',
+      },
+      headers: headers('h9'),
+    });
+    expect(h.statusCode).toBe(201);
+    expect(JSON.parse(h.body).status).toBe('started');
+  });
+});
+
+describe('agents-teams routes: defensive fallbacks', () => {
+  it('handles minimal payloads using defaults', async () => {
+    const { server, headers } = await build();
+    const h = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/handoffs',
+      payload: { recipientId: 'a1', agents, targetRevision: 1, currentRevision: 1 },
+      headers: headers('min1'),
+    });
+    expect(h.statusCode).toBe(201);
+    expect(JSON.parse(h.body).status).toBe('saved');
+    const bare = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/handoffs',
+      payload: { recipientId: 'a1', agents },
+      headers: headers('min3'),
+    });
+    expect(bare.statusCode).toBe(201);
+    const fail = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/handoffs',
+      payload: { agents, targetRevision: 1, currentRevision: 2 },
+      headers: headers('min2'),
+    });
+    expect(fail.statusCode).toBeGreaterThanOrEqual(400);
+    const team = await server.inject({
+      method: 'POST',
+      url: '/api/agents-teams/team/preview',
+      payload: { mode: 'quota-based' },
+      headers: headers(),
+    });
+    expect(team.statusCode).toBe(200);
+  });
+});

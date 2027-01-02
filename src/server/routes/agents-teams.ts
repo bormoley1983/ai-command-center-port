@@ -25,13 +25,9 @@ export async function agentsTeamsRoutes(
   options: AgentsTeamsRoutesOptions,
 ): Promise<void> {
   const { db } = options;
-  const guard = requireSession(db, options.sessionDeps ?? {});
+  const guard = requireSession(db, options.sessionDeps);
   const actor = (req: FastifyRequest): string => {
-    const v = verifySession(
-      db,
-      req.cookies[SESSION_COOKIE_NAME] as string,
-      options.sessionDeps ?? {},
-    );
+    const v = verifySession(db, req.cookies[SESSION_COOKIE_NAME] as string, options.sessionDeps);
     const cred = v.valid ? loadCredentialByAccountId(db, v.session.accountId) : undefined;
     if (!cred) {
       throw authenticationRequiredError();
@@ -66,7 +62,7 @@ export async function agentsTeamsRoutes(
       reviewer: (b.reviewer ?? null) as string | null,
     });
     if (!check.ok) {
-      throw bad(check.reason ?? 'unsupported');
+      throw bad(check.reason!);
     }
     return d.previewTeam(mode, {
       worker: b.worker as string | undefined,
@@ -78,7 +74,7 @@ export async function agentsTeamsRoutes(
   server.post('/api/agents-teams/interchange/validate', { preHandler: guard }, (req) => {
     const res = d.validateExport(((req.body as Record<string, unknown>).raw ?? '') as string);
     if (!res.ok) {
-      throw bad(res.reason ?? 'invalid-export');
+      throw bad(res.reason!);
     }
     return res.preview;
   });

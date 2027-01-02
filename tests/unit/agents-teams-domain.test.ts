@@ -159,3 +159,97 @@ describe('integration', () => {
     ).toEqual({ cost: 3, time: 12, children: 2 });
   });
 });
+
+describe('coverage: remaining branches', () => {
+  it('guidance defaults via dotted and short keys, missing placeholders become empty', () => {
+    expect(
+      previewGuidance({
+        template: '{{project.name}}|{{project}}|{{missing}}',
+        defaults: { 'project.name': 'PN', project: 'P' },
+        card: {},
+      }).text,
+    ).toBe('PN|P|');
+    expect(previewGuidance({ template: '{{x}}', card: { x: '' } }).text).toBe('');
+  });
+  it('validateExport edge shapes', () => {
+    expect(validateExport(JSON.stringify({ format: 'other', version: 2 })).ok).toBe(false);
+    expect(validateExport(JSON.stringify({ format: 'agent', version: '2' })).ok).toBe(false);
+    expect(
+      validateExport(
+        JSON.stringify({
+          format: 'agent',
+          version: 2,
+          model: 1,
+          prompt: 2,
+          access: 'read',
+          extra: 1,
+        }),
+      ).preview,
+    ).toEqual({
+      format: 'agent',
+      version: 2,
+      models: [],
+      promptChanges: [],
+      accessSubstitutions: [],
+      unsupportedFields: ['extra'],
+    });
+    expect(validateExport(JSON.stringify({ format: 'agent', version: 2, PASSWORD: 'x' })).ok).toBe(
+      false,
+    );
+  });
+  it('handoff blocked, unknown recipient, transition outcomes', () => {
+    expect(
+      validateHandoff({
+        recipientId: 'a1',
+        agents,
+        targetRevision: 1,
+        currentRevision: 1,
+        blocked: true,
+      }).reason,
+    ).toBe('blocked-destination');
+    expect(
+      validateHandoff({ recipientId: 'zz', agents, targetRevision: 1, currentRevision: 1 }).reason,
+    ).toBe('no-eligible-recipient');
+    expect(transitionHandoff('draft', 'completed')).toEqual({
+      ok: false,
+      sourceIntact: true,
+      reason: 'invalid-transition',
+    });
+    expect(transitionHandoff('started', 'completed')).toEqual({ ok: true, sourceIntact: false });
+    expect(transitionHandoff('draft', 'started')).toEqual({ ok: true, sourceIntact: false });
+    expect(transitionHandoff('saved', 'started').sourceIntact).toBe(false);
+    expect(transitionHandoff('bogus', 'saved').ok).toBe(false);
+  });
+  it('team modes, reviewer rules, quota defaults, conflict halves', () => {
+    for (const m of [
+      'solo',
+      'quota-based',
+      'parallel-analysis',
+      'ordered-handoff',
+      'bounded-alternating',
+      'independent-review',
+    ] as const) {
+      expect(previewTeam(m, { worker: 'w', reviewer: 'r' }).worker).toBe('w');
+    }
+    expect(rejectUnsupportedTeam('ordered-handoff', { reviewer: null }).ok).toBe(false);
+    expect(rejectUnsupportedTeam('ordered-handoff', { reviewer: 'r' }).ok).toBe(true);
+    expect(rejectUnsupportedTeam('solo', {}).ok).toBe(true);
+    expect(decideQuotaExhaustion({ assistanceEnabled: true })).toEqual({
+      action: 'propose-transfer',
+      destination: null,
+      sharedContext: '',
+      budget: 0,
+      returnConditions: '',
+    });
+    expect(checkTransfer({ backupAvailable: true })).toEqual({ action: 'proceed' });
+    expect(isStaleAcceptance(2, 2)).toBe(false);
+    expect(
+      resolveConflict({ resolution: 'accept', verified: true, reviewed: false, stale: false }).ok,
+    ).toBe(false);
+    expect(
+      resolveConflict({ resolution: 'accept', verified: false, reviewed: true, stale: false }).ok,
+    ).toBe(false);
+    expect(aggregateAccounting([])).toEqual({ cost: 0, time: 0, children: 0 });
+    expect(promoteReply('x', { grantsAuthority: true }).grantsAuthority).toBe(false);
+  });
+});
